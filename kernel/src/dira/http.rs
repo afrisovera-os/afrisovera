@@ -6,7 +6,10 @@
 
 use super::url::{Buf, Url, PATH_MAX};
 
-pub const HDR_MAX: usize = 4096;
+/// Longest single header line kept verbatim; longer policy/telemetry lines drain cleanly until LF.
+pub const LINE_MAX: usize = 4096;
+/// Total HTTP response header bytes allowed across all lines in one answer.
+pub const HDR_MAX: usize = 64 * 1024;
 /// The longest answer Dira reads, headers and body together: past it the page stops with a line saying so.
 pub const RAW_MAX: u64 = 4 * 1024 * 1024;
 /// The longest chunk-size line (the hex size and any extension) Dira reads.
@@ -34,8 +37,12 @@ enum State {
 /// The answer as it is read.
 pub struct Resp {
     state: State,
-    hdr: [u8; HDR_MAX],
+    hdr: [u8; LINE_MAX],
     hdr_len: usize,
+    hdr_total: usize,
+    line_cut: bool,
+    have_status: bool,
+    te_seen: bool,
     pub status: u16,
     pub reason: Buf<40>,
     pub kind: Kind,
@@ -57,8 +64,12 @@ impl Resp {
     pub const fn new() -> Self {
         Resp {
             state: State::Headers,
-            hdr: [0; HDR_MAX],
+            hdr: [0; LINE_MAX],
             hdr_len: 0,
+            hdr_total: 0,
+            line_cut: false,
+            have_status: false,
+            te_seen: false,
             status: 0,
             reason: Buf::new(),
             kind: Kind::Other,
@@ -80,6 +91,10 @@ impl Resp {
     pub fn reset(&mut self) {
         self.state = State::Headers;
         self.hdr_len = 0;
+        self.hdr_total = 0;
+        self.line_cut = false;
+        self.have_status = false;
+        self.te_seen = false;
         self.status = 0;
         self.reason.clear();
         self.kind = Kind::Other;
@@ -131,24 +146,60 @@ impl Resp {
             }
             match self.state {
                 State::Headers => {
-                    if self.hdr_len == HDR_MAX {
-                        self.error = Some("the server's headers are longer than 4 KiB");
+                    if self.hdr_total >= HDR_MAX {
+                        self.error = Some("the server's headers are longer than 64 KiB");
                         break;
                     }
-                    self.hdr[self.hdr_len] = input[i];
-                    self.hdr_len += 1;
-                    self.raw_bytes += 1;
+                    let c = input[i];
                     i += 1;
-                    let h = &self.hdr[..self.hdr_len];
-                    if h.ends_with(b"\r\n\r\n") || h.ends_with(b"\n\n") {
-                        self.headers_done();
-                        if self.state == State::Headers {
-                            // a 1xx answer: the real one follows
-                            self.hdr_len = 0;
-                        } else if !self.wanted() {
+                    self.hdr_total += 1;
+                    self.raw_bytes += 1;
+                    if c != b'\n' {
+                        if self.hdr_len < LINE_MAX {
+                            self.hdr[self.hdr_len] = c;
+                            self.hdr_len += 1;
+                        } else {
+                            self.line_cut = true;
+                        }
+                        continue;
+                    }
+                    let mut len = self.hdr_len;
+                    if !self.line_cut && len > 0 && self.hdr[len - 1] == b'\r' {
+                        len -= 1;
+                    }
+                    let empty = !self.line_cut && len == 0;
+                    if empty {
+                        self.hdr_len = 0;
+                        self.line_cut = false;
+                        if !self.have_status {
+                            self.error = Some("the server's answer is not HTTP/1.x");
+                            self.state = State::Body;
+                            break;
+                        }
+                        if (100..200).contains(&self.status) {
+                            // a 1xx answer: reset per-response fields so the real answer follows cleanly
+                            self.hdr_total = 0;
+                            self.have_status = false;
+                            self.te_seen = false;
+                            self.status = 0;
+                            self.reason.clear();
+                            self.kind = Kind::Other;
+                            self.ctype.clear();
+                            self.latin1 = false;
+                            self.location.clear();
+                            self.length = None;
+                            self.chunked = false;
+                            continue;
+                        }
+                        self.finish_headers();
+                        if !self.wanted() {
                             return false;
                         }
+                        continue;
                     }
+                    self.header_line(len);
+                    self.hdr_len = 0;
+                    self.line_cut = false;
                 }
                 State::Body => {
                     let room = (RAW_MAX - self.raw_bytes) as usize;
@@ -241,89 +292,101 @@ impl Resp {
         self.error.is_none() && !self.redirect() && self.kind != Kind::Other && self.state != State::Done
     }
 
-    fn headers_done(&mut self) {
-        // fields are borrowed apart (hdr read, the others written), so no 4 KiB copy lands on the kernel stack
-        let h = &self.hdr[..self.hdr_len];
-        let mut lines = h.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-        let first = lines.next().unwrap_or(b"");
-        if !first.starts_with(b"HTTP/1.") || first.len() < 12 || first[8] != b' ' || !first[9..12].iter().all(|c| c.is_ascii_digit()) {
-            self.error = Some("the server's answer is not HTTP/1.x");
-            self.state = State::Body;
+    fn header_line(&mut self, len: usize) {
+        if !self.have_status {
+            // fields are borrowed apart (hdr read, status/reason written), so no 4 KiB copy lands on the kernel stack
+            let first = &self.hdr[..len];
+            if self.line_cut
+                || !first.starts_with(b"HTTP/1.")
+                || first.len() < 12
+                || first[8] != b' '
+                || !first[9..12].iter().all(|c| c.is_ascii_digit())
+            {
+                self.error = Some("the server's answer is not HTTP/1.x");
+                self.state = State::Body;
+                return;
+            }
+            self.status = first[9..12].iter().fold(0u16, |a, &c| a * 10 + (c - b'0') as u16);
+            self.reason.clear();
+            let r = trim(first.get(13..).unwrap_or(b""));
+            self.reason.push(&r[..r.len().min(40)]);
+            self.have_status = true;
             return;
         }
-        self.status = first[9..12].iter().fold(0u16, |a, &c| a * 10 + (c - b'0') as u16);
         if (100..200).contains(&self.status) {
-            return; // stay in Headers: 100 Continue and friends
+            return;
         }
-        self.reason.clear();
-        let r = trim(first.get(13..).unwrap_or(b""));
-        self.reason.push(&r[..r.len().min(40)]);
-        let mut te_seen = false;
-        for l in lines {
-            let Some(colon) = l.iter().position(|&c| c == b':') else { continue };
-            let (key, val) = (&l[..colon], trim(&l[colon + 1..]));
-            if eq_ci(key, b"content-length") {
-                if val.is_empty() || !val.iter().all(|c| c.is_ascii_digit()) {
-                    self.error = Some("the server's Content-Length is not a number");
-                    return;
-                }
-                // checked: a length past 4 MiB is refused, so no sum below can overflow
-                let v = val.iter().try_fold(0u64, |a, &c| a.checked_mul(10)?.checked_add((c - b'0') as u64));
-                let Some(v) = v.filter(|&v| v <= RAW_MAX) else {
-                    self.error = Some("the server says the page is bigger than 4 MiB");
-                    return;
-                };
-                if self.length.map_or(false, |old| old != v) {
-                    self.error = Some("the server sent two different Content-Lengths");
-                    return;
-                }
-                self.length = Some(v);
-            } else if eq_ci(key, b"transfer-encoding") {
-                te_seen = true;
-                // only "chunked" (possibly after "identity"); anything else Dira cannot read
-                let last = val.rsplit(|&c| c == b',').next().map(trim).unwrap_or(b"");
-                if !eq_ci(last, b"chunked") {
-                    self.error = Some("the server compressed the page in a way Dira cannot read yet");
-                    return;
-                }
-                self.chunked = true;
-            } else if eq_ci(key, b"content-encoding") {
-                if !(val.is_empty() || eq_ci(val, b"identity")) {
-                    self.error = Some("the server compressed the page, and Dira cannot read compressed pages yet");
-                    return;
-                }
-            } else if eq_ci(key, b"location") {
+        let l = &self.hdr[..len];
+        let Some(colon) = l.iter().position(|&c| c == b':') else { return };
+        let (key, val) = (&l[..colon], trim(&l[colon + 1..]));
+        if eq_ci(key, b"content-length") {
+            if self.line_cut || val.is_empty() || !val.iter().all(|c| c.is_ascii_digit()) {
+                self.error = Some("the server's Content-Length is not a number");
+                return;
+            }
+            // checked: a length past 4 MiB is refused, so no sum below can overflow
+            let v = val.iter().try_fold(0u64, |a, &c| a.checked_mul(10)?.checked_add((c - b'0') as u64));
+            let Some(v) = v.filter(|&v| v <= RAW_MAX) else {
+                self.error = Some("the server says the page is bigger than 4 MiB");
+                return;
+            };
+            if self.length.map_or(false, |old| old != v) {
+                self.error = Some("the server sent two different Content-Lengths");
+                return;
+            }
+            self.length = Some(v);
+        } else if eq_ci(key, b"transfer-encoding") {
+            if self.line_cut {
+                self.error = Some("the server compressed the page in a way Dira cannot read yet");
+                return;
+            }
+            self.te_seen = true;
+            // only "chunked" (possibly after "identity"); anything else Dira cannot read
+            let last = val.rsplit(|&c| c == b',').next().map(trim).unwrap_or(b"");
+            if !eq_ci(last, b"chunked") {
+                self.error = Some("the server compressed the page in a way Dira cannot read yet");
+                return;
+            }
+            self.chunked = true;
+        } else if eq_ci(key, b"content-encoding") {
+            if self.line_cut || !(val.is_empty() || eq_ci(val, b"identity")) {
+                self.error = Some("the server compressed the page, and Dira cannot read compressed pages yet");
+                return;
+            }
+        } else if eq_ci(key, b"location") {
+            self.location.clear();
+            if !self.line_cut && !self.location.push(val) {
                 self.location.clear();
-                if !self.location.push(val) {
-                    self.location.clear();
-                }
-            } else if eq_ci(key, b"content-type") {
-                self.ctype.clear();
-                let main = trim(&val[..val.iter().position(|&c| c == b';').unwrap_or(val.len())]);
-                self.ctype.push(&main[..main.len().min(48)]);
-                self.kind = if eq_ci(main, b"text/html") || eq_ci(main, b"application/xhtml+xml") {
-                    Kind::Html
-                } else if eq_ci(main, b"text/plain") {
-                    Kind::Text
-                } else {
-                    Kind::Other
-                };
-                // charset=iso-8859-1 or windows-1252: one byte, one letter
-                let mut rest = val;
-                while let Some(p) = rest.iter().position(|&c| c == b';') {
-                    rest = &rest[p + 1..];
-                    let part = trim(&rest[..rest.iter().position(|&c| c == b';').unwrap_or(rest.len())]);
-                    if part.len() > 8 && eq_ci(&part[..8], b"charset=") {
-                        let cs = trim_quotes(&part[8..]);
-                        self.latin1 = eq_ci(cs, b"iso-8859-1") || eq_ci(cs, b"windows-1252") || eq_ci(cs, b"latin1");
-                    }
+            }
+        } else if eq_ci(key, b"content-type") {
+            self.ctype.clear();
+            let main = trim(&val[..val.iter().position(|&c| c == b';').unwrap_or(val.len())]);
+            self.ctype.push(&main[..main.len().min(48)]);
+            self.kind = if eq_ci(main, b"text/html") || eq_ci(main, b"application/xhtml+xml") {
+                Kind::Html
+            } else if eq_ci(main, b"text/plain") {
+                Kind::Text
+            } else {
+                Kind::Other
+            };
+            // charset=iso-8859-1 or windows-1252: one byte, one letter
+            let mut rest = val;
+            while let Some(p) = rest.iter().position(|&c| c == b';') {
+                rest = &rest[p + 1..];
+                let part = trim(&rest[..rest.iter().position(|&c| c == b';').unwrap_or(rest.len())]);
+                if part.len() > 8 && eq_ci(&part[..8], b"charset=") {
+                    let cs = trim_quotes(&part[8..]);
+                    self.latin1 = eq_ci(cs, b"iso-8859-1") || eq_ci(cs, b"windows-1252") || eq_ci(cs, b"latin1");
                 }
             }
         }
+    }
+
+    fn finish_headers(&mut self) {
         if self.ctype.len() == 0 {
             self.kind = Kind::Html; // no Content-Type: read it as a page, as other browsers do
         }
-        if te_seen {
+        if self.te_seen {
             self.length = None; // RFC 9112 6.3: chunked wins over Content-Length
         }
         self.state = if self.status == 204 || self.status == 304 || self.length == Some(0) {

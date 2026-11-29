@@ -58,6 +58,8 @@ grade() {
         _f "boot services were never exited; the kernel never took the machine over"
     has '^\[pc\] frame pool: [1-9][0-9]* frames .* at 0x[0-9a-f]+, above the kernel heap arena' ||
         _f "the frame pool is missing or NOT above the heap's arena"
+    has '^\[pc\] adopted <4 GiB frame pool: [1-9][0-9]* frames .* at 0x[0-9a-f]+\.\.0x[0-9a-f]+, disjoint from the kernel heap arena' ||
+        _f "the adopted <4 GiB frame pool is missing or overlaps the heap's arena"
     has '^\[pc\] GDT loaded \(kernel code selector 0x8\)$' ||
         _f "the kernel's own GDT was not loaded (CS is not 0x8)"
     has '^\[pc\] IDT loaded; breakpoint exception taken and returned \(1\)$' ||
@@ -98,7 +100,8 @@ GREEN='[pc] Mansa x86-64 (PC), started by UEFI firmware
 [pc] GOP framebuffer 1280x800 (stride 1280) at 0x80000000, BGR
 [pc] UEFI memory map: 99 entries, 249 MiB usable after exit, largest free region 163 MiB at 0x1780000
 [pc] boot services exited; the firmware is gone, the kernel owns the machine
-[pc] frame pool: 4096 frames (16 MiB) at 0xcdf0000, above the kernel heap arena ending 0xcdef9e0
+[pc] frame pool: 512 frames (2 MiB) at 0xcdf0000, above the kernel heap arena ending 0xcdef9e0
+[pc] adopted <4 GiB frame pool: 16384 frames (64 MiB) at 0x1800000..0x5800000, disjoint from the kernel heap arena (0xccef9e0..0xcdef9e0)
 [pc] GDT loaded (kernel code selector 0x8)
 [pc] IDT loaded; breakpoint exception taken and returned (1)
 [pc] local APIC (xAPIC at 0xfee00000) timer: 10 interrupts taken
@@ -132,6 +135,7 @@ selftest() {
     arm crlf-and-escapes green < <(printf '%s\n' "$GREEN" | sed 's/$/\r/; 1s/^/\x1b[2J\x1b[01;01H/')
     arm never-exited red < <(printf '%s\n' "$GREEN" | grep -v 'boot services exited')
     arm pool-below-arena red < <(printf '%s\n' "$GREEN" | sed 's/, above the kernel/, NOT above the kernel/')
+    arm adopted-overlap red < <(printf '%s\n' "$GREEN" | sed 's/, disjoint from the kernel/, OVERLAPPING the kernel/')
     arm too-few-ticks red < <(printf '%s\n' "$GREEN" | sed 's/timer: 10 interrupts/timer: 3 interrupts/')
     arm no-timer red < <(printf '%s\n' "$GREEN" | grep -v 'local APIC')
     arm breakpoint-missed red < <(printf '%s\n' "$GREEN" | sed 's/returned (1)/returned (0)/')
@@ -145,7 +149,7 @@ selftest() {
     arm empty-log red < /dev/null
     rm -rf "$D"
     echo "  grader selftest: $pass ok / $bad FAIL"
-    [ "$bad" -eq 0 ] && [ "$pass" -eq 14 ]
+    [ "$bad" -eq 0 ] && [ "$pass" -eq 15 ]
 }
 
 # ------------------------------------------------------------------- driver --

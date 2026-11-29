@@ -50,6 +50,11 @@ pub fn note_region(start: u64, pages: u64, ty: u32) {
     }
 }
 
+/// Start and end addresses of the firmware region that held the entry stack.
+pub fn region() -> (u64, u64) {
+    (REGION_START.load(Ordering::Relaxed), REGION_END.load(Ordering::Relaxed))
+}
+
 /// After the kernel's own page tables are live (the firmware's may sit in this very region until then):
 /// paint below the live stack, inside the region, never below 1 MiB, at most PAINT_MAX.
 pub fn paint() {

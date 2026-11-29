@@ -1,0 +1,11 @@
+# userland/afri-admin-plan: pure #![no_std] #![forbid(unsafe_code)] SC-9 deterministic
+# preview-and-confirm AI server admin manifest compiler and fail-closed privilege validator (0 external crates).
+[package]
+name = "afri-admin-plan"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+
+[workspace]

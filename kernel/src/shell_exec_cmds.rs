@@ -4837,7 +4837,11 @@ fn cmd_append(line: &str, cmd: &str, rest: &str) {
         if vfs::write(name, &buf[..n + a]) {
             crate::kprintln!("appended {} bytes to {} ({} total)", a, name, n + a);
         } else {
-            crate::kprintln!("append: failed (name too long or filesystem full)");
+            if let Some(r) = vfs::new_name_refusal(name) {
+                crate::kprintln!("append: refused: {}; nothing written", r.text());
+            } else {
+                crate::kprintln!("append: failed (name too long or filesystem full)");
+            }
         }
     }
 }
@@ -10700,6 +10704,23 @@ fn cmd_ls(line: &str, cmd: &str, rest: &str) {
             n += 1;
         }
     }
+    // B1 / Condition 1.1: surface > 16 KiB AFRIVFS2 streamed blobs with their true stat size without taking flat slots.
+    vfs::v1_for_each_large(|name, size, mtime| {
+        if long {
+            if mtime > 0 {
+                let (y, mo, d, hh, mm, ss) = epoch_to_utc(mtime as u64);
+                crate::kprintln!(
+                    "{:>6}  {:04}-{:02}-{:02} {:02}:{:02}:{:02}  {}",
+                    size, y, mo, d, hh, mm, ss, name
+                );
+            } else {
+                crate::kprintln!("{:>6}  (unwritten---------)  {}", size, name);
+            }
+        } else {
+            crate::kprintln!("{:>6}  {}", size, name);
+        }
+        n += 1;
+    });
     // A7: a bundled app too big for the VFS exists only in the kernel image; it is listed so `nia NAME` is found.
     for (name, _) in crate::nia::BUNDLED {
         if let Some(b) = crate::nia::built_in_only(name) {
@@ -16946,6 +16967,7 @@ fn cmd_df(line: &str, cmd: &str, rest: &str) {
         capacity - bytes_used,
         if crate::virtio::blk_present() { "attached" } else { "none" }
     );
+    vfs::v1_df(); // AFR-0011 V3: the new file system's numbers, when it is mounted
 }
 
 /// `wc` (moved out of `exec` unchanged: the exec split)

@@ -28,4 +28,11 @@ zeroize = { version = "=1.9.1", default-features = false }
 [dev-dependencies]
 snow = "=0.9.6"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(poly1305_force_soft)',
+    'cfg(chacha20_force_soft)',
+    'cfg(curve25519_dalek_backend, values("serial"))',
+] }
+
 [workspace]

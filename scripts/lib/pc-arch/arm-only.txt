@@ -51,10 +51,6 @@ heap           -- the arena must sit in the image QEMU's -kernel loads at 0x4000
 # drives it on the ARM machine at 640x480, pc-desk / pc-desktop grade it on the PC.
 desk           (the phone's desktop on ramfb, kernel/src/afriui/arm_canvas.rs; the PC's is graded by pc-desk)
 #
-# Sovereign Mesh Phase 0 (10 Nov 2026): built into the ARM kernel only, on virtio-net + virtio-rng. The PC
-# kernel has the hardened DRBG but no mesh module yet; these leave the list when the PC port lands.
-mesh-kernel    -- `mesh selftest` / `mesh id`: the mesh module is in the ARM kernel only
-mesh-phase0    -- two ARM machines over virtio-net + scripts/mesh-bridge.py
 stackwater     -- `stack`: paint high-water of the ARM boot and secondary stacks (kernel/src/stackwater.rs)
 stackguard     -- `stack guards` / `stack overflow-test`: the ARM boot-stack guards (paging::init L2K/L3S)
 perf           -- the ARM benchmark rig (qemu-system-aarch64 -kernel); pc-perf is its PC twin
@@ -73,6 +69,10 @@ el0-ptr        -- an AArch64 EL0 program and the ARM SYS_AI / SYS_SPEAK refusal 
 arm-vmo        -- AArch64 EL0 programs for calls 32 to 34 (process memory); pc-vmo is its PC twin
 arm-cell3      -- AArch64 EL0 programs for calls 64 to 68 (the cell window, served by idle); pc-cell3 is its PC twin
 arm-net3       -- AArch64 EL0 programs for calls 72 to 76 (the network, served by idle); pc-net3 is its PC twin
+arm-rt3        -- AArch64 EL0 programs for calls 77 and 78 (random_fill, time_now); pc-rt3 is its PC twin
+arm-dial20     -- the ARM kernel's own TCP dialled 30 times back to back (the dira redirect flake, 22 Nov)
 pan            -- ARM PAN (ID_AA64MMFR1) and the LDTR/STTR door; the PC's twin is SMAP in pc-userptr
 el0-ptr-max   -- el0-ptr on QEMU -cpu max (ARM PAN); the PC's twin is pc-userptr on -cpu max
 arm-rt79       -- AArch64 EL0 programs for call 79 (clock_monotonic); pc-rt79 is its PC twin
+arm-private-console -- the ARM release image's PL011 (the private console's ARM switch); pc-private-console is its PC twin
+sleep-masked   -- AArch64 EL0 SYS_SLEEP (P3, sleepgap kill); pc-sleep-masked is its PC twin

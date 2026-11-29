@@ -99,7 +99,7 @@ pub fn from_user(ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         return Err(E_FAULT);
     }
     // SAFETY: every page of [ptr, ptr+len) is present and USER in the current space (checked), and `dst` is ours.
-    unsafe { copy(ptr as *const u8, dst.as_mut_ptr(), dst.len()) };
+    unsafe { copy(ptr as *const u8, dst.as_mut_ptr(), dst.len()) }; // c2: a ring-3 address, through the door
     Ok(())
 }
 
@@ -109,7 +109,7 @@ pub fn to_user(ptr: u64, src: &[u8]) -> Result<(), i64> {
         return Err(E_FAULT);
     }
     // SAFETY: every page of [ptr, ptr+len) is present, USER and writable in the current space (checked).
-    unsafe { copy(src.as_ptr(), ptr as *mut u8, src.len()) };
+    unsafe { copy(src.as_ptr(), ptr as *mut u8, src.len()) }; // c2: a ring-3 address, through the door
     Ok(())
 }
 

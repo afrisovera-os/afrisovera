@@ -1,0 +1,6 @@
+zebra
+apple
+mango
+apple
+banana
+cherry

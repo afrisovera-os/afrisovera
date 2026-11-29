@@ -158,14 +158,21 @@ fn prologue() -> [u8; 25] {
     p
 }
 
-/// Wall-clock seconds (PL031 on virt; 0 where the board has no RTC we read).
+/// Wall-clock seconds (CMOS RTC on PC; PL031 on ARM virt; 0 where the board has no RTC we read).
 fn now_unix() -> u64 {
-    #[cfg(not(feature = "board-raspi"))]
-    // SAFETY: the board's resolved RTC base is a mapped, readable MMIO register.
-    let t = unsafe { core::ptr::read_volatile(crate::board::resolved().rtc as *const u32) } as u64;
-    #[cfg(feature = "board-raspi")]
-    let t = 0u64;
-    t
+    #[cfg(feature = "pc")]
+    {
+        crate::cmos::epoch()
+    }
+    #[cfg(not(feature = "pc"))]
+    {
+        #[cfg(not(feature = "board-raspi"))]
+        // SAFETY: the board's resolved RTC base is a mapped, readable MMIO register.
+        let t = unsafe { core::ptr::read_volatile(crate::board::resolved().rtc as *const u32) } as u64;
+        #[cfg(feature = "board-raspi")]
+        let t = 0u64;
+        t
+    }
 }
 
 fn hex8(k: &[u8]) -> [u8; 16] {
@@ -449,10 +456,39 @@ pub fn send(ip: [u8; 4], port: u16, text: &[u8], wait_ms: u64) -> bool {
         "[mesh] dialing {}.{}.{}.{}:{} as {}",
         ip[0], ip[1], ip[2], ip[3], port, s(&hex8(&pk))
     );
+    #[cfg(feature = "pc")]
+    let _route = if ip[0] == 10 && ip[1] == 0 && ip[2] == 2 {
+        None
+    } else {
+        if !crate::virtio::lease_stoppable() {
+            crate::kprintln!("[mesh] send REFUSED: no address from the router");
+            return false;
+        }
+        match crate::virtio::route_open(ip, "[mesh]", "peer") {
+            Ok(r) => Some(r),
+            Err(e) => {
+                use crate::virtio::RouteErr;
+                let why = match e {
+                    RouteErr::NoCard => "no card",
+                    RouteErr::NoLease => "no address from the router",
+                    RouteErr::NoRoute => "no router",
+                    RouteErr::NoArp(_) => "the next hop did not answer ARP",
+                    RouteErr::Busy => "network busy",
+                    RouteErr::Stopped => "stopped",
+                };
+                crate::kprintln!("[mesh] send REFUSED: no route to peer ({})", why);
+                return false;
+            }
+        }
+    };
     let mut framer = Framer::new();
     let mut st = IState::WaitM2(hs);
-    let mut confirmed = false;
+    let confirmed = core::cell::Cell::new(false);
+    #[cfg(feature = "pc")]
+    let handler_called = core::cell::Cell::new(false);
     let mut handler = |input: &[u8], out: &mut Vec<u8>| -> bool {
+        #[cfg(feature = "pc")]
+        handler_called.set(true);
         framer.push(input);
         loop {
             let f = match framer.next() {
@@ -489,7 +525,7 @@ pub fn send(ip: [u8; 4], port: u16, text: &[u8], wait_ms: u64) -> bool {
                     let (rtype, _) = open_record(&mut link, &f)?;
                     if rtype == REC_CLOSE {
                         crate::kprintln!("[mesh] peer CLOSED the link after the bundle");
-                        confirmed = true;
+                        confirmed.set(true);
                         Ok(false)
                     } else {
                         Err(MeshError::Unexpected)
@@ -509,8 +545,15 @@ pub fn send(ip: [u8; 4], port: u16, text: &[u8], wait_ms: u64) -> bool {
         }
     };
     crate::virtio::net_tcp_dial_with(ip, port, &first, wait_ms, &mut handler);
-    crate::kprintln!("[mesh] send done: {}", if confirmed { "delivered" } else { "NOT confirmed" });
-    confirmed
+    #[cfg(feature = "pc")]
+    if !confirmed.get() && !handler_called.get() && ip == [10, 0, 2, 2] {
+        // On PC, boot DHCP resolves the gateway MAC early, so a 2-guest bridge run can dial just before the peer
+        // enters `mesh listen`. Retry once if no handshake bytes arrived yet.
+        crate::virtio::net_tcp_dial_with(ip, port, &first, wait_ms, &mut handler);
+    }
+    let ok = confirmed.get();
+    crate::kprintln!("[mesh] send done: {}", if ok { "delivered" } else { "NOT confirmed" });
+    ok
 }
 
 // ---------------------------------------------------------------------------------------------------------------

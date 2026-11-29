@@ -217,6 +217,11 @@ static mut EMU_TX: u64 = 0;
 static EMU_POLLING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Polls skipped because one was already running (`lsvirtio`).
 static EMU_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static EMU_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn emu_active() -> bool {
+    EMU_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+}
 
 unsafe fn emu_r(off: u64) -> u32 {
     let e = &*core::ptr::addr_of!(EMU);
@@ -492,21 +497,254 @@ pub(super) unsafe fn dsb() {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Find the virtio PCI devices, log them, and bring each one up with the shared driver's
-/// own set-up routine (the same calls, in the same order, as the ARM `init`).
+/// Auxiliary `virtio-net-pci` NICs (`unit >= 1`, `MAX_AUX = 3`): allocated lazily from `frame::alloc_run`
+/// (`9` frames = `36 KiB` each, `0 B` `.bss`) when multiple `-device virtio-net-pci` adapters exist.
+const MAX_AUX: usize = 3;
+const AUX_QSZ: usize = 8;
+const AUX_BUF: usize = 2048;
+const AUX_FRAMES: usize = 9; // frame 0: RX/TX rings; frames 1..5: RX bufs; frames 5..9: TX bufs
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct AuxDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[derive(Clone, Copy)]
+struct AuxNet {
+    base: u64,
+    common: u64,
+    notify: u64,
+    mult: u32,
+    dma_pa: usize,
+    rx_used_cur: u16,
+    tx_avail_cur: u16,
+    mac: [u8; 6],
+}
+
+impl AuxNet {
+    const fn empty() -> Self {
+        Self { base: 0, common: 0, notify: 0, mult: 0, dma_pa: 0, rx_used_cur: 0, tx_avail_cur: 0, mac: [0; 6] }
+    }
+}
+
+static mut AUX_NETS: [AuxNet; MAX_AUX] = [AuxNet::empty(); MAX_AUX];
+
+unsafe fn aux_setup(aux_idx: usize, dv: Dev) -> bool {
+    if aux_idx >= MAX_AUX || dv.common == 0 {
+        return false;
+    }
+    let Some(pa) = crate::frame::alloc_run(AUX_FRAMES, 4096) else {
+        return false;
+    };
+    let c = dv.common;
+    wr8(c + C_STATUS, 0);
+    let (t0, hz) = (crate::timer::cycles(), crate::timer::hz().max(1));
+    while rd8(c + C_STATUS) != 0 {
+        if crate::timer::cycles().wrapping_sub(t0) > hz {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    wr8(c + C_STATUS, 1 | 2); // ACKNOWLEDGE | DRIVER
+    wr32(c + C_GFSELECT, 0);
+    wr32(c + C_GF, 0);
+    wr32(c + C_GFSELECT, 1);
+    wr32(c + C_GF, 1); // VIRTIO_F_VERSION_1
+    wr8(c + C_STATUS, 1 | 2 | 8); // FEATURES_OK
+    if rd8(c + C_STATUS) & 8 == 0 {
+        crate::frame::free_run(pa, AUX_FRAMES);
+        return false;
+    }
+
+    // Ring offsets in frame 0 (4096 B):
+    //   RX: desc @ 0, avail @ 256, used @ 512
+    //   TX: desc @ 2048, avail @ 2304, used @ 2560
+    let setups = [(0u16, 0u64, 256u64, 512u64), (1u16, 2048u64, 2304u64, 2560u64)];
+    for (qi, doff, aoff, uoff) in setups {
+        wr16(c + C_Q_SELECT, qi as u32);
+        wr16(c + C_Q_SIZE, AUX_QSZ as u32);
+        let da = pa as u64 + doff;
+        let aa = pa as u64 + aoff;
+        let ua = pa as u64 + uoff;
+        wr32(c + C_Q_DESC, da as u32);
+        wr32(c + C_Q_DESC + 4, (da >> 32) as u32);
+        wr32(c + C_Q_DRIVER, aa as u32);
+        wr32(c + C_Q_DRIVER + 4, (aa >> 32) as u32);
+        wr32(c + C_Q_DEVICE, ua as u32);
+        wr32(c + C_Q_DEVICE + 4, (ua >> 32) as u32);
+        wr16(c + C_Q_ENABLE, 1);
+    }
+
+    let v0 = crate::mem::virt_of(pa as u64);
+    let rxd = v0.cast::<AuxDesc>();
+    let rx_avail_ring = v0.add(256 + 4).cast::<u16>();
+    for i in 0..AUX_QSZ {
+        let buf_pa = (pa + 4096 + i * AUX_BUF) as u64;
+        write_volatile(rxd.add(i), AuxDesc { addr: buf_pa, len: AUX_BUF as u32, flags: 2, next: 0 });
+        write_volatile(rx_avail_ring.add(i), i as u16);
+    }
+    dsb();
+    write_volatile(v0.add(256 + 2).cast::<u16>(), AUX_QSZ as u16);
+    dsb();
+
+    wr8(c + C_STATUS, 1 | 2 | 8 | 4); // DRIVER_OK
+    // Notify RX queue 0.
+    wr16(c + C_Q_SELECT, 0);
+    let noff = rd16(c + C_Q_NOFF) as u64;
+    wr16(dv.notify + noff * dv.mult as u64, 0);
+
+    let mut mac = [0u8; 6];
+    for (i, m) in mac.iter_mut().enumerate() {
+        *m = rd8(dv.base + R_CONFIG + i as u64) as u8;
+    }
+    AUX_NETS[aux_idx] = AuxNet {
+        base: dv.base,
+        common: dv.common,
+        notify: dv.notify,
+        mult: dv.mult,
+        dma_pa: pa,
+        rx_used_cur: 0,
+        tx_avail_cur: 0,
+        mac,
+    };
+    true
+}
+
+pub fn aux_send(unit: usize, frame: &[u8]) -> bool {
+    if unit == 0 || unit > MAX_AUX || frame.is_empty() || frame.len() + VNET_HDR > AUX_BUF {
+        return false;
+    }
+    // SAFETY: single core; bounds checked.
+    unsafe {
+        let a = &mut (*core::ptr::addr_of_mut!(AUX_NETS))[unit - 1];
+        if a.dma_pa == 0 {
+            return false;
+        }
+        let v0 = crate::mem::virt_of(a.dma_pa as u64);
+        let mut tx_used = read_volatile(v0.add(2560 + 2).cast::<u16>());
+        if a.tx_avail_cur.wrapping_sub(tx_used) >= AUX_QSZ as u16 {
+            let (t0, hz) = (crate::timer::cycles(), crate::timer::hz().max(1));
+            while a.tx_avail_cur.wrapping_sub(tx_used) >= AUX_QSZ as u16 {
+                if crate::timer::cycles().wrapping_sub(t0) >= hz / 50 {
+                    return false;
+                }
+                core::hint::spin_loop();
+                tx_used = read_volatile(v0.add(2560 + 2).cast::<u16>());
+            }
+        }
+        let slot = (a.tx_avail_cur as usize) % AUX_QSZ;
+        let tx_buf_pa = (a.dma_pa + 4096 + 4 * 4096 + slot * AUX_BUF) as u64;
+        let tx_buf = crate::mem::virt_of(tx_buf_pa);
+        core::ptr::write_bytes(tx_buf, 0, VNET_HDR);
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), tx_buf.add(VNET_HDR), frame.len());
+        let txd = v0.add(2048).cast::<AuxDesc>();
+        write_volatile(txd.add(slot), AuxDesc { addr: tx_buf_pa, len: (VNET_HDR + frame.len()) as u32, flags: 0, next: 0 });
+        let tx_avail_ring = v0.add(2304 + 4).cast::<u16>();
+        write_volatile(tx_avail_ring.add(slot), slot as u16);
+        dsb();
+        a.tx_avail_cur = a.tx_avail_cur.wrapping_add(1);
+        write_volatile(v0.add(2304 + 2).cast::<u16>(), a.tx_avail_cur);
+        dsb();
+        wr16(a.common + C_Q_SELECT, 1);
+        let noff = rd16(a.common + C_Q_NOFF) as u64;
+        wr16(a.notify + noff * a.mult as u64, 1);
+        true
+    }
+}
+
+pub fn aux_rx_ready(unit: usize) -> bool {
+    if unit == 0 || unit > MAX_AUX {
+        return false;
+    }
+    // SAFETY: single core; bounds checked.
+    unsafe {
+        let a = &(*core::ptr::addr_of!(AUX_NETS))[unit - 1];
+        if a.dma_pa == 0 {
+            return false;
+        }
+        let used_idx = read_volatile(crate::mem::virt_of(a.dma_pa as u64).add(512 + 2).cast::<u16>());
+        used_idx != a.rx_used_cur
+    }
+}
+
+pub fn aux_recv(unit: usize, dst: &mut [u8]) -> Option<usize> {
+    if unit == 0 || unit > MAX_AUX {
+        return None;
+    }
+    // SAFETY: single core; bounds checked.
+    unsafe {
+        let a = &mut (*core::ptr::addr_of_mut!(AUX_NETS))[unit - 1];
+        if a.dma_pa == 0 {
+            return None;
+        }
+        let v0 = crate::mem::virt_of(a.dma_pa as u64);
+        let used_idx = read_volatile(v0.add(512 + 2).cast::<u16>());
+        if used_idx == a.rx_used_cur {
+            return None;
+        }
+        let u_slot = (a.rx_used_cur as usize) % AUX_QSZ;
+        let elem = v0.add(512 + 4 + u_slot * 8).cast::<u32>();
+        let id = read_volatile(elem) as usize;
+        let len = read_volatile(elem.add(1)) as usize;
+        a.rx_used_cur = a.rx_used_cur.wrapping_add(1);
+        let mut out_len = 0usize;
+        if id < AUX_QSZ && len > VNET_HDR {
+            let rx_buf = crate::mem::virt_of((a.dma_pa + 4096 + id * AUX_BUF) as u64);
+            let n = (len - VNET_HDR).min(dst.len());
+            core::ptr::copy_nonoverlapping(rx_buf.add(VNET_HDR), dst.as_mut_ptr(), n);
+            out_len = n;
+        }
+        if id < AUX_QSZ {
+            let rx_avail_idx = read_volatile(v0.add(256 + 2).cast::<u16>());
+            let rxd = v0.cast::<AuxDesc>();
+            let rx_buf_pa = (a.dma_pa + 4096 + id * AUX_BUF) as u64;
+            write_volatile(rxd.add(id), AuxDesc { addr: rx_buf_pa, len: AUX_BUF as u32, flags: 2, next: 0 });
+            write_volatile(v0.add(256 + 4).cast::<u16>().add((rx_avail_idx as usize) % AUX_QSZ), id as u16);
+            dsb();
+            write_volatile(v0.add(256 + 2).cast::<u16>(), rx_avail_idx.wrapping_add(1));
+            dsb();
+            wr16(a.common + C_Q_SELECT, 0);
+            let noff = rd16(a.common + C_Q_NOFF) as u64;
+            wr16(a.notify + noff * a.mult as u64, 0);
+        }
+        Some(out_len)
+    }
+}
+
+/// Find the virtio PCI devices, initialize multi-NIC `[NicSlot; 8]`, and bring each device up.
 pub fn init() {
     scan();
-    // No virtio NIC but an Intel one: present it to the driver as virtio-net (see the top).
+    // Collect any hardware virtio-net-pci MACs before initializing `nic::SLOTS`.
+    let mut vmacs = [[0u8; 6]; MAX_DEVS];
+    let mut nvm = 0usize;
     // SAFETY: single-threaded bring-up.
     unsafe {
-        if !DEVS[..NDEVS].iter().any(|d| d.id == DEV_NET) && NDEVS < MAX_DEVS && crate::nic::init() {
+        for dv in &DEVS[..NDEVS] {
+            if dv.id == DEV_NET && dv.common != 0 && nvm < MAX_DEVS {
+                for (i, b) in vmacs[nvm].iter_mut().enumerate() {
+                    *b = rd8(dv.base + R_CONFIG + i as u64) as u8;
+                }
+                nvm += 1;
+            }
+        }
+    }
+    let has_nic = crate::nic::init_with_virtio(&vmacs[..nvm]);
+    // No virtio-net-pci but an Intel / Realtek / USB / Wi-Fi NIC: present primary eth0 as emulated virtio-net.
+    // SAFETY: single-threaded bring-up.
+    unsafe {
+        if nvm == 0 && NDEVS < MAX_DEVS && has_nic {
             let mac = crate::nic::mac();
-            let cfg = core::ptr::addr_of_mut!(EMU_CFG) as *mut u8;
+            let cfg = core::ptr::addr_of_mut!(EMU_CFG).cast::<u8>();
             for (i, b) in mac.iter().enumerate() {
                 *cfg.add(i) = *b;
             }
             *cfg.add(6) = 1; // VIRTIO_NET_S_LINK_UP
             EMU_BASE = cfg as u64 - R_CONFIG;
+            EMU_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
             DEVS[NDEVS] = Dev { base: EMU_BASE, id: DEV_NET, common: 0, notify: 0, mult: 0, bdf: (0, 0, 0) };
             NDEVS += 1;
         }
@@ -514,6 +752,7 @@ pub fn init() {
     // SAFETY: single-threaded bring-up.
     let devs = unsafe { DEVS };
     let n = unsafe { NDEVS };
+    let mut vnet_seen = 0usize;
     for (i, dv) in devs[..n].iter().enumerate() {
         let (b, d, f) = dv.bdf;
         if dv.common == 0 {
@@ -533,8 +772,14 @@ pub fn init() {
             }
             crate::asili::register("virtio-sound", crate::asili::Class::Audio, base, ok);
         } else if dv.id == DEV_NET {
-            let ok = super::net_setup(base);
-            crate::asili::register("virtio-net", crate::asili::Class::Net, base, ok);
+            if dv.common == 0 || vnet_seen == 0 {
+                let ok = super::net_setup(base);
+                crate::asili::register("virtio-net", crate::asili::Class::Net, base, ok);
+            } else {
+                let ok = unsafe { aux_setup(vnet_seen - 1, *dv) };
+                crate::kprintln!("[virtio] aux net eth{} virtio-net-pci {}", vnet_seen, if ok { "ready" } else { "FAILED" });
+            }
+            vnet_seen += 1;
         } else if dv.id == DEV_BLK {
             let ok = super::blk_setup(base);
             crate::asili::register("virtio-blk", crate::asili::Class::Storage, base, ok);
@@ -547,6 +792,28 @@ pub fn init() {
     }
     if n == 0 {
         crate::kprintln!("[virtio] no virtio PCI devices present (add -device virtio-net-pci)");
+    }
+}
+
+/// W7: attach an emulated virtio-net device for Wi-Fi after `wifi up` on laptops without a plugged wired NIC.
+pub fn emu_attach_wifi(mac: [u8; 6]) {
+    // SAFETY: called from shell context (`wifi up`) with interrupts on; single-core kernel.
+    unsafe {
+        let cfg = core::ptr::addr_of_mut!(EMU_CFG) as *mut u8; // c2: a static's own address (virtual, never DMA)
+        for (i, b) in mac.iter().enumerate() {
+            *cfg.add(i) = *b;
+        }
+        *cfg.add(6) = 1; // VIRTIO_NET_S_LINK_UP
+        if EMU_BASE != 0 && DEVS[..NDEVS].iter().any(|d| d.id == DEV_NET && d.common == 0) {
+            super::set_net_mac(mac);
+        } else if EMU_BASE == 0 && !DEVS[..NDEVS].iter().any(|d| d.id == DEV_NET) && NDEVS < MAX_DEVS {
+            EMU_BASE = cfg as u64 - R_CONFIG;
+            EMU_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+            DEVS[NDEVS] = Dev { base: EMU_BASE, id: DEV_NET, common: 0, notify: 0, mult: 0, bdf: (0, 0, 0) };
+            NDEVS += 1;
+            let ok = super::net_setup(EMU_BASE);
+            crate::asili::register("virtio-net", crate::asili::Class::Net, EMU_BASE, ok);
+        }
     }
 }
 

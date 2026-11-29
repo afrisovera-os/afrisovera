@@ -233,24 +233,50 @@ pub fn intercept(line: &str) -> bool {
                 crate::wifi::lookup(_rest)
             }
         }
-        // the laptop screen's backlight as the Intel graphics chip's PWM has it; `backlight selftest`: the decoding (reads only)
+        // the laptop screen's backlight as the Intel graphics chip's PWM has it; `backlight selftest` or `backlight set <10..100>`
         "backlight" => {
             if _rest == "selftest" {
                 crate::backlight::selftest()
+            } else if let Some(arg) = _rest.strip_prefix("set") {
+                if arg.is_empty() || arg.starts_with(' ') {
+                    crate::backlight::set(arg.trim())
+                } else {
+                    crate::backlight::show()
+                }
             } else {
                 crate::backlight::show()
             }
         }
+        // Skylake Gen9 Intel graphics Stage G1 read-only telemetry and self-test
+        "gfx" => crate::intel_gfx::command(_rest),
         // sensors S1: the GPS on a USB serial cable, if one has spoken (reads only; the position on the screen only)
         "sensors" => crate::gps::command(_rest),
         // every PCI, USB and ACPI device, each marked driven, class, missing or none needed; or one by its id (reads only)
         "hwscan" => crate::hwscan::command(_rest),
         // process memory for ring 3 (AFR-0001 7.6, Dira M3 S1): the vmo program's checks, frames back, pc-perf's times
         "vmotest" => crate::proc::vmo_test(),
+        // Wave 14A W14-2 Zero-Lag ZL-1 / ZL-3 / ZL-4 audit (test rig only)
+        "zerolagtest" => crate::proc::zerolag_test(_rest),
+        // a ring-3 sleep of 1000 ms and the longest gap between timer ticks meanwhile (suite pc-sleep-masked)
+        "sleepgap" => crate::process::run_sleep_gap(),
         // gap G2 on the PC: a ring-3 program hands every pointer-taking call kernel and bad addresses (suite pc-userptr)
         "uptrtest" => crate::proc::uptr_test(),
         // call 79 clock_monotonic for ring 3 (CLOCK_PLAN; suite pc-rt79): never backwards, whole microseconds
         "rt79test" => crate::proc::rt79_test(),
+        // C2 step 0 (suite pc-c2): the helpers phys_of, virt_of and mmio::map; c2probe stops the kernel (test rig only)
+        "c2check" => crate::mem::check(),
+        "c2probe" => crate::mem::probe(),
+        // C2 step 1 (pc-c2 boot 4, test rig only): dma_of handed a stack address from a driver-side file. The stop must
+        // name THIS file and line (dma_of's #[track_caller]), never mem.rs (the architect's NIC verdict, 22 Nov 2026)
+        "c2probedma" => {
+            if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+                crate::kprintln!("[mem] c2probedma refused: only the test rig (fw_cfg opt/afrisovera/test-grants) may stop the kernel");
+            } else {
+                let local = [0u8; 32];
+                let a = crate::mem::dma_of(local.as_ptr(), 32);
+                crate::kprintln!("[mem] c2probedma: dma_of gave {:#x} for a stack address: NOT STOPPED", a);
+            }
+        }
         // G2 part 3: the kernel reads a ring-3 page outside the door; SMAP must stop it (test rig only, halts)
         "smapprobe" => crate::proc::smap_probe(),
         // G2 part 3: a program sets RFLAGS.AC, then asks for a raw read; SMAP must still stop it (test rig only, halts)
@@ -258,6 +284,94 @@ pub fn intercept(line: &str) -> bool {
         // the cell window for ring 3 (AFR-0001 7.6 S2): the test rig only (fw_cfg opt/afrisovera/test-grants)
         "celltest3" => crate::proc::cell_test(),
         "nettest3" => crate::proc::net_test(),
+        "afrihostseed" => crate::proc::afrihost_seed(_rest.trim()),
+        "afrihost" => crate::proc::afrihost_run(),
+        "afrimailseed" => crate::proc::afrimail_seed(_rest.trim()),
+        "afrimail" => crate::proc::afrimail_run(_rest.trim()),
+        "afrirelay" | "afriingress" => {
+            let arg = _rest.trim();
+            if arg == "seed" {
+                crate::proc::afriingress_seed();
+            } else {
+                crate::proc::afrirelay_run(arg);
+            }
+        }
+        "afriadmin" => crate::afriadmin::cmd(_rest.trim()),
+        "afriwall" => {
+            let trimmed = _rest.trim();
+            let (sub, args) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+            match sub {
+                "" | "status" => crate::virtio::afriwall_status(),
+                "enable" => {
+                    let _ = crate::virtio::afriwall_enable();
+                }
+                "disable" => crate::virtio::afriwall_disable(),
+                "rotate" => {
+                    let _ = crate::virtio::afriwall_rotate_key();
+                }
+                "rule" => {
+                    let _ = crate::virtio::afriwall_set_rule(args.trim());
+                }
+                "dnat" => {
+                    let _ = crate::virtio::afriwall_dnat_cmd(args.trim());
+                }
+                "selftest" => {
+                    let _ = crate::virtio::afriwall_selftest();
+                }
+                "egresstest" => crate::proc::afriwall_egress_test(),
+                _ => crate::kprintln!("afriwall: usage: afriwall status|enable|disable|rotate|rule <...>|dnat <...>|selftest|egresstest"),
+            }
+        }
+        "afrinet" => {
+            let trimmed = _rest.trim();
+            let (sub, args) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+            match sub {
+                "" | "status" | "nic" => crate::virtio::afrinet_status(),
+                "zone" => crate::virtio::afrinet_set_zone(args.trim()),
+                "ip" => crate::virtio::afrinet_set_ip(args.trim()),
+                "forward" => match args.trim() {
+                    "on" | "1" | "enable" => crate::virtio::afrinet_forward(true),
+                    "off" | "0" | "disable" => crate::virtio::afrinet_forward(false),
+                    _ => crate::kprintln!("usage: afrinet forward on|off"),
+                },
+                "pump" => {
+                    let ms = args.trim().parse::<u64>().unwrap_or(500);
+                    crate::virtio::afrinet_pump_ms(ms);
+                }
+                "sqm" => {
+                    let sargs = args.trim();
+                    let (ssub, srest) = sargs.split_once(' ').unwrap_or((sargs, ""));
+                    match ssub {
+                        "" | "status" => crate::virtio::afrisqm_status(),
+                        "enable" => {
+                            let mut w = srest.split_whitespace();
+                            let flows = w.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(64);
+                            let cap = w.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1024);
+                            let _ = crate::virtio::afrisqm_enable(flows, cap);
+                        }
+                        "disable" => crate::virtio::afrisqm_disable(),
+                        "sattest" => {
+                            let _ = crate::virtio::afrisqm_saturation_test();
+                        }
+                        _ => crate::kprintln!("usage: afrinet sqm status|enable [flows cap]|disable|sattest"),
+                    }
+                }
+                "selftest" => {
+                    let _ = crate::virtio::afrinet_selftest();
+                }
+                "demuxtest" => {
+                    let _ = crate::virtio::afrinet_concurrent_demux_test(args.trim());
+                }
+                "hosttest" => crate::proc::afrinet_concurrent_host_test(args.trim()),
+                _ => crate::kprintln!(
+                    "afrinet: usage: afrinet status|zone <ethN wan|lan|dmz>|ip <ethN ip mask [gw]>|forward on|off|pump [ms]|sqm <subcmd>|selftest|demuxtest|hosttest"
+                ),
+            }
+        }
+        "afrilink" => crate::virtio::afrilink_cmd(_rest.trim()),
+        "afrispot" => crate::virtio::afrispot_cmd(_rest.trim()),
+        "rt3test" => crate::proc::rt_test(),
+        "texttest3" => crate::proc::text_test(),
         // Daraja, foreign processes (AFR-0001 7.7): `daraja selftest` checks the hook (nothing is changed). Every
         // other `daraja` line is the shared shell's Android permission bridge, unchanged.
         "daraja" if _rest == "selftest" => crate::foreign::selftest(),
@@ -265,6 +379,8 @@ pub fn intercept(line: &str) -> bool {
         "daraja" if _rest == "bench" => crate::foreign::bench(),
         // Daraja stage 0 step 3: a Linux test program through the bridge (test images with compat0; pc-compat0)
         "linux" => crate::foreign::linux_command(_rest),
+        // Daraja stage W0: a Windows PE32+ test program through daraja-win (test images with win0; pc-win0)
+        "win" => crate::foreign::windows_command(_rest),
         // a CDC-NCM adapter's block counters; `usbnettest ncm`: the NCM block parser's selftest (reads only)
         "usbnettest" => crate::xhci::ncm_command(_rest),
         // where AfriSovera's boot file and boot entry would go next to Windows (reads only)
@@ -384,6 +500,9 @@ pub fn intercept(line: &str) -> bool {
         }
         // this PC's details sent ONCE to the owner's main PC (tools/report-receiver.py); one-way
         "report" => crate::report::command(_rest),
+        // the same report pushed to the team's main PC, once or every few minutes, on screen; never a listener
+        // (DIAG_REMOTE_PLAN.md, architect's verdict 21 Nov 2026)
+        "diag" => crate::report::diag(_rest),
         // switching off and restarting (14 Nov 2026, the owner's HP): the friendly names too, and the files saved
         // first, as the power button does
         "shutdown" | "poweroff" => {
@@ -395,6 +514,9 @@ pub fn intercept(line: &str) -> bool {
             crate::psci::reboot();
         }
         "lse1000" => crate::e1000::list(),
+        "lsrtl" if _rest == "selftest" => {
+            let _ = crate::rtl8169::selftest();
+        }
         "lsrtl" => crate::rtl8169::list(),
         "lsusb" if _rest == "late" => crate::xhci::late_check(),
         "lsusb" if _rest == "late0" => crate::xhci::late0_check(),
@@ -406,6 +528,7 @@ pub fn intercept(line: &str) -> bool {
         "lsps2" if _rest == "late" => crate::ps2::late_check(),
         "lsps2" if _rest == "cfg" => crate::ps2::cfg_check(),
         "lsps2" => crate::ps2::list(),
+        "lsi2c" => crate::i2c_hid::command(_rest),
         "accel" => crate::ps2::accel_cmd(_rest),
         "usbaddr" => crate::xhci::addr_cmd(_rest),
         // the firmware's DSDT, SSDTs and FACP to the boot stick (AML rung C2; never MSDM or any other table)
@@ -424,6 +547,7 @@ pub fn intercept(line: &str) -> bool {
         "mic" if crate::nia::sound_busy("mic") => {} // an app's sound stream owns the device (N-A1a)
         "mic" => crate::hda::mic_cmd(_rest),
         "lssd" => crate::sdhci::list(),
+        "rtsx" => crate::rtsx::command(_rest),
         // sound through the PC's own HD Audio chip when there is no virtio-sound device
         // ... or through a USB headset or speaker, preferred when one is plugged in
         "audio" if _rest == "tone" && crate::nia::sound_busy("audio") => {} // an app owns the device (N-A1a)
@@ -439,7 +563,8 @@ pub fn intercept(line: &str) -> bool {
                 "nvme" => crate::nvme::claim(),
                 "sata" => crate::ahci::claim(),
                 "ide" => crate::ide::claim(),
-                "sd" | "emmc" => crate::sdhci::claim(),
+                "sd" => crate::sdhci::claim() || crate::rtsx::claim(),
+                "emmc" => crate::sdhci::claim(),
                 _ => {
                     crate::kprintln!("claimdisk: say which: claimdisk nvme, claimdisk sata, claimdisk ide, claimdisk sd or claimdisk emmc (only a BLANK disk can be claimed)");
                     return true;

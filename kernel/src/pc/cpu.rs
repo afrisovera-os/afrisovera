@@ -85,7 +85,15 @@ pub fn sti() {
 }
 pub fn hlt() {
     // SAFETY: waits for the next interrupt.
-    unsafe { asm!("hlt", options(nomem, nostack)) }
+    unsafe { asm!("hlt", options(nostack)) }
+}
+/// Open interrupts and halt as ONE step: `sti`'s one-instruction shadow then covers the `hlt`, so an interrupt that
+/// is already pending is taken during the halt and wakes it at once, never before it (where `sti(); hlt();`, two
+/// calls, would let it be served first and leave the `hlt` waiting for the next one). Interrupts are open on return;
+/// the caller masks them again.
+pub fn sti_hlt() {
+    // SAFETY: unmasks interrupts and waits for the next one; the IDT is loaded before any caller.
+    unsafe { asm!("sti", "hlt", options(nostack)) }
 }
 /// The ARM shell's idle instruction (`wfi`), on the PC: `hlt` until the next interrupt
 /// (the local APIC timer runs while the shell does). If interrupts happen to be masked,
@@ -127,7 +135,7 @@ pub fn idle_until(mut ready: impl FnMut() -> bool) -> bool {
         sti();
     } else {
         // SAFETY: re-enables interrupts and waits for the next one; the timer bounds the wait.
-        unsafe { asm!("sti", "hlt", options(nomem, nostack)) }
+        unsafe { asm!("sti", "hlt", options(nostack)) }
     }
     r
 }
@@ -244,6 +252,18 @@ pub fn load_gdt() {
 
 /// The stack ring 3's next trap lands on: the running process's own kernel stack, or the
 /// boot trap stack when `top` is 0.
+/// [start, end) of the CPU's own fixed stacks: the trap stack (TSS rsp0 and the syscall entry when no process has
+/// one) and the NMI, #DB and #MC IST stacks. `mem::phys_of` refuses them (C2 step 1a, step 0's gap 1).
+pub fn cpu_stacks() -> [(u64, u64); 4] {
+    let at = |p: u64, n: usize| (p, p + n as u64);
+    [
+        at(core::ptr::addr_of!(TRAP_STACK) as u64, core::mem::size_of::<TrapStack>()), // c2: a stack's own extent
+        at(core::ptr::addr_of!(NMI_STACK) as u64, core::mem::size_of::<IstStack>()), // c2: a stack's own extent
+        at(core::ptr::addr_of!(DB_STACK) as u64, core::mem::size_of::<IstStack>()), // c2: a stack's own extent
+        at(core::ptr::addr_of!(MC_STACK) as u64, core::mem::size_of::<IstStack>()), // c2: a stack's own extent
+    ]
+}
+
 pub fn set_rsp0(top: u64) {
     // SAFETY: single core, interrupts masked (the scheduler's callers); the CPU reads RSP0
     // only on the next privilege change, which cannot happen until this store is done.
@@ -636,6 +656,39 @@ pub fn load_idt() {
 
 pub static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
+/// The boot core's tick gap: the TSC at the last tick, and the longest gap between two ticks since `tick_gap_reset`
+/// (TSC cycles). A long gap is a stretch with interrupts masked (the drivers' masked-time rule; suite pc-sleep-masked).
+static TICK_LAST_TSC: AtomicU64 = AtomicU64::new(0);
+static TICK_GAP_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Start measuring the longest gap between ticks from now.
+pub fn tick_gap_reset() {
+    let irqs = interrupts_on();
+    if irqs {
+        cli();
+    }
+    TICK_LAST_TSC.store(crate::timer::cycles(), Ordering::Release);
+    TICK_GAP_MAX.store(0, Ordering::Release);
+    if irqs {
+        sti();
+    }
+}
+
+/// The longest gap between two ticks since `tick_gap_reset`, counting up to now, in microseconds.
+pub fn tick_gap_max_us() -> u64 {
+    let irqs = interrupts_on();
+    if irqs {
+        cli();
+    }
+    let last = TICK_LAST_TSC.load(Ordering::Acquire);
+    let max_ticks = TICK_GAP_MAX.load(Ordering::Acquire);
+    let now = crate::timer::cycles();
+    if irqs {
+        sti();
+    }
+    let max = max_ticks.max(now.saturating_sub(last));
+    ((max as u128).saturating_mul(1_000_000) / crate::timer::hz().max(1) as u128) as u64
+}
 
 const NAMES: [&str; 32] = [
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode",
@@ -666,10 +719,14 @@ extern "sysv64" fn pc_trap(f: &mut TrapFrame) {
         }
         TIMER_VECTOR => {
             TICKS.fetch_add(1, Ordering::Relaxed);
+            let now = crate::timer::cycles();
+            let prev = TICK_LAST_TSC.swap(now, Ordering::AcqRel);
+            TICK_GAP_MAX.fetch_max(now.saturating_sub(prev), Ordering::Relaxed);
             lapic_eoi();
             crate::virtio::emu_poll(); // frames the Intel NIC received -> the driver's RX ring
             crate::xhci::poll(); // USB keyboard reports -> console input
             crate::ps2::poll(); // PS/2 (built-in laptop) keyboard -> console input
+            crate::i2c_hid::poll(); // PNP0C50 HID-over-I2C touchpad (non-blocking 8 ms poll)
             crate::screen::tick(TICKS.load(Ordering::Relaxed)); // redraw a changed screen
             if f.cs & 3 == 3 {
                 crate::proc::preempt(f); // a ring-3 time slice ended
@@ -848,6 +905,7 @@ pub fn lapic_init(initial_count: u32) -> (bool, u64) {
     lapic_write(REG_TIMER_DIV, 0x3); //                     divide by 16
     lapic_write(REG_LVT_TIMER, TIMER_VECTOR as u32 | (1 << 17)); // periodic
     lapic_write(REG_TIMER_INIT, initial_count);
+    BOOT_TIMER_ON.store(initial_count != 0, Ordering::Relaxed);
     // SAFETY: plain reads of values set just above.
     unsafe { (X2APIC, APIC_MMIO) }
 }
@@ -920,6 +978,14 @@ pub fn send_ipi(dest: u32, vector: u64) {
 }
 
 pub fn lapic_timer_stop() {
+    BOOT_TIMER_ON.store(false, Ordering::Relaxed);
     lapic_write(REG_LVT_TIMER, 1 << 16); // masked
     lapic_write(REG_TIMER_INIT, 0);
+}
+
+/// The boot core's periodic timer is running (`lapic_init` started it, no `lapic_timer_stop` since): a `hlt` with
+/// interrupts open is then sure to wake within one tick (SYS_SLEEP's open wait relies on it).
+static BOOT_TIMER_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn boot_timer_on() -> bool {
+    BOOT_TIMER_ON.load(Ordering::Relaxed)
 }

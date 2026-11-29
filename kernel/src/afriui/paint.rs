@@ -33,6 +33,12 @@ pub(super) mod indic; // Devanagari: syllables and reordering around the font's 
 #[path = "shape.rs"]
 pub(super) mod shape; // Arabic shaped by the font's lookups, laid out by bidi
 
+#[path = "cluster_data.rs"]
+pub(super) mod cluster_data; // the segmenter's generated tables (tools/face/cluster_src.py, UCD 16.0.0)
+
+#[path = "cluster.rs"]
+pub(super) mod cluster; // grapheme clusters (UAX #29), one per text cell (call 69 cell_put_text)
+
 /// Which face the desk's proportional text uses: the outline font (true, the default) or the Sovereign bitmap face
 /// (`desk font bitmap`, kept as the fallback until premium step 5). The Terminal and cell windows keep the bitmap
 /// face either way until step 3.
@@ -135,6 +141,12 @@ static mut DCLIP: Rect = (0, 0, i32::MAX / 2, i32::MAX / 2);
 fn q() -> i64 {
     crate::canvas::q() as i64
 }
+/// The scale is 1x: the primitives take the pre-slice path, with no conversion at all (the performance engineer's
+/// bisect, 15 Nov: the conversions cost 12% of a 1x frame in a debug build).
+#[inline(always)]
+fn one() -> bool {
+    crate::canvas::q() == 4
+}
 /// A logical coordinate's physical pixel: ceil(v * Q / 4).
 pub(super) fn u(v: i32) -> i32 {
     let q = q();
@@ -178,6 +190,9 @@ fn ph() -> i32 {
 pub(super) fn dclip_p() -> Rect {
     // SAFETY: DCLIP is set and reset around a partial frame, in mainline only.
     let (dx, dy, dw, dh) = unsafe { DCLIP };
+    if one() {
+        return (dx, dy, dw, dh);
+    }
     let (x0, y0) = (u(dx), u(dy));
     (x0, y0, u(dx.saturating_add(dw)) - x0, u(dy.saturating_add(dh)) - y0)
 }
@@ -189,11 +204,56 @@ fn pbox(x: i32, y: i32, w: i32, h: i32) -> Rect {
 
 /// A logical rectangle, clipped to the box being redrawn, the screen and an app's window with its cut corner.
 fn rect(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    if one() {
+        return rect1(x, y, w, h, c);
+    }
     fill_p(u(x), u(y), u(x.saturating_add(w)), u(y.saturating_add(h)), c);
 }
 /// A physical rectangle (look.rs and text at physical sizes).
 pub(super) fn prect(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    if one() {
+        return rect1(x, y, w, h, c);
+    }
     fill_p(x, y, x.saturating_add(w), y.saturating_add(h), c);
+}
+/// `rect` at 1x: exactly the drawing before the scale (logical and physical pixels are the same).
+fn rect1(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    // SAFETY: DCLIP is set and reset around a partial frame, in mainline only.
+    let (dx, dy, dw, dh) = unsafe { DCLIP };
+    let (x0c, y0c) = (x.max(dx), y.max(dy));
+    let (w, h) = (
+        x.saturating_add(w).min(dx.saturating_add(dw)) - x0c,
+        y.saturating_add(h).min(dy.saturating_add(dh)) - y0c,
+    );
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (x, y) = (x0c, y0c);
+    let (mut x0, mut y0) = (x.max(0), y.max(0));
+    let (mut x1, mut y1) = (x.saturating_add(w).min(pw()), y.saturating_add(h).min(ph()));
+    // SAFETY: CLIP is set and cleared around an app's body drawing, in mainline only.
+    if let Some((cx, cy, cw, ch, k)) = unsafe { CLIP } {
+        x0 = x0.max(cx);
+        y0 = y0.max(cy);
+        x1 = x1.min(cx + cw);
+        y1 = y1.min(cy + ch);
+        let zone = cy + ch - k; // the rows the bottom-right cut runs through
+        if k > 0 && y1 > zone && x1 > cx + cw - k && x1 > x0 {
+            if y0 < zone {
+                crate::canvas::fill_rect(x0 as usize, y0 as usize, (x1 - x0) as usize, (zone - y0) as usize, c);
+            }
+            for yy in y0.max(zone)..y1 {
+                let r = (cx + cw - (yy - zone)).min(x1); // row j of the cut is inset by j + 1
+                if r > x0 {
+                    crate::canvas::fill_rect(x0 as usize, yy as usize, (r - x0) as usize, 1, c);
+                }
+            }
+            return;
+        }
+    }
+    if x1 > x0 && y1 > y0 {
+        crate::canvas::fill_rect(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize, c);
+    }
 }
 /// The physical pixels [x0, x1) x [y0, y1), clipped as `rect` clips. An app window's bottom-right cut is worked out
 /// per logical row (row j of the cut is inset by j + 1 logical pixels), so its steps scale with the window.
@@ -381,7 +441,7 @@ fn text(x0: i32, y0: i32, s: &[u8], c: u32, scale: i32) -> i32 {
     x
 }
 
-fn text_w(s: &[u8], scale: i32) -> i32 {
+pub(super) fn text_w(s: &[u8], scale: i32) -> i32 {
     if vector_on() {
         return vtext_w(s, face::CAP * scale);
     }
@@ -493,7 +553,7 @@ fn vshaped(x0: i32, y0: i32, s: &[u8], c: u32, cap: i32) -> i32 {
 /// Runs longer than this are drawn glyph by glyph and never cached.
 const RUN_MAX: usize = 120;
 const RUN_SLOTS: usize = 128;
-const RUN_ARENA: usize = 64 * 1024;
+#[cfg(not(target_arch = "x86_64"))] const RUN_ARENA: usize = 64 * 1024; // the PC's size, and why: the end of this file
 #[derive(Clone, Copy)]
 struct Run {
     hash: u32,
@@ -643,6 +703,9 @@ fn cover(x: i32, y: i32, w: usize, h: usize, cov: &[u8], c: u32, gamma: &[u8; 25
 /// One pixel of colour c at alpha a (1 to 254), clipped as `rect` clips (the box redrawn, the screen, an app's window
 /// and its cut corner): the edge pixels of corners and outlines, without `cover`'s slices.
 fn mix1(x: i32, y: i32, a: u8, c: u32) {
+    if one() {
+        return mix_1x(x, y, a, c);
+    }
     for yy in u(y)..u(y + 1) {
         for xx in u(x)..u(x + 1) {
             mix_p(xx, yy, a, c);
@@ -652,6 +715,9 @@ fn mix1(x: i32, y: i32, a: u8, c: u32) {
 
 /// `mix1` for one physical pixel (look.rs's edge pixels), clipped as `fill_p` clips.
 pub(super) fn mix_p(x: i32, y: i32, a: u8, c: u32) {
+    if one() {
+        return mix_1x(x, y, a, c);
+    }
     let (dx, dy, dw, dh) = dclip_p();
     if x < dx.max(0) || y < dy.max(0) || x >= (dx + dw).min(pw()) || y >= (dy + dh).min(ph()) {
         return;
@@ -670,6 +736,26 @@ pub(super) fn mix_p(x: i32, y: i32, a: u8, c: u32) {
     crate::canvas::mix(x as usize, y as usize, c, a as u32);
 }
 
+/// One pixel at 1x: exactly the drawing before the scale.
+fn mix_1x(x: i32, y: i32, a: u8, c: u32) {
+    // SAFETY: mainline only.
+    let (dx, dy, dw, dh) = unsafe { DCLIP };
+    if x < dx.max(0) || y < dy.max(0) || x >= dx.saturating_add(dw).min(pw()) || y >= dy.saturating_add(dh).min(ph()) {
+        return;
+    }
+    // SAFETY: mainline only.
+    if let Some((cx, cy, cw, ch, k)) = unsafe { CLIP } {
+        if x < cx || y < cy || x >= cx + cw || y >= cy + ch {
+            return;
+        }
+        let zone = cy + ch - k;
+        if k > 0 && y >= zone && x >= cx + cw - (y - zone) {
+            return;
+        }
+    }
+    crate::canvas::mix(x as usize, y as usize, c, a as u32);
+}
+
 /// `cover` with the coverage `stride` bytes a row; a stride of 0 reads the same row for every row (a flat alpha).
 fn cover_stride(x: i32, y: i32, w: usize, h: usize, cov: &[u8], stride: usize, c: u32, gamma: &[u8; 256]) {
     // physical pixels: its callers are text at its physical size and look.rs (section 29)
@@ -680,12 +766,22 @@ fn cover_stride(x: i32, y: i32, w: usize, h: usize, cov: &[u8], stride: usize, c
     let mut cutk = None;
     // SAFETY: mainline only.
     if let Some((cx, cy, cw, ch, k)) = unsafe { CLIP } {
-        x0 = x0.max(u(cx));
-        y0 = y0.max(u(cy));
-        x1 = x1.min(u(cx + cw));
-        y1 = y1.min(u(cy + ch));
-        if k > 0 && y1 > u(cy + ch - k) && x1 > u(cx + cw - k) {
-            cutk = Some((cx + cw, cy + ch - k));
+        if one() {
+            x0 = x0.max(cx);
+            y0 = y0.max(cy);
+            x1 = x1.min(cx + cw);
+            y1 = y1.min(cy + ch);
+            if k > 0 && y1 > cy + ch - k && x1 > cx + cw - k {
+                cutk = Some((cx + cw, cy + ch - k));
+            }
+        } else {
+            x0 = x0.max(u(cx));
+            y0 = y0.max(u(cy));
+            x1 = x1.min(u(cx + cw));
+            y1 = y1.min(u(cy + ch));
+            if k > 0 && y1 > u(cy + ch - k) && x1 > u(cx + cw - k) {
+                cutk = Some((cx + cw, cy + ch - k));
+            }
         }
     }
     if x1 <= x0 || y1 <= y0 {
@@ -705,9 +801,10 @@ fn cover_stride(x: i32, y: i32, w: usize, h: usize, cov: &[u8], stride: usize, c
         None => put(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize, &cov[at(x0, y0)..]),
         Some((right, zone)) => {
             // row j of the cut is inset by j + 1 logical pixels, as in `fill_p`
+            let one = one();
             for yy in y0..y1 {
-                let ly = lfloor(yy);
-                let r = if ly >= zone { x1.min(u(right - (ly - zone))) } else { x1 };
+                let ly = if one { yy } else { lfloor(yy) };
+                let r = if ly < zone { x1 } else if one { x1.min(right - (ly - zone)) } else { x1.min(u(right - (ly - zone))) };
                 if r > x0 {
                     put(x0 as usize, yy as usize, (r - x0) as usize, 1, &cov[at(x0, yy)..]);
                 }
@@ -781,14 +878,40 @@ pub(super) fn lintel_min_w() -> i32 {
 /// The narrowest lintel in a given language: its words for the unsigned mark and Close anyway are measured, as the
 /// title drawing draws them (the architect's condition 3, 13 Nov), so no language's mark is ever cut.
 pub(super) fn lintel_min_w_in(l: lang::Lang) -> i32 {
+    // the smallest the lintel ever draws: its text at 1x (a touch lintel too, when 2x would not fit: title_ts)
+    lintel_need(l, 1, true, true)
+}
+
+/// The lintel's width with its text at scale `ts`: the icon, a name cut to "..", the unsigned mark when `unsigned`,
+/// Close anyway when `offer`, and the title buttons, with their gaps.
+pub(super) fn lintel_need(l: lang::Lang, ts: i32, unsigned: bool, offer: bool) -> i32 {
     let touch = st().touch;
-    let ts = if touch { 2 } else { 1 };
     let isz = if touch { 16 } else { 12 };
     let bw = if touch { 44 } else { 22 };
-    let uw = text_w(lang::text_in(l, lang::Msg::TitleUnsigned), ts) + 10 * ts;
+    let uw = if unsigned { text_w(lang::text_in(l, lang::Msg::TitleUnsigned), ts) + 10 * ts + 6 * ts } else { 0 };
+    let any = if offer { anyway_w(l, ts) + 8 * ts } else { 0 };
     let dots = text_w(b"..", ts) + ts;
     let buttons = if touch { 2 * bw + 8 } else { 3 * bw + 12 }; // minimise (both), maximise (pointer), close
-    12 + isz + 8 + dots + 8 * ts + uw + 6 * ts + anyway_w(l, ts) + 8 * ts + buttons
+    12 + isz + 8 + dots + 8 * ts + uw + any + buttons
+}
+
+/// The scale of a window's title text: 1x with the pointer; 2x with touch, except an app's cell window whose whole
+/// title (its unsigned mark, and Close anyway, which can appear at any time) would not fit the window at 2x, as on a
+/// phone 360 px wide: then 1x, so the mark is never cut (the narrow desk, 22 Nov). The buttons keep their 44 px.
+pub(super) fn title_ts(a: usize) -> i32 {
+    if !st().touch {
+        return 1;
+    }
+    if APPS[a] != App::Cell {
+        return 2;
+    }
+    let unsigned = cell_owner().is_some_and(|o| !o.1);
+    let (_, _, w, _) = win_rect(a);
+    if lintel_need(lang::current(), 2, unsigned, true) <= w {
+        2
+    } else {
+        1
+    }
 }
 
 /// The width of the red Close anyway button: its word with 2 px a side at scale `ts`, and never narrower than the
@@ -868,6 +991,62 @@ fn andika_icon(x: i32, y: i32, s: i32, dim: bool) {
     }
     let ch = u(4).max(3);
     rect(x + u(14), y + u(18) + t - ch, u(3).max(2), ch, cursor); // the cursor after the last line
+}
+
+/// Hati's tile (OPEN_WITH_PLAN.md): a page of shea on laterite, a bold heading and three lines of text. Dim: the
+/// same drawing in the dark tones, while the shell is busy.
+fn hati_icon(x: i32, y: i32, s: i32, dim: bool) {
+    let u = |v: i32| v * s / 28;
+    let r = (s / 7).max(2);
+    let (ground, page, ink, head) =
+        if dim { (0x3A_24_1C, 0x5A_50_46, 0x3A_32_2C, 0x6A_5A_34) } else { (0x9A_3E_22, TEXT, 0x6A_5C_50, GOLD_DEEP) };
+    chip(x, y, s, s, r, ground);
+    let k = (s / 9).max(1); // the page's folded corner
+    cut(x + u(7), y + u(4), u(14), u(20), 0, k, 0, 0, page);
+    let t = u(2).max(1);
+    rect(x + u(9), y + u(8), u(8), t + 1, head); // the heading
+    for (j, w) in [(0, 10), (1, 10), (2, 6)] {
+        rect(x + u(9), y + u(13) + j * u(3), u(w), t.min(u(1).max(1)), ink);
+    }
+}
+
+/// Hesabu's tile (OPEN_WITH_PLAN.md): malachite with a three by three grid of cells, the chosen cell in gold. Dim:
+/// the same drawing in the dark tones, while the shell is busy.
+fn hesabu_icon(x: i32, y: i32, s: i32, dim: bool) {
+    let u = |v: i32| v * s / 28;
+    let r = (s / 7).max(2);
+    let (ground, cell, chosen) = if dim { (0x1C_36_2A, 0x4A_50_48, 0x6A_5A_34) } else { (0x1F_6E_4A, 0xD6_EF_E0, GOLD) };
+    chip(x, y, s, s, r, ground);
+    let g = u(1).max(1); // the gap between cells
+    let c = (u(18) - 2 * g) / 3;
+    let (x0, y0) = (x + (s - (3 * c + 2 * g)) / 2, y + (s - (3 * c + 2 * g)) / 2);
+    for j in 0..3 {
+        for k in 0..3 {
+            let col = if j == 1 && k == 1 { chosen } else { cell };
+            rect(x0 + k * (c + g), y0 + j * (c + g), c, c, col);
+        }
+    }
+}
+
+/// Dira's tile (Dira = compass in Swahili): deep ocean blue with a globe grid and a gold compass needle.
+fn dira_icon(x: i32, y: i32, s: i32) {
+    let u = |v: i32| v * s / 28;
+    let r = (s / 7).max(2);
+    chip(x, y, s, s, r, 0x16_3A_56);
+    cut_frame(x + u(5), y + u(5), u(18), u(18), u(5), u(5), u(5), u(5), 0x7E_B8_E6);
+    rect(x + u(6), y + s / 2, u(16), u(1).max(1), 0x7E_B8_E6);
+    rect(x + s / 2, y + u(6), u(1).max(1), u(16), 0x7E_B8_E6);
+    // gold compass diamond at the centre
+    chip(x + s / 2 - u(2), y + s / 2 - u(2), u(5).max(3), u(5).max(3), 1, GOLD);
+}
+
+/// A bundled app's tile by its CIRCLE_APPS index.
+fn app_icon(k: usize, x: i32, y: i32, s: i32, dim: bool) {
+    match CIRCLE_APPS[k].0 {
+        "hati.wasm" => hati_icon(x, y, s, dim),
+        "hesabu.wasm" => hesabu_icon(x, y, s, dim),
+        _ => andika_icon(x, y, s, dim),
+    }
 }
 
 fn icon(app: Option<App>, x: i32, y: i32, s: i32) {
@@ -1023,6 +1202,8 @@ fn spine() {
             }
         }
     }
+    let (dx, dy, ds) = dock_tile(NTILES + 1);
+    dira_icon(dx, dy, ds);
 
     // the foot, bottom up: clock, bell, power, network
     let mid = body / 2;
@@ -1073,6 +1254,110 @@ fn spine() {
     rect(cx - 1, cy - 9, 2, 8, c); // the bar
 }
 
+// ---- The trial mark (safe updates U4; the architect's note 1 and the desk designer's look, 15 Nov 2026) ----
+//
+// While a new version runs on trial, nothing is saved: the Spine says so for as long as the trial runs. A flat OCHRE
+// band with TERM_BG text (6.9:1), square corners, no hover or pressed change, a 2 px edge of diagonal caution stripes,
+// "TRIAL" alone on the upright Spine (the designer and the architect, 22 Nov: "unsaved" never fits its 36 px; the tap
+// says the rest); on the lying bar the phrase "TRIAL unsaved" (one string, so a right-to-left language keeps its own
+// order), left of the network and power glyphs when it fits there, else a strip the screen's width just above the bar, which the free
+// space gives up (`foot_h`), so it never covers a tile, a window or a panel. A sign, never a button. Opaque, drawn
+// after every see-through panel (the Spine, the Circle, a toast, the notifications list) and before the power panel.
+
+/// The room the phrase has on the lying bar on a screen w wide, from the app tiles to TRIAL_GLYPH_GAP before the
+/// network and power glyphs, less 6 px a side (shared with `fit_report`).
+pub(super) fn trial_bell_room(w: i32) -> i32 {
+    bar_right_at(w) - TRIAL_GLYPH_GAP - lying_tiles_end_at(w) - 12
+}
+
+/// The room the phrase has in the strip above the lying bar on a screen w wide: less the stripes and 6 px a side.
+pub(super) fn trial_strip_room(w: i32) -> i32 {
+    w - 2 * 2 - 2 * 6
+}
+
+/// Where the mark is: the upright band, beside the bell (the strip's height 0), or the strip above the bar.
+enum TrialPlace {
+    Upright,
+    Bell,
+    Strip,
+}
+
+fn trial_place() -> Option<TrialPlace> {
+    if trial_version() == 0 {
+        return None;
+    }
+    if !lying() {
+        return Some(TrialPlace::Upright);
+    }
+    if !trial_strip_forced() && text_w(lang::t(lang::Msg::TrialPhrase), 1) <= trial_bell_room(W()) {
+        Some(TrialPlace::Bell)
+    } else {
+        Some(TrialPlace::Strip)
+    }
+}
+
+/// The strip's height above the lying bar while it shows, else 0 (desk.rs `foot_h`).
+pub(super) fn trial_strip_h() -> i32 {
+    match trial_place() {
+        Some(TrialPlace::Strip) => TRIAL_STRIP_H,
+        _ => 0,
+    }
+}
+
+/// The mark's box: the upright band above the power button (30 px, the Spine's width), the run left of the bell, or
+/// the strip above the bar. The tap target is the whole box.
+fn trial_layout() -> Option<Rect> {
+    Some(match trial_place()? {
+        TrialPlace::Upright => {
+            let (_, py, _, _) = power_btn_box();
+            (0, py - 30, spine_w() - WEAVE, 30)
+        }
+        TrialPlace::Bell => {
+            // on the bar's row, ending TRIAL_GLYPH_GAP before the network and power glyphs (never over them or the bell)
+            let (_, by, _, bh) = bell_box();
+            let w = text_w(lang::t(lang::Msg::TrialPhrase), 1) + 12;
+            (bar_right_x() - TRIAL_GLYPH_GAP - w, by, w, bh)
+        }
+        TrialPlace::Strip => (0, H() - bar_h() - TRIAL_STRIP_H, W(), TRIAL_STRIP_H),
+    })
+}
+
+/// The mark's box, for the tap and the damage.
+pub(super) fn trial_box() -> Option<Rect> {
+    trial_layout()
+}
+
+fn trial_mark() {
+    let Some((x, y, w, h)) = trial_layout() else { return };
+    rect(x, y, w, h, OCHRE);
+    if !lying() {
+        // caution stripes along the top and bottom edges
+        for r in 0..2 {
+            let mut xx = x + r;
+            while xx < x + w {
+                rect(xx, y + r, 2, 1, TERM_BG);
+                rect(xx, y + h - 2 + r, 2, 1, TERM_BG);
+                xx += 5;
+            }
+        }
+        let a = lang::t(lang::Msg::TrialMark);
+        text(x + (w - text_w(a, 1)) / 2, y + (h - face::CAP) / 2, a, TERM_BG, 1);
+    } else {
+        // the stripes at the strip's two ends
+        for r in 0..2 {
+            let mut yy = y + r;
+            while yy < y + h {
+                rect(x + r, yy, 1, 2, TERM_BG);
+                rect(x + w - 2 + r, yy, 1, 2, TERM_BG);
+                yy += 5;
+            }
+        }
+        // the phrase centred as one line, in the order the language gives it
+        let p = lang::t(lang::Msg::TrialPhrase);
+        text(x + (w - text_w(p, 1)) / 2, y + (h - face::CAP) / 2, p, TERM_BG, 1);
+    }
+}
+
 /// The power panel: the menu (Shut down, Restart) or its confirm, beside the Spine's foot.
 fn power_panel() {
     let s = st();
@@ -1117,7 +1402,7 @@ fn bar() {
     let (t1, _, _) = dock_tile(1);
     rect((tx + ts + t1) / 2, ty + 6, 1, ts - 12, LINE);
     let foc = focused();
-    for i in 1..=NTILES {
+    for i in 1..=dock_shown() {
         let (tx, ty, ts) = dock_tile(i);
         let a = i - 1;
         if foc == Some(a) {
@@ -1169,7 +1454,13 @@ fn bar() {
         text(gx + 20, gy + 3, num(s.unread as u64, &mut t), TEXT, 1);
     }
     let mid_y = top + WEAVE + (bar_h() - WEAVE) / 2;
-    power_net(W() - 150, mid_y - 6, W() - 190, mid_y - 6);
+    if bar_narrow() {
+        // one column by the bell: the network glyph over power (the narrow bar, 22 Nov)
+        let x = bar_right_x();
+        power_net(x + 2, mid_y + 3, x + 4, mid_y - 15);
+    } else {
+        power_net(W() - 150, mid_y - 6, W() - 190, mid_y - 6);
+    }
 }
 
 /// The power glyph at (px, py) and the network glyph at (nx, ny), on the Spine or the bar.
@@ -1263,7 +1554,7 @@ fn window_whole(a: usize) {
     let band = 6; // the cloth: three woven rows (4 px was too thin to read focus at a glance, review S1)
     let isz = if s.touch { 16 } else { 12 };
     icon(Some(APPS[a]), x + 12, y + band + (th - band - isz) / 2, isz);
-    let ts = if s.touch { 2 } else { 1 };
+    let ts = title_ts(a);
     // an app's cell window wears its file name, and "unsigned" when it is not bundled or verified: the desk draws
     // both, and the app cannot set or cover them (afriui.md section 25, security-model.md section 4)
     let (name, signed) = match (APPS[a], cell_owner()) {
@@ -1415,7 +1706,17 @@ fn cell_app(x: i32, y: i32, w: i32, h: i32) {
                 rect(cx, top, CELL_W, CELL_H, GOLD);
                 fg = TERM_BG;
             }
-            cell_glyph(cx, top + 1, ch, fg);
+            let (off, len) = cell_side(c, r);
+            if len == CELL_CONT {
+                // the second half of a wide cluster: its first cell draws it
+            } else if len > 0 {
+                let wide = c + 1 < cols && cell_side(c + 1, r).1 == CELL_CONT;
+                let cw = CELL_W * if wide { 2 } else { 1 };
+                let o = off as usize;
+                cell_cluster(cx, top, cw, &cell_pool(r)[o..o + len as usize], fg);
+            } else {
+                cell_glyph(cx, top + 1, ch, fg);
+            }
             if here && shape == 1 {
                 rect(cx, top + 1, 1, face::CAP, GOLD);
             } else if here && shape == 3 {
@@ -1423,6 +1724,40 @@ fn cell_app(x: i32, y: i32, w: i32, h: i32) {
             }
         }
     }
+}
+
+/// The smallest cap a text cell's cluster is shrunk to (the architect's floor), and room above the cap for marks.
+const CELL_FIT_CAP: i32 = 8;
+
+/// A text cell's grapheme cluster (call 69): shaped through the face chain inside `vtext` (shape::layout's lookup, so
+/// a mark stays in its base's face), at the desk's cap with the capitals' top one row down as `cell_glyph` draws, so
+/// Latin in a text cell matches the bitmap cells beside it. Wider than its cell (or two), it shrinks down to cap 8,
+/// then is clipped; it is always clipped to its own cell box (13 rows), so a mark above the cap or ink past the edge
+/// never reaches a neighbour. A cluster no face has is the box, as `vtext` draws it.
+fn cell_cluster(cx: i32, top: i32, cw: i32, s: &[u8], c: u32) {
+    let mut cap = face::CAP;
+    let mut w = vtext_w(s, cap);
+    while w > cw && cap > CELL_FIT_CAP {
+        cap -= 1;
+        w = vtext_w(s, cap);
+    }
+    let x = if w < cw { cx + (cw - w) / 2 } else { cx };
+    // SAFETY: mainline only; the window's clip is put back right after.
+    let keep = unsafe { CLIP };
+    let (bx, by, bw, bh) = (cx, top, cw, CELL_H);
+    let cell = match keep {
+        Some((kx, ky, kw, kh, _)) => {
+            let (x0, y0) = (bx.max(kx), by.max(ky));
+            let (x1, y1) = ((bx + bw).min(kx + kw), (by + bh).min(ky + kh));
+            (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0), 0)
+        }
+        None => (bx, by, bw, bh, 0),
+    };
+    // SAFETY: as above.
+    unsafe { CLIP = Some(cell) };
+    vtext(x, top + 1 + (face::CAP - cap), s, c, cap);
+    // SAFETY: as above.
+    unsafe { CLIP = keep };
 }
 
 /// One cell's character: 33 to 126 from the face, centred in the 6 px cell as `mono` does; a space nothing;
@@ -1450,15 +1785,17 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
     text(x + 10, y + 6, lang::t(lang::Msg::FilesName), DIM, 1);
     let sz = lang::t(lang::Msg::FilesSize);
     text(x + split - 10 - text_w(sz, 1).max(34), y + 6, sz, DIM, 1);
-    rect(x + split, y, 1, h, LINE);
+    let foot = y + files_foot_y(a); // the status line's row
+    rect(x + split, y, 1, foot - y, LINE);
     let mut row = 0;
     for i in 0..crate::vfs::MAX_FILES {
-        if !crate::vfs::is_used(i) {
+        if !file_listed(i) {
             continue;
         }
+        let left = file_left_over(i);
         let rh = file_row_h();
         let ry = y + 22 + row * rh;
-        if ry + rh > y + h {
+        if ry + rh > foot {
             break;
         }
         let sel = s.files_sel == Some(i);
@@ -1473,27 +1810,54 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
         if st().touch && !sel && row > 0 {
             rect(x + 10, ry, split - 20, 1, LINE); // touch rows are separated, as on a phone list
         }
-        rect(x + 10, cy + 3, 7, 9, if wasm { GOLD_DEEP } else { OCHRE });
+        rect(x + 10, cy + 3, 7, 9, if left { LINE } else if wasm { GOLD_DEEP } else { OCHRE });
         rect(x + 14, cy + 3, 3, 3, if sel { 0x2C_25_14 } else { SURFACE });
-        text(x + 23, cy + 4, name, if sel { GOLD } else { TEXT }, 1);
+        text(x + 23, cy + 4, name, if sel { GOLD } else if left { DIM } else { TEXT }, 1);
         let mut t = [0u8; 20];
-        let n = num(crate::vfs::size_of(i) as u64, &mut t);
+        let n = if left { lang::t(lang::Msg::FilesLeftOver) } else { num(crate::vfs::size_of(i) as u64, &mut t) };
         text(x + split - 10 - text_w(n, 1), cy + 4, n, DIM, 1);
         row += 1;
+    }
+    // the foot: the status line (why a file did not open, a delete's question) and the slots used, hidden files too
+    rect(x, foot, w, 1, LINE);
+    let mut l = Line::new();
+    l.f(lang::Msg::FilesUsed, &[lang::Arg::G(files_used() as u64), lang::Arg::G(crate::vfs::MAX_FILES as u64)]);
+    let uw = text_w(l.get(), 1);
+    text(x + w - 10 - uw, foot + 6, l.get(), DIM, 1);
+    if let Some(m) = s.files_note {
+        let mut n = Line::new();
+        n.f(m, &[lang::Arg::S(&s.files_arg[..s.files_arg_n])]);
+        let warn = !matches!(m, lang::Msg::FilesDeleted);
+        text(x + 10, foot + 6, n.get(), if warn { GOLD } else { TEXT }, 1);
     }
     if row == 0 {
         text(x + 10, y + 30, lang::t(lang::Msg::FilesNone), DIM, 1);
     }
-    // the preview pane
+    // the preview pane, above the foot
     let (px, pw) = (x + split + 1, w - split - 1);
+    let h = foot - y;
     match s.files_sel {
-        Some(i) if crate::vfs::is_used(i) => {
+        Some(i) if file_listed(i) => {
             let name = crate::vfs::name_of(i);
             text(px + 10, y + 8, name.as_bytes(), GOLD, 1);
             let mut l = Line::new();
             l.f(lang::Msg::FilesBytes, &[lang::Arg::G(crate::vfs::size_of(i) as u64)]);
             text(px + 10, y + 20, l.get(), DIM, 1);
-            rect(px + 10, y + 32, pw - 20, 1, LINE);
+            // Open and Delete (files_buttons: the same boxes the click tests)
+            let (ob, db) = files_buttons(a);
+            for (b, m, lit) in [(ob, lang::Msg::FilesOpen, true), (db, lang::Msg::FilesDelete, false)] {
+                if let Some((bx, by, bw, bh)) = b {
+                    let (bx, by) = (x + bx, y + by);
+                    chip(bx, by, bw, bh, 3, if lit { GOLD_DARK } else { SURFACE2 });
+                    let t = lang::t(m);
+                    text(bx + (bw - text_w(t, 1)) / 2, by + (bh - 8) / 2, t, if lit { GOLD_PALE } else { TEXT }, 1);
+                }
+            }
+            let rule = y + if s.touch { 50 } else { 38 };
+            rect(px + 10, rule, pw - 20, 1, LINE);
+            // the text below starts 10 px under the rule, as it did under the old one
+            let shift = rule - 32 - y;
+            let (y, h) = (y + shift, h - shift);
             let data = crate::vfs::read_raw(name).unwrap_or(&[]);
             let printable = data.iter().take(512).all(|&c| c == b'\n' || c == b'\r' || c == b'\t' || (0x20..0x7f).contains(&c));
             if name.ends_with(".wasm") {
@@ -1589,7 +1953,48 @@ fn switch(x: i32, y: i32, on: bool) {
     chip(if on { x + 17 } else { x + 3 }, y + 2, 10, 10, 2, if on { NIGHT } else { DIM });
 }
 
-fn settings_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
+fn ssid_renderable(s: &[u8]) -> bool {
+    if !vector_on() {
+        return s.iter().all(|&b| (0x20..=0x7E).contains(&b));
+    }
+    let Ok(st) = core::str::from_utf8(s) else { return false };
+    shape::needed(s)
+        || st.chars().all(|c| !c.is_control() && ((c as u32) < 0x80 || vector::lookup_at(c as u32, face::CAP).is_some()))
+}
+
+fn push_ssid_label(raw: &[u8], out: &mut Line) {
+    let mut prev_len = 0usize;
+    if let Ok(st) = core::str::from_utf8(raw) {
+        let mut buf = [0u8; 4];
+        for c in st.trim().chars() {
+            if !c.is_control() && ((c as u32) < 0x80 || (vector_on() && vector::lookup_at(c as u32, face::CAP).is_some())) {
+                let s = c.encode_utf8(&mut buf);
+                if !(prev_len == 0 && c == ' ') {
+                    out.s(s.as_bytes());
+                    prev_len = out.get().len();
+                }
+            }
+        }
+    } else {
+        for &b in raw.trim_ascii() {
+            if (0x20..=0x7E).contains(&b) && !(prev_len == 0 && b == b' ') {
+                out.s(&[b]);
+                prev_len = out.get().len();
+            }
+        }
+    }
+    if prev_len == 0 {
+        out.s(b"Hotspot #");
+    } else {
+        out.s(b" #");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let b0 = raw[0];
+    let b1 = raw[1 % raw.len()];
+    out.s(&[HEX[(b0 >> 4) as usize], HEX[(b0 & 15) as usize], HEX[(b1 >> 4) as usize], HEX[(b1 & 15) as usize]]);
+}
+
+fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
     let s = st();
     let label = |yy: i32, t: &[u8]| {
         text(x + 14, yy, t, TEXT, 1);
@@ -1598,6 +2003,286 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
         text(x + 14, yy, t, GOLD_DEEP, 1);
         rect(x + 14 + text_w(t, 1) + 6, yy + 4, w - 40 - text_w(t, 1), 1, LINE);
     };
+    if s.cloud_open {
+        if s.cloud_setup_open {
+            let title_lbl = lang::t(lang::Msg::CloudSetupTitle);
+            text(x + 14, y + 13, title_lbl, GOLD_DEEP, 1);
+            let tw = text_w(title_lbl, 1);
+            let l_w = (w - 110 - tw).max(0);
+            if l_w > 0 {
+                rect(x + 14 + tw + 6, y + 17, l_w, 1, LINE);
+            }
+            chip(x + w - 86, y + 8, 72, 18, 4, SURFACE2);
+            cut_frame(x + w - 86, y + 8, 72, 18, 4, 4, 4, 4, LINE);
+            let bk = lang::t(lang::Msg::CloudBack);
+            let (bk_fit, _) = fit(bk, 64, 1);
+            text(x + w - 86 + (72 - text_w(bk_fit, 1)) / 2, y + 13, bk_fit, TEXT, 1);
+
+            let (st_msg, st_col) = match s.cloud_setup_state {
+                2 => (lang::Msg::CloudSetupApplied, GREEN),
+                3 => (lang::Msg::CloudSetupRolledBack, GOLD_PALE),
+                4 => (lang::Msg::CloudSetupRefused, RED),
+                _ => (lang::Msg::CloudSetupPreview, GOLD_DEEP),
+            };
+            text(x + 14, y + 38, lang::t(st_msg), st_col, 1);
+
+            let mut sy = y + 60;
+            for line in super::cloud_setup_summary().lines().take(6) {
+                let (lfit, _) = fit(line.as_bytes(), (w - 28).max(40), 1);
+                text(x + 14, sy, lfit, TEXT, 1);
+                sy += 20;
+            }
+
+            for (idx, (bx_off, bg, bd, msg)) in [
+                (14, GOLD_DARK, GOLD, lang::Msg::CloudConfirm),
+                (122, SURFACE2, LINE, lang::Msg::CloudCancel),
+                (230, SURFACE2, GOLD_DEEP, lang::Msg::CloudRollback),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let _ = idx;
+                chip(x + *bx_off, y + 200, 98, 22, 4, *bg);
+                cut_frame(x + *bx_off, y + 200, 98, 22, 4, 4, 4, 4, *bd);
+                let lbl = lang::t(*msg);
+                let (lbl_fit, _) = fit(lbl, 90, 1);
+                text(x + *bx_off + (98 - text_w(lbl_fit, 1)) / 2, y + 207, lbl_fit, TEXT, 1);
+            }
+
+            let mut l = Line::new();
+            l.f(lang::Msg::SetBooted, &[lang::Arg::G(crate::config::boots() as u64), lang::Arg::G(now_ticks() / 100)]);
+            text(x + 14, y + 245, l.get(), DIM, 1);
+            note_uptime(a, y + 245);
+            return;
+        }
+        let title_lbl = lang::t(lang::Msg::CloudTitle);
+        text(x + 14, y + 13, title_lbl, GOLD_DEEP, 1);
+        let tw = text_w(title_lbl, 1);
+        let l_w = (w - 110 - tw).max(0);
+        if l_w > 0 {
+            rect(x + 14 + tw + 6, y + 17, l_w, 1, LINE);
+        }
+        chip(x + w - 86, y + 8, 72, 18, 4, SURFACE2);
+        cut_frame(x + w - 86, y + 8, 72, 18, 4, 4, 4, 4, LINE);
+        let bk = lang::t(lang::Msg::CloudBack);
+        let (bk_fit, _) = fit(bk, 64, 1);
+        text(x + w - 86 + (72 - text_w(bk_fit, 1)) / 2, y + 13, bk_fit, TEXT, 1);
+
+        label(y + 41, lang::t(lang::Msg::CloudEnable));
+        switch(x + w - 50, y + 38, s.cloud_enabled);
+
+        let mut pl = Line::new();
+        pl.f(lang::Msg::CloudPeers, &[lang::Arg::G(s.cloud_peers as u64)]);
+        text(x + 14, y + 69, pl.get(), DIM, 1);
+
+        head(y + 94, lang::t(lang::Msg::CloudServices));
+        let host_up = super::cloud_host_active();
+        let wall_up = super::cloud_wall_active();
+        let link_up = super::cloud_link_active();
+        for (idx, (svc_msg, active)) in [
+            (lang::Msg::CloudSvcHost, host_up),
+            (lang::Msg::CloudSvcWall, wall_up),
+            (lang::Msg::CloudSvcLink, link_up),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ry = y + 114 + idx as i32 * 22;
+            let (dot_col, st_msg, st_col) = if *active {
+                (GREEN, lang::Msg::CloudOn, GREEN)
+            } else if s.cloud_enabled {
+                (GOLD_DEEP, lang::Msg::CloudStandby, GOLD_PALE)
+            } else {
+                (DIM, lang::Msg::CloudOff, DIM)
+            };
+            rect(x + 14, ry + 3, 5, 5, dot_col);
+            text(x + 26, ry, lang::t(*svc_msg), TEXT, 1);
+            let st_txt = lang::t(st_msg);
+            text(x + w - 14 - text_w(st_txt, 1), ry, st_txt, st_col, 1);
+        }
+
+        label(y + 189, lang::t(lang::Msg::CloudAiWorker));
+        switch(x + w - 50, y + 186, s.cloud_ai_worker);
+
+        let sw = (w - 28).max(96);
+        chip(x + 14, y + 214, sw, 22, 4, GOLD_DARK);
+        cut_frame(x + 14, y + 214, sw, 22, 4, 4, 4, 4, GOLD);
+        let setup_lbl = lang::t(lang::Msg::CloudSetup);
+        let (setup_fit, _) = fit(setup_lbl, sw - 12, 1);
+        text(x + 14 + (sw - text_w(setup_fit, 1)) / 2, y + 221, setup_fit, GOLD_PALE, 1);
+
+        let mut l = Line::new();
+        l.f(lang::Msg::SetBooted, &[lang::Arg::G(crate::config::boots() as u64), lang::Arg::G(now_ticks() / 100)]);
+        text(x + 14, y + 245, l.get(), DIM, 1);
+        note_uptime(a, y + 245);
+        return;
+    }
+    if s.wifi_open && super::wifi_present() {
+        let rows = super::wifi_rows_for(h);
+        let pw_y = 34 + rows as i32 * 22 + 30;
+        chip(x + 10, y + 8, 48, 18, 4, GOLD_DARK);
+        cut_frame(x + 10, y + 8, 48, 18, 4, 4, 4, 4, GOLD);
+        let sc_lbl = b"Scan";
+        text(x + 10 + (48 - text_w(sc_lbl, 1)) / 2, y + 13, sc_lbl, GOLD_PALE, 1);
+        let kb_lbl: &[u8] = if super::wifi_uk_kb() { b"KB: UK" } else { b"KB: US" };
+        chip(x + 62, y + 8, 56, 18, 4, SURFACE2);
+        cut_frame(x + 62, y + 8, 56, 18, 4, 4, 4, 4, GOLD_DEEP);
+        text(x + 62 + (56 - text_w(kb_lbl, 1)) / 2, y + 13, kb_lbl, GOLD_PALE, 1);
+        let ip = crate::virtio::dhcp_ip();
+        if w >= 280 {
+            let mut ipl = Line::new();
+            if ip != [0u8; 4] {
+                ipl.s(b"IP ");
+                for (k, o) in ip.iter().enumerate() {
+                    if k > 0 {
+                        ipl.s(b".");
+                    }
+                    ipl.u(*o as u64);
+                }
+            } else {
+                ipl.s(b"No IP");
+            }
+            let ip_room = if s.wifi_n > rows { (w - 260).max(52) } else { (w - 188).max(52) };
+            let (shown_ip, _) = fit(ipl.get(), ip_room, 1);
+            text(x + 122, y + 13, shown_ip, if ip != [0u8; 4] { GREEN } else { DIM }, 1);
+        }
+        if s.wifi_n > rows {
+            let pages = s.wifi_n.div_ceil(rows);
+            let mut pg = Line::new();
+            pg.s(b"More ");
+            pg.u((s.wifi_page + 1) as u64);
+            pg.s(b"/");
+            pg.u(pages as u64);
+            chip(x + w - 134, y + 8, 68, 18, 4, SURFACE2);
+            cut_frame(x + w - 134, y + 8, 68, 18, 4, 4, 4, 4, GOLD_DEEP);
+            let (pg_fit, _) = fit(pg.get(), 62, 1);
+            let pw = text_w(pg_fit, 1);
+            text(x + w - 134 + (68 - pw) / 2, y + 13, pg_fit, GOLD_PALE, 1);
+        }
+        chip(x + w - 62, y + 8, 50, 18, 4, SURFACE2);
+        cut_frame(x + w - 62, y + 8, 50, 18, 4, 4, 4, 4, LINE);
+        let bk_lbl = b"Back";
+        text(x + w - 62 + (50 - text_w(bk_lbl, 1)) / 2, y + 13, bk_lbl, TEXT, 1);
+        for row in 0..rows {
+            let ry = y + 34 + row as i32 * 22;
+            let idx = s.wifi_page * rows + row;
+            if idx < s.wifi_n {
+                let picked = s.wifi_sel == Some(idx);
+                let saved = super::wifi_is_saved(idx);
+                if picked {
+                    chip(x + 14, ry, w - 28, 20, 4, SURFACE2);
+                    cut_frame(x + 14, ry, w - 28, 20, 4, 4, 4, 4, GOLD_DEEP);
+                }
+                let mut sig = Line::new();
+                if saved {
+                    sig.s(b"SAVED ");
+                }
+                if s.wifi_ssids[idx].4 >= 36 {
+                    sig.s(b"5G ");
+                } else if s.wifi_ssids[idx].4 > 0 {
+                    sig.s(b"2G ");
+                }
+                if s.wifi_ssids[idx].3 {
+                    sig.s(b"WPA ");
+                }
+                sig.u(s.wifi_ssids[idx].2.unsigned_abs() as u64);
+                let sig_w = text_w(sig.get(), 1);
+                text(x + w - 18 - sig_w, ry + 6, sig.get(), if saved { GREEN } else { DIM }, 1);
+                let len = s.wifi_ssids[idx].1.min(32);
+                let raw_ssid = &s.wifi_ssids[idx].0[..len];
+                let room = (w - 46 - sig_w).max(60);
+                if ssid_renderable(raw_ssid) {
+                    let (shown, _) = fit(raw_ssid, room, 1);
+                    text(x + 20, ry + 6, shown, if picked { GOLD } else { TEXT }, 1);
+                } else {
+                    let mut lbl = Line::new();
+                    push_ssid_label(raw_ssid, &mut lbl);
+                    let (shown, _) = fit(lbl.get(), room, 1);
+                    text(x + 20, ry + 6, shown, if picked { GOLD } else { TEXT }, 1);
+                }
+            } else if row == 0 && s.wifi_n == 0 {
+                text(x + 14, ry + 6, b"Click Scan to list Wi-Fi networks", DIM, 1);
+            }
+        }
+        if s.wifi_diag_edit {
+            text(x + 14, y + pw_y - 18, b"Main PC IP (tools/report-receiver.py):", GOLD_PALE, 1);
+            let ip_w = (w - 168).max(80);
+            chip(x + 14, y + pw_y, ip_w, 22, 4, 0x0E_0B_09);
+            cut_frame(x + 14, y + pw_y, ip_w, 22, 4, 4, 4, 4, GOLD);
+            if s.wifi_diag_ip_n > 0 {
+                let raw = &s.wifi_diag_ip[..s.wifi_diag_ip_n];
+                let end_x = text(x + 20, y + pw_y + 7, raw, GOLD_PALE, 1);
+                rect(end_x + 1, y + pw_y + 5, 2, 11, GOLD);
+            } else {
+                let end_x = text(x + 20, y + pw_y + 7, b"e.g. 192.168.1.20", DIM, 1);
+                rect(end_x + 1, y + pw_y + 5, 2, 11, GOLD);
+            }
+            chip(x + w - 148, y + pw_y, 54, 22, 4, SURFACE2);
+            cut_frame(x + w - 148, y + pw_y, 54, 22, 4, 4, 4, 4, LINE);
+            text(x + w - 137, y + pw_y + 7, b"Clear", TEXT, 1);
+            chip(x + w - 88, y + pw_y, 76, 22, 4, GOLD_DARK);
+            cut_frame(x + w - 88, y + pw_y, 76, 22, 4, 4, 4, 4, GOLD);
+            text(x + w - 65, y + pw_y + 7, b"Send", GOLD_PALE, 1);
+        } else {
+            text(x + 14, y + pw_y - 18, b"Password (click network above, then type):", if s.wifi_sel.is_some() { GOLD_PALE } else { DIM }, 1);
+            let sel_saved = s.wifi_sel.is_some_and(super::wifi_is_saved);
+            let pw_w = if sel_saved { (w - 230).max(60) } else { (w - 168).max(80) };
+            chip(x + 14, y + pw_y, pw_w, 22, 4, 0x0E_0B_09);
+            cut_frame(x + 14, y + pw_y, pw_w, 22, 4, 4, 4, 4, if s.wifi_sel.is_some() { GOLD } else { LINE });
+            if s.wifi_sel.is_some() {
+                let stars = [b'*'; 64];
+                let raw = if s.wifi_show_pass { &s.wifi_pass[..s.wifi_pass_n] } else { &stars[..s.wifi_pass_n] };
+                let mut start = 0usize;
+                while start < raw.len() && text_w(&raw[start..], 1) > pw_w - 20 {
+                    start += 1;
+                }
+                let end_x = text(x + 20, y + pw_y + 7, &raw[start..], if s.wifi_show_pass { GOLD_PALE } else { TEXT }, 1);
+                rect(end_x + 1, y + pw_y + 5, 2, 11, GOLD);
+            } else {
+                text(x + 20, y + pw_y + 7, b"Select Wi-Fi above, or click Send Diag IP", DIM, 1);
+            }
+            if sel_saved {
+                chip(x + w - 210, y + pw_y, 56, 22, 4, SURFACE2);
+                cut_frame(x + w - 210, y + pw_y, 56, 22, 4, 4, 4, 4, RED);
+                text(x + w - 199, y + pw_y + 7, b"Forget", GOLD_PALE, 1);
+            }
+            let sh_lbl: &[u8] = if s.wifi_show_pass { b"Hide" } else { b"Show" };
+            chip(x + w - 148, y + pw_y, 54, 22, 4, if s.wifi_show_pass { GOLD_DARK } else { SURFACE2 });
+            cut_frame(x + w - 148, y + pw_y, 54, 22, 4, 4, 4, 4, if s.wifi_show_pass { GOLD } else { LINE });
+            text(x + w - 134, y + pw_y + 7, sh_lbl, if s.wifi_show_pass { GOLD_PALE } else { TEXT }, 1);
+            let can_conn = s.wifi_sel.is_some();
+            chip(x + w - 88, y + pw_y, 76, 22, 4, if can_conn { GOLD_DARK } else { SURFACE2 });
+            cut_frame(x + w - 88, y + pw_y, 76, 22, 4, 4, 4, 4, if can_conn { GOLD } else { LINE });
+            text(x + w - 75, y + pw_y + 7, b"Connect", if can_conn { GOLD_PALE } else { DIM }, 1);
+        }
+        chip(x + 14, y + pw_y + 28, 128, 18, 4, SURFACE2);
+        cut_frame(x + 14, y + pw_y + 28, 128, 18, 4, 4, 4, 4, GOLD_DEEP);
+        let u_lbl = b"Save Diag USB";
+        text(x + 14 + (128 - text_w(u_lbl, 1)) / 2, y + pw_y + 33, u_lbl, GOLD_PALE, 1);
+        chip(x + 148, y + pw_y + 28, 126, 18, 4, if s.wifi_diag_edit { GOLD_DARK } else { SURFACE2 });
+        cut_frame(x + 148, y + pw_y + 28, 126, 18, 4, 4, 4, 4, if s.wifi_diag_edit { GOLD } else { GOLD_DEEP });
+        let l_lbl = b"Send Diag IP";
+        text(x + 148 + (126 - text_w(l_lbl, 1)) / 2, y + pw_y + 33, l_lbl, GOLD_PALE, 1);
+        if w >= 380 && ip != [0u8; 4] {
+            let dns = crate::virtio::dhcp_dns();
+            let mut dl = Line::new();
+            dl.s(b"DNS ");
+            for (k, o) in dns.iter().enumerate() {
+                if k > 0 {
+                    dl.s(b".");
+                }
+                dl.u(*o as u64);
+            }
+            dl.s(b" RX ");
+            dl.u(crate::virtio::net_rx_raw_count() as u64);
+            let (dfit, _) = fit(dl.get(), (w - 294).max(20), 1);
+            text(x + 282, y + pw_y + 33, dfit, DIM, 1);
+        }
+        let (msg_fit, _) = fit(s.wifi_msg.as_bytes(), w - 28, 1);
+        text(x + 14, y + pw_y + 52, msg_fit, GOLD_PALE, 1);
+        note_uptime(a, y + (pw_y + 72).max(250));
+        return;
+    }
     head(y + 10, lang::t(lang::Msg::SetDisplay));
     let rows = settings_rows();
     let mut l = Line::new();
@@ -1633,9 +2318,10 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
     let sx = x + settings_seg_x(a);
     chip(sx, y + rows[0], 128, 20, 4, SURFACE2);
     let on = if s.touch { 64 } else { 0 };
-    chip(sx + on + 2, y + rows[0] + 2, 60, 16, 3, GOLD_DEEP);
-    text(sx + 10, y + rows[0] + 6, lang::t(lang::Msg::SetPointer), if s.touch { DIM } else { NIGHT }, 1);
-    text(sx + 64 + 14, y + rows[0] + 6, lang::t(lang::Msg::SetTouch), if s.touch { NIGHT } else { DIM }, 1);
+    chip(sx + on + 2, y + rows[0] + 2, 60, 16, 3, GOLD_DARK);
+    cut_frame(sx + on + 2, y + rows[0] + 2, 60, 16, 3, 3, 3, 3, GOLD);
+    text(sx + 10, y + rows[0] + 6, lang::t(lang::Msg::SetPointer), if s.touch { DIM } else { GOLD_PALE }, 1);
+    text(sx + 64 + 14, y + rows[0] + 6, lang::t(lang::Msg::SetTouch), if s.touch { GOLD_PALE } else { DIM }, 1);
 
     head(y + 90, lang::t(lang::Msg::SetDesktop));
     label(y + rows[1] + 3, lang::t(lang::Msg::SetWallpaper));
@@ -1645,34 +2331,117 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
     label(y + rows[3] + 3, lang::t(lang::Msg::SetMotion));
     switch(x + w - 50, y + rows[3], s.motion);
 
-    head(y + 182, lang::t(lang::Msg::SetNetwork));
     let ip = crate::virtio::dhcp_ip();
-    let mut l = Line::new();
-    if !crate::virtio::net_present() {
-        l.s(lang::t(lang::Msg::SetNoDevice));
-    } else if ip == [0u8; 4] {
-        l.s(lang::t(lang::Msg::SetNoAddress));
-    } else {
-        rect(x + 14, y + 201, 5, 5, GREEN);
-        let mut dotted = Line::new();
-        for (k, o) in ip.iter().enumerate() {
-            if k > 0 {
-                dotted.s(b".");
-            }
-            dotted.u(*o as u64);
+    if super::wifi_present() {
+        let nw_lbl = lang::t(lang::Msg::SetNetwork);
+        text(x + 14, y + 182, nw_lbl, GOLD_DEEP, 1);
+        let nw_w = text_w(nw_lbl, 1);
+        let line_w = (w - 156 - nw_w).max(0);
+        if line_w > 0 {
+            rect(x + 14 + nw_w + 6, y + 186, line_w, 1, LINE);
         }
-        l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
+        chip(x + w - 144, y + 178, 62, 18, 4, GOLD_DARK);
+        cut_frame(x + w - 144, y + 178, 62, 18, 4, 4, 4, 4, GOLD);
+        let scan_lbl = b"Scan";
+        text(x + w - 144 + (62 - text_w(scan_lbl, 1)) / 2, y + 183, scan_lbl, GOLD_PALE, 1);
+        chip(x + w - 76, y + 178, 64, 18, 4, SURFACE2);
+        cut_frame(x + w - 76, y + 178, 64, 18, 4, 4, 4, 4, GOLD_DEEP);
+        let wifi_lbl = b"Wi-Fi";
+        text(x + w - 76 + (64 - text_w(wifi_lbl, 1)) / 2, y + 183, wifi_lbl, GOLD_PALE, 1);
+        if crate::virtio::net_present() && ip != [0u8; 4] {
+            let mut l = Line::new();
+            rect(x + 14, y + 201, 5, 5, GREEN);
+            let mut dotted = Line::new();
+            for (k, o) in ip.iter().enumerate() {
+                if k > 0 {
+                    dotted.s(b".");
+                }
+                dotted.u(*o as u64);
+            }
+            l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
+            label(y + 198, l.get());
+        } else if super::wifi_ready() {
+            label(y + 198, b"Wi-Fi ready (click Scan to join a network)");
+        } else {
+            let mut l = Line::new();
+            l.s(b"Wi-Fi: ").s(super::wifi_last_step().as_bytes());
+            let (shown, _) = fit(l.get(), w - 28, 1);
+            label(y + 198, shown);
+        }
+    } else {
+        head(y + 182, lang::t(lang::Msg::SetNetwork));
+        let mut l = Line::new();
+        if !crate::virtio::net_present() {
+            l.s(lang::t(lang::Msg::SetNoDevice));
+        } else if ip == [0u8; 4] {
+            l.s(lang::t(lang::Msg::SetNoAddress));
+        } else {
+            rect(x + 14, y + 201, 5, 5, GREEN);
+            let mut dotted = Line::new();
+            for (k, o) in ip.iter().enumerate() {
+                if k > 0 {
+                    dotted.s(b".");
+                }
+                dotted.u(*o as u64);
+            }
+            l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
+        }
+        label(y + 198, l.get());
     }
-    label(y + 198, l.get());
 
-    head(y + 220, lang::t(lang::Msg::SetSystem));
-    let mut l = Line::new();
-    l.f(lang::Msg::SetCores, &[lang::Arg::G(crate::cores_found() as u64), lang::Arg::Mem(crate::ram_mib())]);
-    label(y + 236, l.get());
+    let has_app = super::running_app_name().is_some();
+    let (cx, cy, cw, ch) = super::cloud_trigger_rect(w, has_app);
+    if let Some(app_name) = super::running_app_name() {
+        let sys_lbl = lang::t(lang::Msg::SetSystem);
+        text(x + 14, y + 220, sys_lbl, GOLD_DEEP, 1);
+        let sys_w = text_w(sys_lbl, 1);
+        let sline_w = (cx - 22 - sys_w).max(0);
+        if sline_w > 0 {
+            rect(x + 14 + sys_w + 6, y + 224, sline_w, 1, LINE);
+        }
+        chip(x + cx, y + cy, cw, ch, 4, SURFACE2);
+        cut_frame(x + cx, y + cy, cw, ch, 4, 4, 4, 4, GOLD_DEEP);
+        let cl_lbl = lang::t(lang::Msg::SetCloud);
+        let (cl_fit, _) = fit(cl_lbl, cw - 8, 1);
+        text(x + cx + (cw - text_w(cl_fit, 1)) / 2, y + cy + 5, cl_fit, GOLD_PALE, 1);
+        chip(x + w - 84, y + 216, 72, 18, 4, SURFACE2);
+        cut_frame(x + w - 84, y + 216, 72, 18, 4, 4, 4, 4, RED);
+        let end_lbl = b"End Task";
+        text(x + w - 84 + (72 - text_w(end_lbl, 1)) / 2, y + 221, end_lbl, GOLD_PALE, 1);
+        let mut rl = Line::new();
+        rl.s(b"Running: ").s(app_name.as_bytes());
+        let (shown, _) = fit(rl.get(), w - 28, 1);
+        label(y + 235, shown);
+    } else {
+        let sys_lbl = lang::t(lang::Msg::SetSystem);
+        text(x + 14, y + 220, sys_lbl, GOLD_DEEP, 1);
+        let sys_w = text_w(sys_lbl, 1);
+        let sline_w = (cx - 22 - sys_w).max(0);
+        if sline_w > 0 {
+            rect(x + 14 + sys_w + 6, y + 224, sline_w, 1, LINE);
+        }
+        chip(x + cx, y + cy, cw, ch, 4, SURFACE2);
+        cut_frame(x + cx, y + cy, cw, ch, 4, 4, 4, 4, GOLD_DEEP);
+        let cl_lbl = lang::t(lang::Msg::SetCloud);
+        let (cl_fit, _) = fit(cl_lbl, cw - 8, 1);
+        text(x + cx + (cw - text_w(cl_fit, 1)) / 2, y + cy + 5, cl_fit, GOLD_PALE, 1);
+        let mut l = Line::new();
+        l.f(lang::Msg::SetCores, &[lang::Arg::G(crate::cores_found() as u64), lang::Arg::Mem(crate::ram_mib())]);
+        label(y + 235, l.get());
+    }
     let mut l = Line::new();
     l.f(lang::Msg::SetBooted, &[lang::Arg::G(crate::config::boots() as u64), lang::Arg::G(now_ticks() / 100)]);
-    text(x + 14, y + 250, l.get(), DIM, 1);
-    note_uptime(a, y + 250);
+    text(x + 14, y + 245, l.get(), DIM, 1);
+    note_uptime(a, y + 245);
+    label(y + rows[5] + 3, lang::t(lang::Msg::SetSpeedMode));
+    let cw = 166;
+    let peak = s.perf_mode == super::PERF_PEAK;
+    adviser_chip(
+        (x + w - 14 - cw, y + rows[5], cw, 16),
+        if peak { lang::Msg::SpeedPeak } else { lang::Msg::SpeedTogether },
+        peak,
+        s.settings_speed_sel,
+    );
     let _ = (w, a);
 }
 
@@ -1759,6 +2528,13 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
             bad(id, w, room);
         }
     };
+    // the trial mark (safe updates U4), each word where it is drawn (the architect, 22 Nov): "TRIAL" in the upright
+    // band (the pointer Spine less its weave and 2 px a side); the phrase beside the lying bar's bell at the portrait
+    // width (768: past it, the strip takes over), and in the strip above the bar at the narrowest width the desk lays
+    // out. The rooms are the drawing code's own functions.
+    check(name(lang::Msg::TrialMark), w_of(lang::Msg::TrialMark), SPINE_P - WEAVE - 4);
+    check(name(lang::Msg::TrialPhrase), w_of(lang::Msg::TrialPhrase), trial_bell_room(768));
+    check(name(lang::Msg::TrialPhrase), w_of(lang::Msg::TrialPhrase), trial_strip_room(MIN_LOGICAL_W));
     // Settings (home width; the chip and the switches as settings_app draws them)
     let sw = HOME[App::Settings as usize].2;
     let seg = sw - 150;
@@ -1814,7 +2590,8 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
     // the title bar's red button, the window names under the Circle's tiles and on the lintel
     // the narrowest app title (icon, a cut name, the unsigned mark, Close anyway, the buttons) in this language fits
     // the cell window's home width, so the window can always be made wide enough for the mark to stay whole
-    check(name(lang::Msg::TitleUnsigned), lintel_min_w_in(l), HOME[App::Cell as usize].2);
+    // (upright on a phone the window fills the width, so that is its room)
+    check(name(lang::Msg::TitleUnsigned), lintel_min_w_in(l), if lying() { W() } else { HOME[App::Cell as usize].2 });
     for m in [lang::Msg::AppFiles, lang::Msg::AppTerminal, lang::Msg::AppSettings, lang::Msg::AppAbout] {
         check(name(m), w_of(m), 84);
     }
@@ -1850,6 +2627,44 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
     let nw = 280;
     for m in [lang::Msg::NotesTitle, lang::Msg::NotesNone, lang::Msg::NoteWelcome] {
         check(name(m), w_of(m), nw - 38);
+    }
+    // Hardware Speed Adviser (SC-7a): Settings row 5 at narrow 360 px and banner at narrow 340 px
+    check(name(lang::Msg::SetSpeedMode), w_of(lang::Msg::SetSpeedMode), 158);
+    for m in [lang::Msg::SpeedPeak, lang::Msg::SpeedTogether] {
+        check(name(m), w_of(m), 141);
+    }
+    check(name(lang::Msg::AdviserTitle), filled(lang::Msg::AdviserTitle, &[lang::Arg::N(100), lang::Arg::N(999)]), 312);
+    check(name(lang::Msg::AdviserBody), w_of(lang::Msg::AdviserBody), 312);
+    // Settings -> Cloud (fits both 380 px landscape and 358 px portrait body)
+    let cw_narrow = 358;
+    check(name(lang::Msg::SetCloud), w_of(lang::Msg::SetCloud), 84);
+    check(name(lang::Msg::CloudTitle), w_of(lang::Msg::CloudTitle), cw_narrow - 110);
+    check(name(lang::Msg::CloudBack), w_of(lang::Msg::CloudBack), 64);
+    for m in [lang::Msg::CloudEnable, lang::Msg::CloudAiWorker] {
+        check(name(m), w_of(m), cw_narrow - 78);
+    }
+    check(name(lang::Msg::CloudPeers), filled(lang::Msg::CloudPeers, &[lang::Arg::G(255)]), cw_narrow - 28);
+    check(name(lang::Msg::CloudServices), w_of(lang::Msg::CloudServices), cw_narrow - 60);
+    let max_st = [lang::Msg::CloudOn, lang::Msg::CloudOff, lang::Msg::CloudStandby]
+        .iter()
+        .map(|&m| w_of(m))
+        .max()
+        .unwrap_or(0);
+    for m in [lang::Msg::CloudSvcHost, lang::Msg::CloudSvcWall, lang::Msg::CloudSvcLink] {
+        check(name(m), w_of(m), cw_narrow - 48 - max_st);
+    }
+    check(name(lang::Msg::CloudSetup), w_of(lang::Msg::CloudSetup), cw_narrow - 40);
+    check(name(lang::Msg::CloudSetupTitle), w_of(lang::Msg::CloudSetupTitle), cw_narrow - 110);
+    for m in [lang::Msg::CloudConfirm, lang::Msg::CloudCancel, lang::Msg::CloudRollback] {
+        check(name(m), w_of(m), 90);
+    }
+    for m in [
+        lang::Msg::CloudSetupPreview,
+        lang::Msg::CloudSetupApplied,
+        lang::Msg::CloudSetupRolledBack,
+        lang::Msg::CloudSetupRefused,
+    ] {
+        check(name(m), w_of(m), cw_narrow - 28);
     }
 }
 
@@ -1893,7 +2708,7 @@ fn launcher() {
         }
         if let Some(k) = circle_app(i) {
             // a bundled app's tile (section 32): dim while the shell is busy
-            andika_icon(tx, ty, ts, busy);
+            app_icon(k, tx, ty, ts, busy);
             let n = CIRCLE_APPS[k].1;
             text(tx + (ts - text_w(n, 1)) / 2, ty + ts + 6, n, if busy { DIM } else { TEXT }, 1);
             continue;
@@ -1935,6 +2750,11 @@ fn launcher() {
     let mut l = Line::new();
     l.f(lang::Msg::CircleUp, &[lang::Arg::G(now_ticks() / 100)]);
     text(ix + 14, iy + 26, l.get(), DIM, 1);
+    let (bx, by, bw, bh) = super::circle_dira_box();
+    chip(bx, by, bw, bh, 4, if busy { SURFACE2 } else { GOLD_DARK });
+    cut_frame(bx, by, bw, bh, 4, 4, 4, 4, if busy { LINE } else { GOLD });
+    let lbl = b"Dira Web Browser";
+    text(bx + (bw - text_w(lbl, 1)) / 2, by + 6, lbl, if busy { DIM } else { GOLD_PALE }, 1);
 }
 
 /// The language list (the designer's spec, 14 Nov): the notes panel's shape and shadow, a row a language in its own
@@ -2042,7 +2862,8 @@ fn toast_rect() -> Option<Rect> {
     // pointer: the top right corner; touch: a snackbar at the foot, never over a lintel
     // (design review D2)
     let sw = spine_w();
-    let (x, y) = if s.touch { (sw + (W() - sw - w) / 2, H() - bar_h() - 46) } else { (W() - w - 10, TOP + 10) };
+    let adviser_h = if s.adviser_open { 74 } else { 0 };
+    let (x, y) = if s.touch { (sw + (W() - sw - w) / 2, H() - foot_h() - adviser_h - 46) } else { (W() - w - 10, TOP + 10) };
     Some((x, y, w, 28))
 }
 
@@ -2058,6 +2879,34 @@ fn toast() {
     prose(|| text(x + 28, y + 10, msg, TEXT, 1));
 }
 
+fn adviser_chip(r: Rect, msg: lang::Msg, primary: bool, sel: bool) {
+    chip(r.0, r.1, r.2, r.3, 4, if primary { GOLD_DARK } else { SURFACE2 });
+    cut_frame(r.0, r.1, r.2, r.3, 4, 4, 4, 4, if sel { GOLD_PALE } else if primary { GOLD } else { LINE });
+    let (shown, _) = fit(lang::t(msg), r.2 - 10, 1);
+    let lw = text_w(shown, 1);
+    text(r.0 + (r.2 - lw) / 2, r.1 + (r.3 - 8) / 2, shown, if primary { GOLD_PALE } else { TEXT }, 1);
+}
+
+fn adviser_banner() {
+    let s = st();
+    let Some(r) = super::adviser_rect() else { return };
+    let (x, y, w, h) = r;
+    shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
+    cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
+    let (ram, ms) = (s.adviser_shown_ram, s.adviser_shown_ms as u64);
+    let mut tl = Line::new();
+    tl.f(lang::Msg::AdviserTitle, &[lang::Arg::N(ram as u64), lang::Arg::N(ms)]);
+    let (tshown, _) = fit(tl.get(), w - 28, 1);
+    let (bshown, _) = fit(lang::t(lang::Msg::AdviserBody), w - 28, 1);
+    prose(|| {
+        text(x + 14, y + 8, tshown, GOLD, 1);
+        text(x + 14, y + 22, bshown, TEXT, 1);
+    });
+    adviser_chip(super::adviser_btn(r, 0), lang::Msg::SpeedPeak, true, s.adviser_btn == 0);
+    adviser_chip(super::adviser_btn(r, 1), lang::Msg::SpeedTogether, false, s.adviser_btn == 1);
+}
+
 /// Draw the whole desktop into the shared framebuffer.
 pub(super) fn draw() {
     let s = st();
@@ -2068,6 +2917,7 @@ pub(super) fn draw() {
     }
     spine();
     toast();
+    adviser_banner();
     if s.notes_open {
         notes_panel();
     }
@@ -2082,6 +2932,8 @@ pub(super) fn draw() {
         cut_frame(g.0, g.1, g.2, g.3, 0, 0, 0, 0, GOLD);
         cut_frame(g.0 + 1, g.1 + 1, g.2 - 2, g.3 - 2, 0, 0, 0, 0, GOLD);
     }
+    // the trial mark over every see-through panel; the power panel may cover it
+    trial_mark();
     // the power panel last, opaque: its words are never under glass (the architect, 14 Nov)
     if s.power > 0 {
         power_panel();
@@ -2111,25 +2963,46 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
     for &r in boxes {
         // SAFETY: mainline only; reset below.
         unsafe { DCLIP = r };
-        wallpaper();
-        for k in 0..s.nz {
-            let a = s.z[k];
-            if touches(win_box(a), r) {
-                window(a);
+        let mut layers = 0;
+        // a box wholly inside the Circle's opaque info strip (its uptime line, once a second) shows only the strip:
+        // nothing under it is drawn first. The phone draws straight into the screen it shows (no back buffer), so
+        // what was drawn under the strip showed for an instant: the Terminal's rows through "Up N s" (22 Nov)
+        let hidden = s.launcher && within(r, info_opaque());
+        if !hidden {
+            wallpaper();
+            layers += 1;
+            for k in 0..s.nz {
+                let a = s.z[k];
+                if touches(win_box(a), r) {
+                    window(a);
+                    layers += 1;
+                }
             }
-        }
-        if touches(dock_box(), r) {
-            spine();
-        }
-        if toast_box().is_some_and(|b| touches(b, r)) {
-            toast();
-        }
-        if s.notes_open && touches(panel_box(notes_box()), r) {
-            notes_panel();
+            if touches(dock_box(), r) {
+                spine();
+                layers += 1;
+            }
+            if toast_box().is_some_and(|b| touches(b, r)) {
+                toast();
+                layers += 1;
+            }
+            if let Some(b) = super::adviser_box() {
+                if touches(b, r) {
+                    adviser_banner();
+                    layers += 1;
+                }
+            }
+            if s.notes_open && touches(panel_box(notes_box()), r) {
+                notes_panel();
+                layers += 1;
+            }
         }
         if s.launcher && (touches(panel_box(launcher_box()), r) || touches(grow(circle_info_box(), 4), r)) {
             launcher();
+            layers += 1;
         }
+        // SAFETY: mainline only.
+        unsafe { LAST_LAYERS = layers };
         if s.lang_list && touches(panel_box(lang_list_box()), r) {
             lang_list();
         }
@@ -2137,6 +3010,9 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
         if let Some(g) = ghost() {
             cut_frame(g.0, g.1, g.2, g.3, 0, 0, 0, 0, GOLD);
             cut_frame(g.0 + 1, g.1 + 1, g.2 - 2, g.3 - 2, 0, 0, 0, 0, GOLD);
+        }
+        if trial_box().is_some_and(|b| touches(b, r)) {
+            trial_mark();
         }
         // the power panel last, opaque: its words are never under glass (the architect, 14 Nov)
         if s.power > 0 && touches(panel_box(power_box()), r) {
@@ -2153,6 +3029,23 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
     crate::canvas::mark();
 }
 
+/// How many layers the last damaged box drew (`desk tick`: the Circle's uptime line must draw only the Circle).
+pub(super) static mut LAST_LAYERS: u32 = 0;
+
+/// Where the Circle's info strip is opaque: its whole width (the frame is the strip's own), less the cut corners'
+/// rows at the top and the bottom. draw_damage skips the layers under this box, which is right only while the strip
+/// is drawn opaque here (its chip and frame): a see-through strip, or a wider corner, must change this box, and
+/// desk-circletick's `desk verify` after the tick catches it if it does not.
+fn info_opaque() -> Rect {
+    let (x, y, w, h) = circle_info_box();
+    (x, y + 6, w, h - 12)
+}
+
+/// Box `r` lies wholly inside box `o`.
+fn within(r: Rect, o: Rect) -> bool {
+    r.0 >= o.0 && r.1 >= o.1 && r.0 + r.2 <= o.0 + o.2 && r.1 + r.3 <= o.1 + o.3
+}
+
 /// FNV-1a over bytes, for the probe's hashes.
 fn fnv(h: u64, b: &[u8]) -> u64 {
     b.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
@@ -2163,6 +3056,9 @@ fn screen_hash(x: i32, y: i32, w: i32, h: i32, skip: &dyn Fn(i32, i32) -> bool) 
     let (cw, ch) = (pw(), ph()); // physical pixels: the probes' boxes are the same at 1x
     let p = crate::canvas::pixels();
     let mut hsh = 0xcbf2_9ce4_8422_2325u64;
+    if !crate::canvas::ready() {
+        return hsh;
+    }
     for yy in y.max(0)..(y + h).min(ch) {
         for xx in x.max(0)..(x + w).min(cw) {
             if !skip(xx, yy) {
@@ -2603,10 +3499,12 @@ pub(super) fn font_probe() {
     let after = screen_hash(90, 190, 200, 60, &|x, y| !outside(x, y));
     let mut lit = 0;
     let p = crate::canvas::pixels();
-    for y in by..by + bh {
-        for x in bx..bx + bw {
-            // SAFETY: on the canvas (every desk canvas is at least 640x480).
-            lit += (unsafe { *p.add(y as usize * W() as usize + x as usize) } != SURFACE) as usize;
+    if crate::canvas::ready() {
+        for y in by..by + bh {
+            for x in bx..bx + bw {
+                // SAFETY: on the canvas (every desk canvas is at least 640x480).
+                lit += (unsafe { *p.add(y as usize * W() as usize + x as usize) } != SURFACE) as usize;
+            }
         }
     }
     crate::kprintln!(
@@ -2690,7 +3588,11 @@ pub(super) fn look_probe() {
     look::fill(20, 40, 10, 10, 0xFF_FF_FF, look::GLASS_ALPHA);
     let p = crate::canvas::pixels();
     // SAFETY: (24, 44) is on every desk canvas.
-    let v = unsafe { *p.add(44 * W() as usize + 24) } & 0xFF_FF_FF;
+    let v = if crate::canvas::ready() {
+        (unsafe { *p.add(44 * W() as usize + 24) }) & 0xFF_FF_FF
+    } else {
+        0
+    };
     crate::kprintln!("[desk] look: see-through white at {} over black gives {:06x} (expected dcdcdc)", look::GLASS_ALPHA, v);
     // 3. the shadow's profile
     crate::kprintln!(
@@ -2824,3 +3726,10 @@ pub(super) fn look_probe() {
     }
     s.frames = keep_frames;
 }
+
+/// The run cache's arena on the PC: 256 KiB, where native resolution at 2x makes each run's coverage four times the
+/// bytes (the performance engineer's speed plan, 15 Nov: sized by S squared, so the cache holds as many runs at 2x as
+/// at 1x and the text numbers measure drawing, not refills). The phone keeps 64 KiB (1x always). It sits here, at the
+/// end, so no line above moves and the ARM debug image (its panic locations carry line numbers) stays byte-identical.
+#[cfg(target_arch = "x86_64")]
+const RUN_ARENA: usize = 256 * 1024;

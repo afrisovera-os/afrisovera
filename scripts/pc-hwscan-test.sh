@@ -40,7 +40,7 @@ grade() { # grade <serial log>
     has "${B}8086:10d3 Ethernet: driven by intel-e1000 \(82574L \(e1000e\)\)" || _f "the 82574L is not driven by intel-e1000"
     has "${B}10ec:8029 Ethernet: missing: no driver in AfriSovera yet" || _f "the RTL8029 is not missing"
     [ "$(cnt "${B}1b36:0010 NVMe storage: driven by nvme \(NVMe storage controller\)")" = 1 ] || _f "not exactly one NVMe driven"
-    [ "$(cnt "${B}1b36:0010 NVMe storage: class: nvme covers it \(NVMe storage controller\), not in use now")" = 1 ] ||
+    [ "$(cnt "${B}1b36:0010 NVMe storage: class: covered by nvme.s table \(NVMe storage controller\), but no driver took it")" = 1 ] ||
         _f "the second NVMe is not class"
     [ "$(cnt "${B}1b36:000d USB controller: driven by usb-host \(xhci\) \(xHCI USB controller\)")" = 2 ] || _f "not both xHCI driven"
     has "${B}1af4:10[0-7][0-9a-f] other: driven by virtio \(virtio .*\)" || _f "the virtio-rng is not driven by virtio"
@@ -67,7 +67,7 @@ grade() { # grade <serial log>
     if [ -z "$sum" ]; then _f "no count line"; else
         read -r t a b o c d <<< "$sum"
         [ "$t" -eq $((a + b + o + c + d)) ] || _f "the counts do not add up ($sum)"
-        [ "$o" -eq "$(grep -acE '^  acpi .*: off: ' <<< "$H")" ] || _f "the off count ($o) is not the number of off lines"
+        [ "$o" -eq "$(grep -acE '^  (acpi|usb) .*: off: ' <<< "$H")" ] || _f "the off count ($o) is not the number of off lines"
         local lines; lines="$(grep -acE '^  (pci|usb|acpi) [0-9a-f]{2}:|^  usb [0-9a-f]{4}:|^  acpi [A-Z0-9]{7,8}( x[0-9]+)? \(' <<< "$H")"
         [ "$t" -eq "$lines" ] || _f "the count ($t) is not the number of device lines ($lines)"
         [ "$b" -ge 1 ] || _f "no class verdict"
@@ -80,18 +80,28 @@ grade() { # grade <serial log>
     grep -aqxE '  driver usb-keyboard: USB, its own BINDS, asked by the USB host driver.s descriptor walk' <<< "$A" || _f "hwscan drivers does not list usb-keyboard on its BINDS"
     grep -aqxE 'hwscan: [1-9][0-9]* registered driver\(s\), 0 without a match table' <<< "$A" || _f "hwscan drivers: a driver has no match table"
     A="$(answer "$S" "hwscan selftest")"
-    grep -aqxE 'hwscan selftest: all 21 cases as expected, every one ended in a line' <<< "$A" || _f "hwscan selftest was not all as expected"
+    grep -aqxE 'hwscan selftest: all 33 cases as expected, every one ended in a line' <<< "$A" || _f "hwscan selftest was not all as expected"
     grep -aqE 'NOT as expected' <<< "$A" && _f "a selftest case was not as expected"
     lk() { grep -aqxE "$2" <<< "$(answer "$S" "hwscan $1")" || _f "hwscan $1: $3"; }
+    lk '8086:095a' 'hwscan: pci 8086:095a is Intel Wireless 7265: intel-wifi drives it' "8086:095a not driven by intel-wifi"
+    lk '8086:3165' 'hwscan: pci 8086:3165 is Intel Wireless 3165: intel-wifi drives it' "8086:3165 not driven by intel-wifi"
     lk '8086:2723' 'hwscan: pci 8086:2723 is Intel Wi-Fi 6 AX200 \(Wi-Fi\): missing; family iwlwifi; firmware: a closed file, .*' "not the AX200, closed firmware"
     lk 'PCI\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00' 'hwscan: pci 8086:10d3 is 82574L \(e1000e\): intel-e1000 drives it' "not driven by intel-e1000"
     lk 'pci\ven_1234&dev_5678&cc_010802' 'hwscan: pci 1234:5678 is a NVMe storage: the class driver nvme covers it \(NVMe storage controller\)' "the class code was not used"
     lk 'PCI\VEN_8086&DEV_A0EF&CC_0C0500' 'hwscan: pci 8086:a0ef is a SMBus: none needed \(chipset part\)' "SMBus is not none needed"
     lk '10ec:8139' 'hwscan: pci 10ec:8139 is RTL8139C\+ \(8139cp\): realtek-nic drives it' "not driven by realtek-nic"
-    lk 'ACPI\PNP0C50' 'hwscan: acpi PNP0C50 is HID over I2C \(touchpad, touchscreen or keyboard\): missing, no driver in AfriSovera yet' "PNP0C50 not missing"
+    lk '8086:9d60' 'hwscan: pci 8086:9d60 is Intel Sunrise Point-LP Serial IO I2C 0: lpss-i2c drives it' "8086:9d60 not driven by lpss-i2c"
+    lk 'ACPI\PNP0C50' 'hwscan: acpi PNP0C50 is HID over I2C \(touchpad, touchscreen or keyboard\): i2c-hid drives it' "PNP0C50 not driven by i2c-hid"
     lk 'ACPI\VEN_ELAN&DEV_0001' 'hwscan: acpi ELAN0001 is not in AfriSovera.s list; tell us this id' "ELAN0001 not unknown"
     lk 'PNP0303' 'hwscan: acpi PNP0303 is PS/2 keyboard: ps2-keyboard drives it' "PNP0303 not ps2-keyboard"
     lk 'usb\vid_0cf3&pid_9271&rev_0108' 'hwscan: usb 0cf3:9271 is Qualcomm Atheros AR9271 .* \(Wi-Fi stick\): missing; firmware: open source, may ship with AfriSovera' "not the AR9271, open firmware"
+    lk 'USB\VID_138A&PID_0050' 'hwscan: usb 138a:0050 is Validity/Synaptics fingerprint sensor: off: biometric hardware requires open spec and security review' "138a:0050 is not privacy-gated"
+    lk 'USB\VID_06CB&PID_7890&CC_0300' 'hwscan: usb 06cb:7890: USB devices are matched by their class when plugged in; plug it in and run hwscan' "06cb HID touchpad was misclassified"
+    local wbio
+    wbio="$(answer "$S" 'wifi USB\VID_138A&PID_0050')"
+    grep -aqxE 'wifi: usb 138a:0050 is Validity/Synaptics fingerprint sensor \(biometric hardware, off: requires open spec and security review; not a Wi-Fi stick\)' <<< "$wbio" ||
+        _f "wifi 138a:0050 did not report biometric off status"
+    grep -aq 'tell us this id' <<< "$wbio" && _f "wifi 138a:0050 asked to tell us this id as a Wi-Fi stick"
     lk 'zz' 'hwscan: give an id as 8086:2723, .*' "a bad id was not refused"
     if grep -aqE 'KERNEL PANIC|^\[pc\] (EXCEPTION|PANIC)' <<< "$S"; then _f "the kernel panicked"; fi
     return "$fail"
@@ -107,7 +117,7 @@ hwscan: PCI (every bus, read only)
   pci 00:02.0 8086:10d3 Ethernet: driven by intel-e1000 (82574L (e1000e))
   pci 00:03.0 10ec:8029 Ethernet: missing: no driver in AfriSovera yet
   pci 00:04.0 1b36:0010 NVMe storage: driven by nvme (NVMe storage controller)
-  pci 00:05.0 1b36:0010 NVMe storage: class: nvme covers it (NVMe storage controller), not in use now
+  pci 00:05.0 1b36:0010 NVMe storage: class: covered by nvme's table (NVMe storage controller), but no driver took it
   pci 00:06.0 1af4:1005 other: driven by virtio (virtio (transitional 0x1000-0x103f, modern 0x1040-0x107f))
   pci 00:07.0 1b36:000d USB controller: driven by usb-host (xhci) (xHCI USB controller)
   pci 00:08.0 1b36:000d USB controller: driven by usb-host (xhci) (xHCI USB controller)
@@ -135,7 +145,11 @@ hwscan: registered drivers and how each finds its device
 hwscan: 13 registered driver(s), 0 without a match table
 afrisovera> hwscan selftest
 hwscan selftest: good DSDT: 3 ids under KBD_ (as expected)
-hwscan selftest: all 21 cases as expected, every one ended in a line
+hwscan selftest: all 33 cases as expected, every one ended in a line
+afrisovera> hwscan 8086:095a
+hwscan: pci 8086:095a is Intel Wireless 7265: intel-wifi drives it
+afrisovera> hwscan 8086:3165
+hwscan: pci 8086:3165 is Intel Wireless 3165: intel-wifi drives it
 afrisovera> hwscan 8086:2723
 hwscan: pci 8086:2723 is Intel Wi-Fi 6 AX200 (Wi-Fi): missing; family iwlwifi; firmware: a closed file, from this PC's own copy or a copy whose licence allows it
 afrisovera> hwscan PCI\\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00
@@ -146,14 +160,22 @@ afrisovera> hwscan PCI\\VEN_8086&DEV_A0EF&CC_0C0500
 hwscan: pci 8086:a0ef is a SMBus: none needed (chipset part)
 afrisovera> hwscan 10ec:8139
 hwscan: pci 10ec:8139 is RTL8139C+ (8139cp): realtek-nic drives it
+afrisovera> hwscan 8086:9d60
+hwscan: pci 8086:9d60 is Intel Sunrise Point-LP Serial IO I2C 0: lpss-i2c drives it
 afrisovera> hwscan ACPI\\PNP0C50
-hwscan: acpi PNP0C50 is HID over I2C (touchpad, touchscreen or keyboard): missing, no driver in AfriSovera yet
+hwscan: acpi PNP0C50 is HID over I2C (touchpad, touchscreen or keyboard): i2c-hid drives it
 afrisovera> hwscan ACPI\\VEN_ELAN&DEV_0001
 hwscan: acpi ELAN0001 is not in AfriSovera's list; tell us this id
 afrisovera> hwscan PNP0303
 hwscan: acpi PNP0303 is PS/2 keyboard: ps2-keyboard drives it
 afrisovera> hwscan usb\\vid_0cf3&pid_9271&rev_0108
 hwscan: usb 0cf3:9271 is Qualcomm Atheros AR9271 (e.g. TP-Link TL-WN722N v1, Alfa AWUS036NHA) (Wi-Fi stick): missing; firmware: open source, may ship with AfriSovera
+afrisovera> hwscan USB\\VID_138A&PID_0050
+hwscan: usb 138a:0050 is Validity/Synaptics fingerprint sensor: off: biometric hardware requires open spec and security review
+afrisovera> hwscan USB\\VID_06CB&PID_7890&CC_0300
+hwscan: usb 06cb:7890: USB devices are matched by their class when plugged in; plug it in and run hwscan
+afrisovera> wifi USB\\VID_138A&PID_0050
+wifi: usb 138a:0050 is Validity/Synaptics fingerprint sensor (biometric hardware, off: requires open spec and security review; not a Wi-Fi stick)
 afrisovera> hwscan zz
 hwscan: give an id as 8086:2723, PCI\\VEN_8086&DEV_2723, USB\\VID_0CF3&PID_9271 or ACPI\\PNP0C50 (hwscan help)
 afrisovera> "
@@ -173,9 +195,9 @@ selftest() {
     arm model-green green "$GREEN"
     arm crlf green "$(printf '%s\n' "$GREEN" | sed 's/$/\r/')"
     arm no-answer red "$(g '/^hwscan: this PC/d')"
-    arm e1000-not-driven red "$(g 's/10d3 Ethernet: driven by intel-e1000/10d3 Ethernet: class: intel-e1000 covers it/')"
+    arm e1000-not-driven red "$(g 's/10d3 Ethernet: driven by intel-e1000/10d3 Ethernet: class: covered by intel-e1000.s table/')"
     arm rtl-claimed red "$(g 's/10ec:8029 Ethernet: missing: .*/10ec:8029 Ethernet: driven by realtek-nic (x)/')"
-    arm both-nvme-driven red "$(g 's/class: nvme covers it (NVMe storage controller), not in use now/driven by nvme (NVMe storage controller)/')"
+    arm both-nvme-driven red "$(g 's/class: covered by nvme.s table (NVMe storage controller), but no driver took it/driven by nvme (NVMe storage controller)/')"
     arm one-xhci red "$(g '/00:08.0 1b36:000d/d')"
     arm virtio-missing red "$(g 's/1af4:1005 other: driven by virtio .*/1af4:1005 other: missing: no driver in AfriSovera yet/')"
     arm bridge-missing red "$(g 's/29c0 host bridge: none needed (chipset part)/29c0 host bridge: missing: no driver in AfriSovera yet/')"
@@ -192,24 +214,34 @@ selftest() {
     arm serial-shown red "$(g "s/^  usb 08e6:4433 smart card: .*/&\n  usb serial $SERIAL/")"
     arm mac-shown red "$(g "s/^  pci 00:02.0 8086:10d3 Ethernet: driven by intel-e1000 (82574L (e1000e))/& mac $MAC/")"
     arm mac-elsewhere-ok green "$(printf '[e1000] mac %s\n%s\n' "$MAC" "$GREEN")"
-    arm selftest-fail red "$(g 's/^hwscan selftest: all 21 cases.*/hwscan selftest: 1 case(s) NOT as expected/')"
+    arm selftest-fail red "$(g 's/^hwscan selftest: all 33 cases.*/hwscan selftest: 1 case(s) NOT as expected/')"
+    arm iwm-7265-missing red "$(g 's/^hwscan: pci 8086:095a is .*/hwscan: pci 8086:095a is Intel Wireless 7265 (Wi-Fi): missing; family iwlwifi; firmware: a closed file/')"
+    arm iwm-3165-missing red "$(g 's/^hwscan: pci 8086:3165 is .*/hwscan: pci 8086:3165 is Intel Wireless 3165 (Wi-Fi): missing; family iwlwifi; firmware: a closed file/')"
     arm table-refused red "$(g 's/^hwscan: ACPI devices .*/  acpi table DSDT at 0xfee00000: it is not in ACPI or reserved memory (UEFI memory map): not read\n&/')"
     arm ax200-wrong red "$(g 's/missing; family iwlwifi; firmware: a closed file/missing; family iwlwifi; firmware: none needed/')"
     arm cc-ignored red "$(g 's/^hwscan: pci 1234:5678 is a NVMe .*/hwscan: pci 1234:5678 is not in AfriSovera'"'"'s lists; x/')"
     arm elan-named red "$(g 's/^hwscan: acpi ELAN0001 is not .*/hwscan: acpi ELAN0001 is touchpad: none needed/')"
     arm ar9271-closed red "$(g 's/missing; firmware: open source, may ship with AfriSovera/missing; firmware: a closed file/')"
+    arm pnp0c50-missing red "$(g 's/^hwscan: acpi PNP0C50 is .*/hwscan: acpi PNP0C50 is HID over I2C (touchpad, touchscreen or keyboard): missing, no driver in AfriSovera yet/')"
+    arm bio-138a-wrong red "$(g 's/^hwscan: usb 138a:0050 is .*/hwscan: usb 138a:0050: USB devices are matched by their class/')"
+    arm bio-wifi-tellus red "$(g 's/^wifi: usb 138a:0050 is .*/wifi: usb 138a:0050 is not in AfriSovera'"'"'s list of USB Wi-Fi sticks; tell us this id/')"
+    arm bio-06cb-gated red "$(g 's/^hwscan: usb 06cb:7890: .*/hwscan: usb 06cb:7890 is biometric hardware: off/')"
     arm bad-id-accepted red "$(g '/^hwscan: give an id/d')"
     arm drivers-missing red "$(g '/^  driver intel-e1000:/d')"
     arm panic red "$(printf '%s\nKERNEL PANIC\n' "$GREEN")"
     arm empty red ""
     rm -rf "$D"
     echo "  grader selftest: $pass ok / $bad FAIL"
-    [ "$bad" -eq 0 ] && [ "$pass" -eq 32 ]
+    [ "$bad" -eq 0 ] && [ "$pass" -eq 38 ]
 }
 
 echo "== PC hardware inventory (hwscan, read only) =="
 if ! selftest; then echo "PC HWSCAN TEST FAILED (grader selftest); no QEMU run spent"; exit 1; fi
 [ "${1:-}" = "--selftest" ] && { echo "PC HWSCAN SELFTEST ONLY; no measurement taken"; exit 0; }
+awk '/asili::register\("intel-wifi"/{reg=NR} /cpu::sti\(\)/{sti=NR} END{exit !(reg && sti && reg < sti)}' kernel/src/pc/main.rs || {
+    echo "PC HWSCAN TEST FAILED (intel-wifi must be statically registered before cpu::sti() in kernel/src/pc/main.rs)"
+    exit 1
+}
 
 command -v qemu-system-x86_64 > /dev/null || for d in "/c/Program Files/qemu" /usr/local/bin /usr/bin; do
     { [ -x "$d/qemu-system-x86_64" ] || [ -x "$d/qemu-system-x86_64.exe" ]; } && { PATH="$d:$PATH"; break; }
@@ -255,9 +287,10 @@ echo "  --- boot: 82574L + RTL8029 + two NVMe + virtio-rng + two xHCI (keyboard 
     -serial "tcp:127.0.0.1:5470,server,nowait" -qmp "tcp:127.0.0.1:5471,server,nowait" &
 Q=$!
 AFRISH_BOOT_GRACE="${AFRISH_BOOT_GRACE:-10}" "$PY" scripts/shell-demo.py 5470 5471 "$W/shot.png" \
-    hwscan "hwscan drivers" "hwscan selftest" "hwscan 8086:2723" 'hwscan PCI\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00' \
-    'hwscan pci\ven_1234&dev_5678&cc_010802' 'hwscan PCI\VEN_8086&DEV_A0EF&CC_0C0500' "hwscan 10ec:8139" \
+    hwscan "hwscan drivers" "hwscan selftest" "hwscan 8086:095a" "hwscan 8086:3165" "hwscan 8086:2723" 'hwscan PCI\VEN_8086&DEV_10D3&SUBSYS_00008086&REV_00' \
+    'hwscan pci\ven_1234&dev_5678&cc_010802' 'hwscan PCI\VEN_8086&DEV_A0EF&CC_0C0500' "hwscan 10ec:8139" "hwscan 8086:9d60" \
     'hwscan ACPI\PNP0C50' 'hwscan ACPI\VEN_ELAN&DEV_0001' "hwscan PNP0303" 'hwscan usb\vid_0cf3&pid_9271&rev_0108' \
+    'hwscan USB\VID_138A&PID_0050' 'hwscan USB\VID_06CB&PID_7890&CC_0300' 'wifi USB\VID_138A&PID_0050' \
     "hwscan zz" > "$W/boot.log" 2>&1
 kill "$Q" 2> /dev/null
 wait "$Q" 2> /dev/null

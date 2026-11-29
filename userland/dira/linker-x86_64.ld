@@ -25,7 +25,7 @@ SECTIONS
 
     ASSERT(SIZEOF(.data) == 0, "Dira has a writable static (.data): it would be lost; use the memory object")
     ASSERT(SIZEOF(.bss) == 0, "Dira has a writable static (.bss): it would be lost; use the memory object")
-    ASSERT(. <= 0x10000020000, "Dira is past its 128 KiB code cap")
+    ASSERT(. <= 0x10000100000, "Dira is past its 1024 KiB code cap")
 
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

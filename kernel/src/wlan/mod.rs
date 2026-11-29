@@ -12,6 +12,7 @@
 //! W4: the station (mlme.rs): choosing a network, joining it, data both ways, over a `Radio` the driver implements.
 //! The Intel driver comes in W5 to W7.
 
+pub mod ap;
 pub mod bss;
 pub mod ccmp;
 pub mod crypto;

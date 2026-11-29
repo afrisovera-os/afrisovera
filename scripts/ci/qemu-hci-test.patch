@@ -1,8 +1,8 @@
 GPL-2.0-or-later, a test-only change to QEMU; not part of AfriSovera
-TEST EQUIPMENT ONLY (14 Nov 2026, Bluetooth slice 1 plan, architect's OK): a USB HCI test controller for QEMU
+TEST EQUIPMENT ONLY (14 Nov 2026, Bluetooth slice 1 plan, architect's OK; extended 26 Nov 2026 for slice 1a ACL/L2CAP/ATT/HOGP): a USB HCI test controller for QEMU
 (usb-hci-test), applied to QEMU's own source when the CI builds QEMU (ci.yml, cloud/job.sh), never part of
 AfriSovera. QEMU has had no Bluetooth device since 5.0, so this is the weaker kind of evidence, because the same
-engineer wrote both ends; pc-bt grades it together with the fuzz target over the driver's parser (bt_event).
+engineer wrote both ends; pc-bt and pc-bt-hogp grade it together with the fuzz targets over the driver's parsers.
 No other QEMU device changes.
 
 --- a/hw/usb/meson.build
@@ -17,23 +17,17 @@ No other QEMU device changes.
  system_ss.add(when: 'CONFIG_USB_STORAGE_BOT', if_true: files('dev-storage-bot.c'))
 --- /dev/null
 +++ b/hw/usb/dev-hci-test.c
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,969 @@
 +/*
-+ * AfriSovera test Bluetooth controller (14 Nov 2026): a USB HCI device (class E0/01/01) for the AfriSovera PC
-+ * kernel's Bluetooth driver (pc-bt), applied to QEMU's source when the AfriSovera CI builds QEMU. TEST EQUIPMENT
-+ * ONLY, never part of AfriSovera. QEMU has had no Bluetooth device since 5.0; this one is the weaker kind of
-+ * evidence (the same engineer wrote both ends), graded together with the fuzz target over the driver's parser.
++ * AfriSovera test Bluetooth controller (14 Nov 2026; extended 26 Nov 2026 for slice 1a):
++ * a USB HCI device (class E0/01/01) for the AfriSovera PC kernel's Bluetooth driver (pc-bt,
++ * pc-bt-hogp), applied to QEMU's source when the AfriSovera CI builds QEMU. TEST EQUIPMENT ONLY,
++ * never part of AfriSovera.
 + *
-+ * Full speed, one interface: an interrupt-IN endpoint for events (16 bytes a packet, so an event spans several),
-+ * and bulk IN/OUT for ACL data (never used by slice 1: they NAK). Commands arrive as class control requests.
-+ * It plays an Intel legacy controller: HCI_Reset, Read Local Version (manufacturer 2, Intel), Read BD_ADDR
-+ * (11:22:33:44:55:66), Read Buffer Size, Intel Read Version (hw 0x37 0x08 0x10, fw 0x01 0x01, build `fw`, week
-+ * 0x2c, year 0x13, patch 0), Intel Manufacturer Mode on and off, and the test patches' vendor command 0xFC52,
-+ * each answered with Command Complete, status 0. An LE scan enable reports two devices (a phone, and one whose
-+ * 40-byte name carries control bytes); an inquiry reports a speaker in an extended inquiry result. With bad=on a
-+ * scan also sends an advertising report whose counts do not fit its event, a 257-byte vendor event whose last
-+ * packet carries bytes past its end, and an answer to a command nobody asked. With mute=on Read BD_ADDR is never
-+ * answered. Every Manufacturer Mode exit is counted and logged on stderr (reset, patches activated or not).
++ * Full speed, one interface: interrupt-IN (ep 1) for events, and bulk IN/OUT (ep 2) for ACL data.
++ * Commands arrive as class control requests. With hogp=on, LE scan also advertises two BLE mice
++ * sharing maker prefix 12:35:aa:--:--:--, LE Create Connection completes, and bulk ACL carries
++ * L2CAP/ATT/GATT HOGP discovery plus synthetic mouse reports (and hostile packets when bad=on).
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -53,6 +47,7 @@ No other QEMU device changes.
 +#define HCI_PRODUCT  0xaf02  /* the AfriSovera test Bluetooth controller */
 +#define HCI_QMAX     64
 +#define HCI_EMAX     320
++#define HCI_ACL_MAX  600
 +
 +enum {
 +    STR_MANUFACTURER = 1,
@@ -126,8 +121,7 @@ No other QEMU device changes.
 +
 +/*
 + * noint=on (15 Nov 2026, USB match tables slice 1, the architect's OK): the same controller without its
-+ * interrupt-IN endpoint. The Bluetooth driver's table matches its interface (E0/01/01) but the driver's finer
-+ * check (an event endpoint) refuses it, so hwscan must say "class", not "missing".
++ * interrupt-IN endpoint.
 + */
 +static const USBDescIface hci_ifaces_noint[] = {
 +    {
@@ -182,24 +176,104 @@ No other QEMU device changes.
 +    .str  = hci_strings,
 +};
 +
++/*
++ * lead=hid (22 Nov 2026, USB match tables slice 2, the architect's OK).
++ */
++static const USBDescIface hci_ifaces_lead[] = {
++    {
++        .bInterfaceNumber   = 0,
++        .bNumEndpoints      = 0,
++        .bInterfaceClass    = USB_CLASS_HID,
++        .bInterfaceSubClass = 0x00,
++        .bInterfaceProtocol = 0x00,
++    }, {
++        .bInterfaceNumber   = 1,
++        .bNumEndpoints      = 2,
++        .bInterfaceClass    = 0xe0,
++        .bInterfaceSubClass = 0x01,
++        .bInterfaceProtocol = 0x01,
++        .eps = (USBDescEndpoint[]) {
++            {
++                .bEndpointAddress = USB_DIR_IN | 0x02,
++                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
++                .wMaxPacketSize   = 64,
++            }, {
++                .bEndpointAddress = USB_DIR_OUT | 0x02,
++                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
++                .wMaxPacketSize   = 64,
++            },
++        },
++    },
++};
++
++static const USBDescDevice hci_device_lead = {
++    .bcdUSB             = 0x0200,
++    .bDeviceClass       = 0x00,
++    .bMaxPacketSize0    = 64,
++    .bNumConfigurations = 1,
++    .confs = (USBDescConfig[]) {
++        {
++            .bNumInterfaces      = 2,
++            .bConfigurationValue = 1,
++            .bmAttributes        = USB_CFG_ATT_ONE,
++            .bMaxPower           = 50,
++            .nif                 = ARRAY_SIZE(hci_ifaces_lead),
++            .ifs                 = hci_ifaces_lead,
++        },
++    },
++};
++
++static const USBDesc hci_desc_lead = {
++    .id = {
++        .idVendor      = HCI_VENDOR,
++        .idProduct     = HCI_PRODUCT,
++        .bcdDevice     = 0x0100,
++        .iManufacturer = STR_MANUFACTURER,
++        .iProduct      = STR_PRODUCT,
++        .iSerialNumber = STR_SERIALNUMBER,
++    },
++    .full = &hci_device_lead,
++    .str  = hci_strings,
++};
++
 +struct USBHCITestState {
 +    USBDevice dev;
 +    uint32_t fw;
 +    bool bad;
 +    bool mute;
 +    bool noint;
++    bool hogp;
++    bool le_mute;
++    bool hogp_enc;
++    bool composite;
++    uint32_t acl_credits;
++    uint32_t le_handle_prop;
++    char *lead;
 +    uint8_t q[HCI_QMAX][HCI_EMAX];
 +    uint16_t qlen[HCI_QMAX];
 +    uint16_t qextra[HCI_QMAX];
 +    int qh, qn;
 +    int pos;                    /* bytes of the head event sent */
++    uint8_t acl_q[HCI_QMAX][HCI_ACL_MAX];
++    uint16_t acl_qlen[HCI_QMAX];
++    int acl_qh, acl_qn;
 +    bool mfg;
 +    uint32_t exits;
++    bool le_connecting;
++    bool le_connected;
++    uint16_t le_handle;
++    uint8_t peer_type;
++    uint8_t peer_addr[6];
 +};
 +
 +static void hci_wake(USBHCITestState *s)
 +{
 +    usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 1), 0);
++}
++
++static void hci_wake_acl(USBHCITestState *s)
++{
++    usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 2), 0);
 +}
 +
 +/* one event to send; `extra` bytes of 0xEE follow its last byte in the same packet (a hostile event) */
@@ -214,6 +288,67 @@ No other QEMU device changes.
 +    s->qextra[t] = extra;
 +    s->qn++;
 +    hci_wake(s);
++}
++
++static void hci_acl_queue(USBHCITestState *s, const uint8_t *pkt, int len)
++{
++    if (s->acl_qn >= HCI_QMAX || len > HCI_ACL_MAX) {
++        return;
++    }
++    int t = (s->acl_qh + s->acl_qn) % HCI_QMAX;
++    memcpy(s->acl_q[t], pkt, len);
++    s->acl_qlen[t] = len;
++    s->acl_qn++;
++    hci_wake_acl(s);
++}
++
++static void hci_acl_l2cap(USBHCITestState *s, uint16_t cid, const uint8_t *pdu, int plen)
++{
++    uint8_t pkt[HCI_ACL_MAX];
++    if (8 + plen > HCI_ACL_MAX) {
++        return;
++    }
++    uint16_t hf = (s->le_handle & 0x0FFF) | (0x02 << 12);
++    uint16_t acl_len = 4 + plen;
++    pkt[0] = hf & 0xff;
++    pkt[1] = hf >> 8;
++    pkt[2] = acl_len & 0xff;
++    pkt[3] = acl_len >> 8;
++    pkt[4] = plen & 0xff;
++    pkt[5] = plen >> 8;
++    pkt[6] = cid & 0xff;
++    pkt[7] = cid >> 8;
++    memcpy(pkt + 8, pdu, plen);
++    hci_acl_queue(s, pkt, 8 + plen);
++}
++
++static void hci_acl_l2cap_frag(USBHCITestState *s, uint16_t cid, const uint8_t *pdu, int plen, int first_body)
++{
++    uint8_t pkt[HCI_ACL_MAX];
++    if (first_body <= 0 || first_body >= plen || 8 + plen > HCI_ACL_MAX) {
++        return;
++    }
++    uint16_t hf0 = (s->le_handle & 0x0FFF) | (0x02 << 12);
++    uint16_t acl0 = 4 + first_body;
++    pkt[0] = hf0 & 0xff;
++    pkt[1] = hf0 >> 8;
++    pkt[2] = acl0 & 0xff;
++    pkt[3] = acl0 >> 8;
++    pkt[4] = plen & 0xff;
++    pkt[5] = plen >> 8;
++    pkt[6] = cid & 0xff;
++    pkt[7] = cid >> 8;
++    memcpy(pkt + 8, pdu, first_body);
++    hci_acl_queue(s, pkt, 8 + first_body);
++
++    int rest = plen - first_body;
++    uint16_t hf1 = (s->le_handle & 0x0FFF) | (0x01 << 12);
++    pkt[0] = hf1 & 0xff;
++    pkt[1] = hf1 >> 8;
++    pkt[2] = rest & 0xff;
++    pkt[3] = rest >> 8;
++    memcpy(pkt + 4, pdu + first_body, rest);
++    hci_acl_queue(s, pkt, 4 + rest);
 +}
 +
 +static void hci_cc(USBHCITestState *s, uint16_t op, const uint8_t *ret, int n)
@@ -280,6 +415,14 @@ No other QEMU device changes.
 +    hostile[32] = 0xff;
 +    hci_adv(s, phone, 0, name, sizeof(name) - 1, 0x0040, -45, 0);
 +    hci_adv(s, other, 1, hostile, sizeof(hostile), 0, -80, 0);
++    if (s->hogp) {
++        static const uint8_t mouse1[6] = { 0x01, 0xaa, 0x22, 0xaa, 0x35, 0x12 };
++        static const uint8_t mouse2[6] = { 0x02, 0xaa, 0x22, 0xaa, 0x35, 0x12 };
++        static const uint8_t mname1[] = "BLE Mouse 0x1235:AA22";
++        static const uint8_t mname2[] = "BLE Mouse Dup";
++        hci_adv(s, mouse1, 1, mname1, sizeof(mname1) - 1, 0x03c2, -42, 0);
++        hci_adv(s, mouse2, 1, mname2, sizeof(mname2) - 1, 0x03c2, -55, 0);
++    }
 +    if (s->bad) {
 +        /* an advertising report that says two reports but holds one */
 +        uint8_t e[16] = { 0x3e, 12, 0x02, 2, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0xc0 };
@@ -324,12 +467,32 @@ No other QEMU device changes.
 +    hci_queue(s, done, sizeof(done), 0);
 +}
 +
++static void hci_le_conn_complete(USBHCITestState *s, uint8_t status, uint16_t handle)
++{
++    uint8_t e[21];
++    memset(e, 0, sizeof(e));
++    e[0] = 0x3e;
++    e[1] = 19;
++    e[2] = 0x01;
++    e[3] = status;
++    e[4] = handle & 0xff;
++    e[5] = handle >> 8;
++    e[6] = 0x00;
++    e[7] = s->peer_type;
++    memcpy(e + 8, s->peer_addr, 6);
++    e[14] = 0x06;
++    e[18] = 0xc8;
++    hci_queue(s, e, sizeof(e), 0);
++}
++
 +static void hci_command(USBHCITestState *s, uint16_t op, const uint8_t *p, int plen)
 +{
 +    static const uint8_t ok[1] = { 0 };
 +    switch (op) {
 +    case 0x0c03:                /* HCI_Reset */
 +        s->mfg = false;
++        s->le_connecting = false;
++        s->le_connected = false;
 +        hci_cc(s, op, ok, 1);
 +        break;
 +    case 0x1001: {              /* Read Local Version: HCI 6, LMP 6, Intel (2) */
@@ -344,8 +507,13 @@ No other QEMU device changes.
 +        }
 +        break;
 +    }
-+    case 0x1005: {              /* Read Buffer Size: ACL 1021 x 8, SCO 96 x 16 */
-+        static const uint8_t b[8] = { 0, 0xfd, 0x03, 0x60, 0x08, 0x00, 0x10, 0x00 };
++    case 0x1005: {              /* Read Buffer Size: ACL 1021 x acl_credits, SCO 96 x 16 */
++        uint8_t b[8] = { 0, 0xfd, 0x03, 0x60, (uint8_t)s->acl_credits, 0x00, 0x10, 0x00 };
++        hci_cc(s, op, b, sizeof(b));
++        break;
++    }
++    case 0x2002: {              /* LE Read Buffer Size */
++        uint8_t b[4] = { 0, 0xfd, 0x03, (uint8_t)s->acl_credits };
 +        hci_cc(s, op, b, sizeof(b));
 +        break;
 +    }
@@ -376,6 +544,41 @@ No other QEMU device changes.
 +            hci_scan(s);
 +        }
 +        break;
++    case 0x200d:                /* LE Create Connection */
++        hci_cs(s, op, 0);
++        if (plen >= 12) {
++            s->peer_type = p[5];
++            memcpy(s->peer_addr, p + 6, 6);
++        }
++        s->le_connecting = true;
++        if (!s->le_mute) {
++            s->le_connecting = false;
++            s->le_connected = true;
++            s->le_handle = (uint16_t)s->le_handle_prop;
++            hci_le_conn_complete(s, 0x00, s->le_handle);
++        }
++        break;
++    case 0x200e:                /* LE Create Connection Cancel */
++        fprintf(stderr, "usb-hci-test: LE create connection cancelled (0x200e)\n");
++        hci_cc(s, op, ok, 1);
++        if (s->le_connecting) {
++            s->le_connecting = false;
++            hci_le_conn_complete(s, 0x02, 0x0000);
++        }
++        break;
++    case 0x0406:                /* Disconnect */
++        hci_cs(s, op, 0);
++        if (s->le_connected) {
++            uint16_t h = plen >= 2 ? (p[0] | (p[1] << 8)) : 0xffff;
++            if (h == s->le_handle) {
++                uint8_t reason = plen >= 3 ? p[2] : 0x13;
++                uint8_t d[6] = { 0x05, 4, 0x00, (uint8_t)(s->le_handle & 0xff), (uint8_t)(s->le_handle >> 8), reason };
++                s->le_connected = false;
++                fprintf(stderr, "usb-hci-test: le disc 0x%04x\n", s->le_handle);
++                hci_queue(s, d, sizeof(d), 0);
++            }
++        }
++        break;
 +    case 0x0401:                /* Inquiry */
 +        hci_cs(s, op, 0);
 +        hci_inquiry(s);
@@ -385,6 +588,255 @@ No other QEMU device changes.
 +        hci_cc(s, op, unknown, 1);
 +        break;
 +    }
++    }
++}
++
++/* 68-byte HID mouse Report Map: Report ID 1, 3 buttons, relative X, Y, and wheel (exercises ReadBlob at MTU 64) */
++static const uint8_t hogp_report_map[68] = {
++    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x01,
++    0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01,
++    0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
++    0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
++    0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
++    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08,
++    0x95, 0x03, 0x81, 0x06, 0xc0, 0xc0,
++    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0xc0,
++    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0xc0,
++};
++
++/* 83-byte composite HID Report Map: Report ID 1 Mouse + Report ID 2 Consumer Control */
++static const uint8_t hogp_report_map_composite[83] = {
++    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x01,
++    0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01,
++    0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
++    0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
++    0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
++    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08,
++    0x95, 0x03, 0x81, 0x06, 0xc0, 0xc0,
++    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02,
++    0x15, 0x00, 0x25, 0x01, 0x09, 0xe9, 0x09, 0xea,
++    0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x75, 0x06,
++    0x95, 0x01, 0x81, 0x01, 0xc0,
++};
++
++static void hci_att_err(USBHCITestState *s, uint8_t req_op, uint16_t handle, uint8_t code)
++{
++    uint8_t rsp[5] = { 0x01, req_op, handle & 0xff, handle >> 8, code };
++    hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++}
++
++static void hci_send_hogp_reports(USBHCITestState *s)
++{
++    /* Move +50,+30 twice (+100,+60 total), click left button, roll wheel up 3x then down 1x */
++    static const uint8_t reps[][4] = {
++        { 0x00, 50, 30, 0x00 },
++        { 0x00, 50, 30, 0x00 },
++        { 0x01,  0,  0, 0x00 },
++        { 0x00,  0,  0, 0x00 },
++        { 0x00,  0,  0, 0x01 },
++        { 0x00,  0,  0, 0x01 },
++        { 0x00,  0,  0, 0x01 },
++        { 0x00,  0,  0, 0xff },
++    };
++    if (s->composite) {
++        /* Unsolicited Consumer Control report (handle 0x001a) must be ignored by mouse decoder */
++        uint8_t cons[4] = { 0x1b, 0x1a, 0x00, 0x01 };
++        hci_acl_l2cap(s, 0x0004, cons, sizeof(cons));
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(reps); i++) {
++        uint8_t ntf[7] = { 0x1b, 0x16, 0x00, reps[i][0], reps[i][1], reps[i][2], reps[i][3] };
++        hci_acl_l2cap(s, 0x0004, ntf, sizeof(ntf));
++    }
++    if (s->bad) {
++        /* 1. Multi-fragment L2CAP notification (zero-delta) */
++        uint8_t ntf0[7] = { 0x1b, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00 };
++        hci_acl_l2cap_frag(s, 0x0004, ntf0, sizeof(ntf0), 3);
++        /* 2. Valid LE Signaling Connection Parameter Update Request */
++        uint8_t sig_req[12] = { 0x12, 0x01, 0x08, 0x00, 0x06, 0x00, 0x0c, 0x00, 0x00, 0x00, 0xc8, 0x00 };
++        hci_acl_l2cap(s, 0x0005, sig_req, sizeof(sig_req));
++        /* 3. Unsolicited SMP Pairing Request (Slice 1a must reject with [0x05, 0x05]) */
++        uint8_t smp_req[7] = { 0x01, 0x03, 0x00, 0x00, 0x10, 0x01, 0x01 };
++        hci_acl_l2cap(s, 0x0006, smp_req, sizeof(smp_req));
++        /* 4. Truncated ATT notification */
++        uint8_t trunc_ntf[4] = { 0x1b, 0x16, 0x00, 0x00 };
++        hci_acl_l2cap(s, 0x0004, trunc_ntf, sizeof(trunc_ntf));
++        /* 5. Overlong L2CAP SDU (pdu_len = 600 > 512) */
++        uint8_t bad_acl[12] = {
++            (uint8_t)(s->le_handle & 0xff), (uint8_t)((s->le_handle >> 8) | 0x20),
++            8, 0,
++            0x58, 0x02, 0x04, 0x00,
++            0x1b, 0x16, 0x00, 0x00
++        };
++        hci_acl_queue(s, bad_acl, sizeof(bad_acl));
++    }
++}
++
++static void hci_acl_out(USBHCITestState *s, const uint8_t *buf, int len)
++{
++    if (len == 0) {
++        return;                 /* ZLP */
++    }
++    if (len < 8 || !s->le_connected) {
++        return;
++    }
++    uint16_t acl_h = (buf[0] | (buf[1] << 8)) & 0x0fff;
++    if (acl_h != s->le_handle) {
++        return;
++    }
++    uint8_t nocp[7] = { 0x13, 5, 1, (uint8_t)(s->le_handle & 0xff), (uint8_t)(s->le_handle >> 8), 1, 0 };
++    hci_queue(s, nocp, sizeof(nocp), 0);
++
++    uint16_t pdu_len = buf[4] | (buf[5] << 8);
++    uint16_t cid = buf[6] | (buf[7] << 8);
++    const uint8_t *pdu = buf + 8;
++    int plen = len - 8;
++    if (plen < pdu_len || plen <= 0) {
++        return;
++    }
++    if (cid == 0x0005 && plen >= 6) {
++        uint16_t res = pdu[4] | (pdu[5] << 8);
++        fprintf(stderr, "usb-hci-test: le sig rsp 0x%02x status 0x%04x\n", pdu[0], res);
++        return;
++    }
++    if (cid == 0x0006 && plen >= 2) {
++        fprintf(stderr, "usb-hci-test: smp reject 0x%02x 0x%02x\n", pdu[0], pdu[1]);
++        return;
++    }
++    if (cid != 0x0004) {
++        return;
++    }
++    switch (pdu[0]) {
++    case 0x01:                  /* ATT_ERROR_RSP (reply to interleaved peer request) */
++        if (plen >= 5) {
++            fprintf(stderr, "usb-hci-test: att err 0x%02x 0x%02x\n", pdu[1], pdu[4]);
++        }
++        break;
++    case 0x1e:                  /* ATT_HANDLE_VALUE_CFM (reply to peer 0x1d Indication) */
++        fprintf(stderr, "usb-hci-test: att cfm 0x1e\n");
++        break;
++    case 0x02: {                /* ATT_EXCHANGE_MTU_REQ */
++        uint8_t rsp[3] = { 0x03, 64, 0 };
++        hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++        break;
++    }
++    case 0x10:                  /* ATT_READ_BY_GROUP_TYPE_REQ */
++        if (plen >= 7) {
++            uint16_t start = pdu[1] | (pdu[2] << 8);
++            if (start <= 0x0010) {
++                if (s->bad) {
++                    /* Interleave peer 0x1D Service Changed Indication + 0x08 Read By Type Req during discovery */
++                    uint8_t ind[7] = { 0x1d, 0x03, 0x00, 0x10, 0x00, 0x20, 0x00 };
++                    uint8_t req[7] = { 0x08, 0x01, 0x00, 0xff, 0xff, 0xa6, 0x2a };
++                    hci_acl_l2cap(s, 0x0004, ind, sizeof(ind));
++                    hci_acl_l2cap(s, 0x0004, req, sizeof(req));
++                }
++                uint8_t rsp[8] = { 0x11, 6, 0x10, 0x00, 0x20, 0x00, 0x12, 0x18 };
++                hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++            } else {
++                hci_att_err(s, 0x10, start, 0x0a);
++            }
++        }
++        break;
++    case 0x08:                  /* ATT_READ_BY_TYPE_REQ */
++        if (plen >= 7) {
++            uint16_t start = pdu[1] | (pdu[2] << 8);
++            if (start <= 0x0011) {
++                if (s->composite) {
++                    uint8_t rsp[2 + 28] = {
++                        0x09, 7,
++                        0x11, 0x00, 0x0e, 0x12, 0x00, 0x4e, 0x2a,
++                        0x13, 0x00, 0x02, 0x14, 0x00, 0x4b, 0x2a,
++                        0x15, 0x00, 0x12, 0x16, 0x00, 0x4d, 0x2a,
++                        0x19, 0x00, 0x12, 0x1a, 0x00, 0x4d, 0x2a,
++                    };
++                    hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++                } else {
++                    uint8_t rsp[2 + 21] = {
++                        0x09, 7,
++                        0x11, 0x00, 0x0e, 0x12, 0x00, 0x4e, 0x2a,
++                        0x13, 0x00, 0x02, 0x14, 0x00, 0x4b, 0x2a,
++                        0x15, 0x00, 0x12, 0x16, 0x00, 0x4d, 0x2a,
++                    };
++                    hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++                }
++            } else {
++                hci_att_err(s, 0x08, start, 0x0a);
++            }
++        }
++        break;
++    case 0x0a:                  /* ATT_READ_REQ */
++        if (plen >= 3) {
++            uint16_t h = pdu[1] | (pdu[2] << 8);
++            const uint8_t *rmap = s->composite ? hogp_report_map_composite : hogp_report_map;
++            if (h == 0x0014) {
++                if (s->hogp_enc) {
++                    hci_att_err(s, 0x0a, h, 0x0f);
++                } else {
++                    uint8_t rsp[1 + 63];
++                    rsp[0] = 0x0b;
++                    memcpy(rsp + 1, rmap, 63);
++                    hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++                }
++            } else if (h == 0x0018) {
++                uint8_t rsp[3] = { 0x0b, 0x01, 0x01 };
++                hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++            } else if (h == 0x001c && s->composite) {
++                uint8_t rsp[3] = { 0x0b, 0x02, 0x01 };
++                hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++            } else {
++                hci_att_err(s, 0x0a, h, 0x0a);
++            }
++        }
++        break;
++    case 0x0c:                  /* ATT_READ_BLOB_REQ */
++        if (plen >= 5) {
++            uint16_t h = pdu[1] | (pdu[2] << 8);
++            uint16_t off = pdu[3] | (pdu[4] << 8);
++            const uint8_t *rmap = s->composite ? hogp_report_map_composite : hogp_report_map;
++            int rmap_len = s->composite ? (int)sizeof(hogp_report_map_composite) : (int)sizeof(hogp_report_map);
++            if (h == 0x0014 && off < rmap_len) {
++                int rem = rmap_len - off;
++                if (rem > 63) {
++                    rem = 63;
++                }
++                uint8_t rsp[64];
++                rsp[0] = 0x0d;
++                memcpy(rsp + 1, rmap + off, rem);
++                hci_acl_l2cap(s, 0x0004, rsp, 1 + rem);
++            } else {
++                hci_att_err(s, 0x0c, h, 0x07);
++            }
++        }
++        break;
++    case 0x04:                  /* ATT_FIND_INFO_REQ */
++        if (plen >= 5) {
++            uint16_t start = pdu[1] | (pdu[2] << 8);
++            if (start <= 0x0017) {
++                uint8_t rsp[10] = { 0x05, 1, 0x17, 0x00, 0x02, 0x29, 0x18, 0x00, 0x08, 0x29 };
++                hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++            } else if (s->composite && start <= 0x001b) {
++                uint8_t rsp[10] = { 0x05, 1, 0x1b, 0x00, 0x02, 0x29, 0x1c, 0x00, 0x08, 0x29 };
++                hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++            } else {
++                hci_att_err(s, 0x04, start, 0x0a);
++            }
++        }
++        break;
++    case 0x12:                  /* ATT_WRITE_REQ */
++        if (plen >= 4) {
++            uint16_t h = pdu[1] | (pdu[2] << 8);
++            uint8_t rsp[1] = { 0x13 };
++            hci_acl_l2cap(s, 0x0004, rsp, sizeof(rsp));
++            if (h == 0x0017 || h == 0x001b) {
++                fprintf(stderr, "usb-hci-test: cccd write 0x%04x\n", h);
++            }
++            if (h == 0x0017 && pdu[3] == 0x01) {
++                hci_send_hogp_reports(s);
++            }
++        }
++        break;
++    default:
++        break;
 +    }
 +}
 +
@@ -412,15 +864,45 @@ No other QEMU device changes.
 +    USBHCITestState *s = USB_HCI_TEST(dev);
 +
 +    s->qh = s->qn = s->pos = 0;
++    s->acl_qh = s->acl_qn = 0;
 +    s->mfg = false;
++    s->le_connecting = false;
++    s->le_connected = false;
 +}
 +
 +static void hci_handle_data(USBDevice *dev, USBPacket *p)
 +{
 +    USBHCITestState *s = USB_HCI_TEST(dev);
 +
++    if (p->ep->nr == 2) {
++        if (p->pid == USB_TOKEN_IN) {
++            if (s->acl_qn == 0) {
++                p->status = USB_RET_NAK;
++                return;
++            }
++            int n = MIN((int)p->iov.size, (int)s->acl_qlen[s->acl_qh]);
++            usb_packet_copy(p, s->acl_q[s->acl_qh], n);
++            s->acl_qh = (s->acl_qh + 1) % HCI_QMAX;
++            s->acl_qn--;
++            return;
++        }
++        if (p->pid == USB_TOKEN_OUT) {
++            uint8_t buf[HCI_ACL_MAX];
++            int len = p->iov.size;
++            if (len > HCI_ACL_MAX) {
++                p->status = USB_RET_STALL;
++                return;
++            }
++            if (len > 0) {
++                usb_packet_copy(p, buf, len);
++                hci_acl_out(s, buf, len);
++            }
++            return;
++        }
++    }
++
 +    if (p->pid != USB_TOKEN_IN || p->ep->nr != 1 || s->qn == 0) {
-+        p->status = USB_RET_NAK;    /* the bulk endpoints, and no event waiting */
++        p->status = USB_RET_NAK;
 +        return;
 +    }
 +    int size = p->iov.size;
@@ -449,7 +931,10 @@ No other QEMU device changes.
 +{
 +    USBHCITestState *s = (USBHCITestState *)dev;
 +
-+    dev->usb_desc = s->noint ? &hci_desc_noint : &hci_desc;
++    if (s->acl_credits == 0 || s->acl_credits > 32) {
++        s->acl_credits = 8;
++    }
++    dev->usb_desc = (s->lead && !strcmp(s->lead, "hid")) ? &hci_desc_lead : s->noint ? &hci_desc_noint : &hci_desc;
 +    usb_desc_create_serial(dev);
 +    usb_desc_init(dev);
 +}
@@ -464,6 +949,13 @@ No other QEMU device changes.
 +    DEFINE_PROP_BOOL("bad", USBHCITestState, bad, false),
 +    DEFINE_PROP_BOOL("mute", USBHCITestState, mute, false),
 +    DEFINE_PROP_BOOL("noint", USBHCITestState, noint, false),
++    DEFINE_PROP_BOOL("hogp", USBHCITestState, hogp, false),
++    DEFINE_PROP_BOOL("le_mute", USBHCITestState, le_mute, false),
++    DEFINE_PROP_BOOL("hogp_enc", USBHCITestState, hogp_enc, false),
++    DEFINE_PROP_BOOL("composite", USBHCITestState, composite, false),
++    DEFINE_PROP_UINT32("acl_credits", USBHCITestState, acl_credits, 8),
++    DEFINE_PROP_UINT32("le_handle", USBHCITestState, le_handle_prop, 0x0040),
++    DEFINE_PROP_STRING("lead", USBHCITestState, lead),
 +};
 +
 +static void hci_class_init(ObjectClass *klass, const void *data)

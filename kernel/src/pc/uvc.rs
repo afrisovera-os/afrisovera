@@ -403,10 +403,83 @@ pub fn fnv64(b: &[u8]) -> u64 {
 
 #[repr(C, align(4096))]
 struct Yuv([u8; FRAME_MAX]);
-/// Two frames: one filling (interrupt), one whole (shown by the idle loop).
-static mut FRAMES: [Yuv; 2] = [const { Yuv([0; FRAME_MAX]) }; 2];
-/// The picture as the screen shows it (at most 320x240 pixels).
-static mut BOX: [u32; BOX_W * BOX_H] = [0; BOX_W * BOX_H];
+const FRAMES_PAGES: usize = core::mem::size_of::<[Yuv; 2]>().div_ceil(4096);
+const BOX_PAGES: usize = core::mem::size_of::<[u32; BOX_W * BOX_H]>().div_ceil(4096);
+/// Two frames: one filling (interrupt), one whole (shown by the idle loop), allocated on stream open.
+static mut FRAMES_PA: usize = 0;
+/// The picture as the screen shows it (at most 320x240 pixels), allocated on stream open.
+static mut BOX_PA: usize = 0;
+
+unsafe fn frames_mut() -> Option<&'static mut [Yuv; 2]> {
+    if FRAMES_PA == 0 {
+        None
+    } else {
+        Some(&mut *crate::mem::virt_of(FRAMES_PA as u64).cast::<[Yuv; 2]>())
+    }
+}
+
+unsafe fn box_mut() -> Option<&'static mut [u32; BOX_W * BOX_H]> {
+    if BOX_PA == 0 {
+        None
+    } else {
+        Some(&mut *crate::mem::virt_of(BOX_PA as u64).cast::<[u32; BOX_W * BOX_H]>())
+    }
+}
+
+/// Lazily allocate the camera frame and display box buffers below 4 GiB before streaming starts.
+pub fn alloc_buf() -> bool {
+    // SAFETY: shell context before streaming starts.
+    unsafe {
+        if FRAMES_PA == 0 {
+            let Some(pa) = crate::frame::alloc_run(FRAMES_PAGES, 4096) else {
+                return false;
+            };
+            if (pa as u64).checked_add((FRAMES_PAGES * 4096) as u64).is_none_or(|e| e > (1u64 << 32))
+                || crate::mem::dma_check_of(crate::mem::virt_of(pa as u64), FRAMES_PAGES * 4096).is_err()
+            {
+                crate::frame::free_run(pa, FRAMES_PAGES);
+                return false;
+            }
+            FRAMES_PA = pa;
+        } else {
+            core::ptr::write_bytes(crate::mem::virt_of(FRAMES_PA as u64), 0, FRAMES_PAGES * 4096);
+        }
+        if BOX_PA == 0 {
+            let Some(pa) = crate::frame::alloc_run(BOX_PAGES, 4096) else {
+                free_buf();
+                return false;
+            };
+            if crate::mem::dma_check_of(crate::mem::virt_of(pa as u64), BOX_PAGES * 4096).is_err() {
+                crate::frame::free_run(pa, BOX_PAGES);
+                free_buf();
+                return false;
+            }
+            BOX_PA = pa;
+        } else {
+            core::ptr::write_bytes(crate::mem::virt_of(BOX_PA as u64), 0, BOX_PAGES * 4096);
+        }
+        true
+    }
+}
+
+/// Zero and free the camera frame and display box buffers.
+pub fn free_buf() {
+    // SAFETY: called only after the stream is stopped or during failed stream bring-up.
+    unsafe {
+        if FRAMES_PA != 0 {
+            core::ptr::write_bytes(crate::mem::virt_of(FRAMES_PA as u64), 0, FRAMES_PAGES * 4096);
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            crate::frame::free_run(FRAMES_PA, FRAMES_PAGES);
+            FRAMES_PA = 0;
+        }
+        if BOX_PA != 0 {
+            core::ptr::write_bytes(crate::mem::virt_of(BOX_PA as u64), 0, BOX_PAGES * 4096);
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            crate::frame::free_run(BOX_PA, BOX_PAGES);
+            BOX_PA = 0;
+        }
+    }
+}
 /// The box's size: the frame's, or half of it for a frame wider than 320 or taller than 240.
 static mut BOXSZ: (usize, usize) = (0, 0);
 static mut ASM: Asm = Asm::new(0);
@@ -460,7 +533,8 @@ pub fn packet(pkt: &[u8]) {
     unsafe {
         loop {
             let a = &mut *addr_of_mut!(ASM);
-            let buf = &mut (*addr_of_mut!(FRAMES))[FILL].0;
+            let Some(frames) = frames_mut() else { return };
+            let buf = &mut frames[FILL].0;
             if payload(a, pkt, buf) == Step::Whole {
                 if SHOWING.load(Ordering::Relaxed) {
                     SKIPPED.fetch_add(1, Ordering::Relaxed); // the next frame fills the same buffer
@@ -525,15 +599,22 @@ pub fn idle() {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
     // SAFETY: SHOWING is set, so the interrupt does not swap: FRAMES[READY_IDX] stays whole while it is read.
     unsafe {
+        let Some(frames) = frames_mut() else {
+            SHOWING.store(false, Ordering::Relaxed);
+            return;
+        };
+        let Some(out) = box_mut() else {
+            SHOWING.store(false, Ordering::Relaxed);
+            return;
+        };
         let (w, h) = SIZE;
-        let whole: &[u8; FRAME_MAX] = &(*addr_of!(FRAMES))[READY_IDX].0;
+        let whole: &[u8; FRAME_MAX] = &frames[READY_IDX].0;
         let f = &whole[..w * h * 2];
         if crate::xhci::cam_is_test() {
             // the AfriSovera test camera only: its own frame number (the first 4 bytes) and a checksum, so the
             // grader can rebuild that frame in Python; a real camera's frames are never summed or printed
             LAST_SUM = Some((u32::from_le_bytes([f[0], f[1], f[2], f[3]]), fnv64(f)));
         }
-        let out = &mut *addr_of_mut!(BOX);
         let (bw, bh) = BOXSZ;
         let step = if w > BOX_W || h > BOX_H { 2 } else { 1 };
         for by in 0..bh {
@@ -553,15 +634,14 @@ pub fn idle() {
     crate::screen::cam_draw();
 }
 
-/// The stream has stopped (Stop Endpoint done, or the camera unplugged): frames zeroed, mark and box gone.
+/// The stream has stopped (Stop Endpoint done, or the camera unplugged): frames zeroed, freed, mark and box gone.
 pub fn stopped() {
     MARK.store(false, Ordering::Relaxed);
     PICTURE.store(false, Ordering::Relaxed);
     NEW.store(false, Ordering::Relaxed);
-    // SAFETY: the stream no longer runs, so the interrupt writes no frame.
+    free_buf();
+    // SAFETY: the stream no longer runs.
     unsafe {
-        core::ptr::write_bytes(addr_of_mut!(FRAMES) as *mut u8, 0, core::mem::size_of::<[Yuv; 2]>());
-        core::ptr::write_bytes(addr_of_mut!(BOX) as *mut u8, 0, core::mem::size_of::<[u32; BOX_W * BOX_H]>());
         LAST_SUM = None;
     }
     crate::screen::repaint_all();
@@ -611,7 +691,8 @@ pub unsafe fn draw(base: u64, w: usize, h: usize, stride: usize, bgr: bool) {
     }
     // the picture, below the strip only
     let y0 = MARGIN + STRIP;
-    if !PICTURE.load(Ordering::Relaxed) {
+    let src = box_mut();
+    if !PICTURE.load(Ordering::Relaxed) || src.is_none() {
         for y in y0..y0 + ph {
             for x in x0..x0 + pw {
                 core::ptr::write_volatile(dst.add(y * stride + x), 0);
@@ -619,7 +700,7 @@ pub unsafe fn draw(base: u64, w: usize, h: usize, stride: usize, bgr: bool) {
         }
         return;
     }
-    let src = &*addr_of!(BOX);
+    let src = src.unwrap();
     for y in 0..ph {
         for x in 0..pw {
             let v = if x < bw { src[y * bw + x] } else { 0 };

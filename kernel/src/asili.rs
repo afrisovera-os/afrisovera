@@ -49,7 +49,7 @@ pub struct Device {
     pub ok: bool,
 }
 
-const MAX_DEVICES: usize = if cfg!(target_arch = "x86_64") { 32 } else { 16 }; // a PC has ~27 register sites (review R1-9)
+const MAX_DEVICES: usize = if cfg!(target_arch = "x86_64") { 48 } else { 16 }; // x86-64 headroom for PCI/ACPI class drivers; aarch64 stays 16
 static mut DEVICES: [Option<Device>; MAX_DEVICES] = [None; MAX_DEVICES];
 static mut COUNT: usize = 0;
 

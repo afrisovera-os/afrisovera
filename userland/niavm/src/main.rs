@@ -15,6 +15,17 @@
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
+/// The permission names, bits and list reader: the kernel's own file (OS_REQUESTS item 9, one source of truth).
+#[allow(dead_code)]
+#[path = "../../../kernel/src/nia_perms.rs"]
+mod nia_perms;
+use nia_perms::{CAP_AI, CAP_PRINT, CAP_PUTC, CAP_TIME, CAP_VOICE};
+/// What this interpreter's embedded module may have: it is part of the kernel image, so its kind is "bundled" and
+/// its list (if any) only narrows this. (An app niavm one day loads from a disk would be "unverified".)
+const KIND_BUNDLED: u32 = CAP_PRINT | CAP_PUTC | CAP_TIME | CAP_AI | CAP_VOICE;
+/// The permission each host id needs (0 print, 1 putc, 2 time, 3 ai, 4 speak).
+const NEEDS: [u32; 5] = [CAP_PRINT, CAP_PUTC, CAP_TIME, CAP_AI, CAP_VOICE];
+
 #[cfg(target_arch = "aarch64")] global_asm!(
     r#"
 .section .text.entry
@@ -94,10 +105,13 @@ static WASM: &[u8] = &[
     0x00, 0x20, 0x00, 0x10, 0x01, 0x20, 0x00, 0x10, 0x02, 0x0B, 0x0B, 0x11,
     0x01, 0x00, 0x41, 0x00, 0x0B, 0x0B, 0x57, 0x48, 0x4F, 0x20, 0x41, 0x52,
     0x45, 0x20, 0x59, 0x4F, 0x55,
+    // afri.permissions (item 9): ai, voice, print
+    0x00, 0x21, 0x10, 0x61, 0x66, 0x72, 0x69, 0x2E, 0x70, 0x65, 0x72, 0x6D, 0x69, 0x73, 0x73, 0x69, 0x6F, 0x6E, 0x73, 0x03, 0x02, 0x61, 0x69, 0x05, 0x76, 0x6F, 0x69, 0x63, 0x65, 0x05, 0x70, 0x72, 0x69, 0x6E, 0x74,
 ];
 
-// The test build (feature `sandbox-test`, built into the test images only; release-guard refuses it) runs these two
-// modules, one after the other: the two sandbox findings of OS_REQUESTS item 9 (scripts/niavm-sandbox-test.sh).
+// The test build (feature `sandbox-test`, built into the test images only; release-guard refuses it) runs these
+// three modules, one after the other: the two sandbox findings of OS_REQUESTS item 9, and a call without its
+// permission (scripts/niavm-sandbox-test.sh).
 #[cfg(feature = "sandbox-test")]
 #[rustfmt::skip]
 static TEST_UNKNOWN: &[u8] = &[
@@ -118,6 +132,19 @@ static TEST_OOB: &[u8] = &[
     0x00, 0x01, 0x03, 0x02, 0x01, 0x02, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75,
     0x6E, 0x00, 0x02, 0x0A, 0x10, 0x01, 0x0E, 0x00, 0x41, 0xE8, 0x07, 0x41,
     0xE4, 0x00, 0x10, 0x00, 0x41, 0x02, 0x10, 0x01, 0x0B,
+];
+#[cfg(feature = "sandbox-test")]
+#[rustfmt::skip]
+static TEST_PERM: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0D, 0x03, 0x60,
+    0x02, 0x7F, 0x7F, 0x00, 0x60, 0x01, 0x7F, 0x00, 0x60, 0x00, 0x00, 0x02,
+    0x19, 0x02, 0x03, 0x65, 0x6E, 0x76, 0x05, 0x73, 0x70, 0x65, 0x61, 0x6B,
+    0x00, 0x00, 0x03, 0x65, 0x6E, 0x76, 0x05, 0x70, 0x72, 0x69, 0x6E, 0x74,
+    0x00, 0x01, 0x03, 0x02, 0x01, 0x02, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75,
+    0x6E, 0x00, 0x02, 0x0A, 0x0E, 0x01, 0x0C, 0x00, 0x41, 0x00, 0x41, 0x05,
+    0x10, 0x00, 0x41, 0x03, 0x10, 0x01, 0x0B, 0x00, 0x18, 0x10, 0x61, 0x66,
+    0x72, 0x69, 0x2E, 0x70, 0x65, 0x72, 0x6D, 0x69, 0x73, 0x73, 0x69, 0x6F,
+    0x6E, 0x73, 0x01, 0x05, 0x70, 0x72, 0x69, 0x6E, 0x74,
 ];
 
 /// Text to the console through putc (the kernel prints it as the process's output).
@@ -201,13 +228,41 @@ fn run_module(m: &[u8], mem: &mut [u8]) -> u64 {
     let mut code_off = [0usize; 8];
     let mut code_len = [0usize; 8];
     let mut ncode = 0usize;
+    let mut listed = false;
+    let mut asked = 0u32;
     while c < m.len() {
         let id = m[c];
         c += 1;
         let (sz, a) = uleb(m, c);
         c += a;
         let end = c + sz;
-        if id == 2 {
+        if id == 0 {
+            // a custom section: only afri.permissions is read, through the kernel's own reader
+            let (nl, a) = uleb(m, c);
+            let name_end = c + a + nl;
+            if m.get(c + a..name_end) == Some(&b"afri.permissions"[..]) {
+                if listed {
+                    say(b"    [nia] parse error: two afri.permissions sections\n");
+                    return STOPPED;
+                }
+                listed = true;
+                match m.get(name_end..end).map(nia_perms::read_list) {
+                    Some(Ok(bits)) => asked = bits,
+                    Some(Err(nia_perms::ListError::TooMany)) => {
+                        say(b"    [nia] parse error: too many permissions (Nia holds 16)\n");
+                        return STOPPED;
+                    }
+                    Some(Err(nia_perms::ListError::Unknown(_))) => {
+                        say(b"    [nia] parse error: unknown permission\n");
+                        return STOPPED;
+                    }
+                    _ => {
+                        say(b"    [nia] parse error: bad afri.permissions section\n");
+                        return STOPPED;
+                    }
+                }
+            }
+        } else if id == 2 {
             let (cnt, a) = uleb(m, c);
             c += a;
             for _ in 0..cnt {
@@ -311,10 +366,12 @@ fn run_module(m: &[u8], mem: &mut [u8]) -> u64 {
         sys_debug(0xBAD2);
         return STOPPED;
     }
-    exec(&m[code_off[li]..code_off[li] + code_len[li]], imports, &import_host, &import_name, mem)
+    // the grant, once, after every section: the kind's allowance, narrowed by the list if there is one
+    let granted = if listed { KIND_BUNDLED & asked } else { KIND_BUNDLED };
+    exec(&m[code_off[li]..code_off[li] + code_len[li]], imports, &import_host, &import_name, granted, mem)
 }
 
-fn exec(code: &[u8], imports: usize, import_host: &[u8; 8], import_name: &[&[u8]; 8], mem: &mut [u8]) -> u64 {
+fn exec(code: &[u8], imports: usize, import_host: &[u8; 8], import_name: &[&[u8]; 8], granted: u32, mem: &mut [u8]) -> u64 {
     let mut c = 0;
     let (ngroups, a) = uleb(code, c);
     c += a;
@@ -367,6 +424,11 @@ fn exec(code: &[u8], imports: usize, import_host: &[u8; 8], import_name: &[&[u8]
                     // rather than skip it
                     say(b"    [nia] TRAP: calls between functions are not supported here\n");
                     return STOPPED;
+                }
+                // a known host call without its permission stops the app, as nia.rs does
+                let hid = import_host[f] as usize;
+                if hid < NEEDS.len() && granted & NEEDS[hid] == 0 {
+                    return denied(import_name[f]);
                 }
                 {
                     // dispatch the host import to the matching OS syscall
@@ -429,19 +491,25 @@ pub extern "C" fn rust_main() -> ! {
     let code = run_module(WASM, &mut mem);
     #[cfg(feature = "sandbox-test")]
     let code = {
-        // each module on fresh memory; the exit code has bit 0 for the first stopped, bit 1 for the second
+        // each module on fresh memory; the exit code has bit 0 for the first stopped, bit 1 the second, bit 2 the third
         let a = run_module(TEST_UNKNOWN, &mut mem);
         say(if a == 0 { b"[niavm] test 1 (unknown import): ran to the end\n" } else { b"[niavm] test 1 (unknown import): stopped\n" });
         mem = [0u8; 1024];
         let b = run_module(TEST_OOB, &mut mem);
         say(if b == 0 { b"[niavm] test 2 (offset past memory): ran to the end\n" } else { b"[niavm] test 2 (offset past memory): stopped\n" });
-        (a & 1) | ((b & 1) << 1)
+        mem = [0u8; 1024];
+        let d = run_module(TEST_PERM, &mut mem);
+        say(if d == 0 { b"[niavm] test 3 (a call without its permission): ran to the end\n" } else { b"[niavm] test 3 (a call without its permission): stopped\n" });
+        (a & 1) | ((b & 1) << 1) | ((d & 1) << 2)
     };
     sys_exit(code);
 }
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
+    // the only panics here are the value stack's bounds (an empty pop, or more than 64 values): say so (the
+    // architect, item 9), then exit 4
+    say(b"    [nia] TRAP: value stack overflow or underflow\n");
     sys_exit(4);
 }
 

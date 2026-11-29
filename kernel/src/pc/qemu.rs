@@ -29,8 +29,18 @@ fn present() -> bool {
     &sig == b"QEMU"
 }
 
+#[cfg(feature = "release")]
+#[inline]
+fn is_test_rig_fw_cfg(name: &[u8]) -> bool {
+    name.starts_with(b"opt/afrisovera/")
+}
+
 /// True when this boot runs under QEMU AND the test asked for `opt/afrisovera/<name>`.
 pub fn fw_cfg_file(name: &[u8]) -> bool {
+    #[cfg(feature = "release")]
+    if is_test_rig_fw_cfg(name) {
+        return false;
+    }
     if !present() {
         return false;
     }
@@ -49,6 +59,122 @@ pub fn fw_cfg_file(name: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Read a named fw_cfg file into `out`, returning the bytes copied (clamped to `out.len()`).
+pub fn fw_cfg_read_file(name: &[u8], out: &mut [u8]) -> Option<usize> {
+    #[cfg(feature = "release")]
+    if is_test_rig_fw_cfg(name) {
+        return None;
+    }
+    if !present() || out.is_empty() {
+        return None;
+    }
+    // SAFETY: fw_cfg is present (signature matched); read directory then item.
+    unsafe { outw(SELECTOR, KEY_FILE_DIR) };
+    let mut n = [0u8; 4];
+    read(&mut n);
+    let count = u32::from_be_bytes(n);
+    for _ in 0..count.min(256) {
+        let mut e = [0u8; 64];
+        read(&mut e);
+        let size = u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize;
+        let sel = u16::from_be_bytes([e[4], e[5]]);
+        let nm = &e[8..];
+        let len = nm.iter().position(|&c| c == 0).unwrap_or(nm.len());
+        if &nm[..len] == name {
+            let take = size.min(out.len());
+            // SAFETY: fw_cfg is present and `sel` is valid from directory.
+            unsafe { outw(SELECTOR, sel) };
+            read(&mut out[..take]);
+            return Some(take);
+        }
+    }
+    None
+}
+
+/// Read a named fw_cfg file into a newly allocated vector (up to `max_bytes`), returning `None` if absent or too large.
+pub fn fw_cfg_read_vec(name: &[u8], max_bytes: usize) -> Option<alloc::vec::Vec<u8>> {
+    #[cfg(feature = "release")]
+    if is_test_rig_fw_cfg(name) {
+        return None;
+    }
+    if !present() || max_bytes == 0 {
+        return None;
+    }
+    // SAFETY: fw_cfg is present (signature matched); read directory then item.
+    unsafe { outw(SELECTOR, KEY_FILE_DIR) };
+    let mut n = [0u8; 4];
+    read(&mut n);
+    let count = u32::from_be_bytes(n);
+    for _ in 0..count.min(256) {
+        let mut e = [0u8; 64];
+        read(&mut e);
+        let size = u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize;
+        let sel = u16::from_be_bytes([e[4], e[5]]);
+        let nm = &e[8..];
+        let len = nm.iter().position(|&c| c == 0).unwrap_or(nm.len());
+        if &nm[..len] == name {
+            if size == 0 || size > max_bytes {
+                return None;
+            }
+            let mut out = alloc::vec![0u8; size];
+            // SAFETY: fw_cfg is present and `sel` is valid from directory.
+            unsafe { outw(SELECTOR, sel) };
+            read(&mut out);
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Stream a named fw_cfg file (up to `max_bytes`) in 4 KiB stack chunks without kernel heap allocation.
+/// Returns `None` if absent/oversized, `Some(true)` if all chunks succeeded, or `Some(false)` on sink error.
+pub fn fw_cfg_stream_chunks<F>(name: &[u8], max_bytes: usize, mut f: F) -> Option<bool>
+where
+    F: FnMut(u64, &[u8]) -> bool,
+{
+    #[cfg(feature = "release")]
+    if is_test_rig_fw_cfg(name) {
+        return None;
+    }
+    if !present() || max_bytes == 0 {
+        return None;
+    }
+    // SAFETY: fw_cfg is present (signature matched); read directory then stream item.
+    unsafe { outw(SELECTOR, KEY_FILE_DIR) };
+    let mut n = [0u8; 4];
+    read(&mut n);
+    let count = u32::from_be_bytes(n);
+    for _ in 0..count.min(256) {
+        let mut e = [0u8; 64];
+        read(&mut e);
+        let size = u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize;
+        let sel = u16::from_be_bytes([e[4], e[5]]);
+        let nm = &e[8..];
+        let len = nm.iter().position(|&c| c == 0).unwrap_or(nm.len());
+        if &nm[..len] == name {
+            if size == 0 || size > max_bytes {
+                return None;
+            }
+            // SAFETY: fw_cfg is present and `sel` is valid from directory.
+            unsafe { outw(SELECTOR, sel) };
+            let mut buf = [0u8; 4096];
+            let mut off = 0usize;
+            let mut ok = true;
+            while off < size {
+                let take = (size - off).min(buf.len());
+                read(&mut buf[..take]);
+                if ok && !f(off as u64, &buf[..take]) {
+                    ok = false;
+                }
+                off += take;
+            }
+            crate::drbg::wipe(&mut buf);
+            return Some(ok);
+        }
+    }
+    None
 }
 
 /// Read fw_cfg item `key` into `out` (the PC shell's `fwcfg` command). False, with `out`

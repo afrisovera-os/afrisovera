@@ -18,6 +18,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Calls forwarded since boot.
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
+/// `fproc_read` calls served since boot.
+pub static FPROC_READS: AtomicU64 = AtomicU64::new(0);
+/// `fproc_write` calls served since boot.
+pub static FPROC_WRITES: AtomicU64 = AtomicU64::new(0);
 /// `int 0x80` refused from foreign processes since boot.
 pub static INT80_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -82,6 +86,10 @@ static mut LAST: (usize, u64, [u64; 6]) = (0, 0, [0; 6]);
 #[cfg(feature = "compat0")]
 static BRIDGE: &[u8] = include_bytes!(env!("DARAJA_BRIDGE_BIN"));
 #[cfg(feature = "compat0")]
+pub fn bridge_bin() -> &'static [u8] {
+    BRIDGE
+}
+#[cfg(feature = "compat0")]
 static BUNDLE_HELLO0: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/hello0.cpio"));
 #[cfg(feature = "compat0")]
 static BUNDLE_FAULT0: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/fault0.cpio"));
@@ -93,26 +101,180 @@ static BUNDLE_MPROT0: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), 
 #[cfg(feature = "compat0")]
 static BUNDLE_MPROT1: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/mprot1.cpio"));
 #[cfg(feature = "compat0")]
-static BUNDLE_LUA: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/lua.cpio"));
+static BUNDLE_LUA_BASE: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/lua_base.cpio"));
 // call 79 (CLOCK_PLAN 4): the clocks, checked by the program itself
 #[cfg(feature = "compat0")]
 static BUNDLE_CLOCK1: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/clock1.cpio"));
+// stage L1.2 (DARAJA_UNIVERSAL_APPS_PLAN 6): fs0 (parity), fs1 (AfriSovera caps/8MiB), and BusyBox 1.36.1
+#[cfg(feature = "compat0")]
+static BUNDLE_FS0: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/fs0.cpio"));
+#[cfg(feature = "compat0")]
+static BUNDLE_FS1: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/fs1.cpio"));
+// stage L1.3 (DARAJA_L13_AND_W0_PLAN 2): fs2 (parity) and sqlite3 3.47.2
+#[cfg(feature = "compat0")]
+static BUNDLE_FS2: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/fs2.cpio"));
+#[cfg(feature = "compat0")]
+static BUNDLE_SQLITE3_BASE: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/sqlite3_base.cpio"));
+#[cfg(feature = "compat0")]
+static BUNDLE_SQL_TEST: &[u8] = include_bytes!("../../../tests/compat/bundle/data/sql_test.sql");
+#[cfg(feature = "compat0")]
+static BUNDLE_BB_BASE: &[u8] = include_bytes!(concat!(env!("DARAJA_BUNDLE_DIR"), "/busybox_base.cpio"));
+#[cfg(feature = "compat0")]
+static BUNDLE_TR_IN: &[u8] = include_bytes!("../../../tests/compat/bundle/data/tr_in.txt");
+
+#[cfg(feature = "compat0")]
+fn push_cpio_hex8(out: &mut alloc::vec::Vec<u8>, v: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..8).rev() {
+        out.push(HEX[(v >> (shift * 4)) & 0xf]);
+    }
+}
+
+#[cfg(feature = "compat0")]
+fn push_cpio_entry(out: &mut alloc::vec::Vec<u8>, ino: usize, mode: usize, name: &[u8], data: &[u8]) {
+    out.extend_from_slice(b"070701");
+    let fields = [ino, mode, 0, 0, 1, 1_768_478_400, data.len(), 0, 0, 0, 0, name.len() + 1, 0];
+    for f in fields {
+        push_cpio_hex8(out, f);
+    }
+    out.extend_from_slice(name);
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+#[cfg(feature = "compat0")]
+fn dyn_bundle(base: &[u8], argv: &[&[u8]], stdin: Option<&[u8]>) -> alloc::vec::Vec<u8> {
+    let mut raw_argv = alloc::vec::Vec::new();
+    for a in argv {
+        raw_argv.extend_from_slice(a);
+        raw_argv.push(0);
+    }
+    let mut out = alloc::vec::Vec::with_capacity(base.len() + raw_argv.len() + stdin.map_or(0, |s| s.len()) + 512);
+    out.extend_from_slice(base);
+    push_cpio_entry(&mut out, 9001, 0o100644, b"daraja/argv", &raw_argv);
+    if let Some(s) = stdin {
+        push_cpio_entry(&mut out, 9002, 0o100644, b"daraja/stdin", s);
+    }
+    push_cpio_entry(&mut out, 0, 0, b"TRAILER!!!", &[]);
+    out
+}
+
+#[cfg(feature = "compat0")]
+fn bb_bundle(argv: &[&[u8]], stdin: Option<&[u8]>) -> alloc::vec::Vec<u8> {
+    dyn_bundle(BUNDLE_BB_BASE, argv, stdin)
+}
+
+#[cfg(feature = "compat0")]
+fn sqlite_bench_sql() -> alloc::vec::Vec<u8> {
+    use core::fmt::Write;
+    let mut s = alloc::string::String::with_capacity(40 * 1024);
+    s.push_str(
+        "CREATE TABLE bench(id INTEGER PRIMARY KEY, grp INTEGER, label TEXT, val INTEGER);\n\
+         BEGIN;\n\
+         WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x<10000)\n\
+         INSERT INTO bench(id, grp, label, val) SELECT x, x % 97, 'row-' || x, (x * 2654435761) & 65535 FROM cnt;\n\
+         COMMIT;\n",
+    );
+    for i in 1..=1000u32 {
+        let id = ((i * 97) % 10000) + 1;
+        let _ = writeln!(s, "SELECT val FROM bench WHERE id = {};", id);
+    }
+    s.into_bytes()
+}
+
+#[cfg(feature = "compat0")]
+fn bb_command(name: &str) -> Option<alloc::vec::Vec<u8>> {
+    let (argv, stdin): (&[&[u8]], Option<&[u8]>) = match name {
+        "bb_sort" => (&[b"busybox", b"sort", b"data/words.txt"], None),
+        "bb_uniq" => (&[b"busybox", b"uniq", b"-c", b"data/dups.txt"], None),
+        "bb_wc" => (&[b"busybox", b"wc", b"-lwc", b"data/words.txt"], None),
+        "bb_cut" => (&[b"busybox", b"cut", b"-d,", b"-f2", b"data/table.csv"], None),
+        "bb_tr" => (&[b"busybox", b"tr", b"a-z", b"A-Z"], Some(BUNDLE_TR_IN)),
+        "bb_sed" => (&[b"busybox", b"sed", b"s/apple/pear/g", b"data/words.txt"], None),
+        "bb_awk" => (&[b"busybox", b"awk", b"-F,", b"NR>1{s+=$3}END{print s}", b"data/table.csv"], None),
+        "bb_grep" => (&[b"busybox", b"grep", b"-n", b"apple", b"data/words.txt"], None),
+        "bb_head" => (&[b"busybox", b"head", b"-n", b"3", b"data/words.txt"], None),
+        "bb_tail" => (&[b"busybox", b"tail", b"-n", b"2", b"data/words.txt"], None),
+        "bb_md5" => (&[b"busybox", b"md5sum", b"data/words.txt"], None),
+        "bb_sha256" => (&[b"busybox", b"sha256sum", b"data/words.txt"], None),
+        "bb_b64" => (&[b"busybox", b"base64", b"data/greeting.txt"], None),
+        "bb_od" => (&[b"busybox", b"od", b"-x", b"data/tr_in.txt"], None),
+        "bb_find" => (&[b"busybox", b"find", b"data/solo"], None),
+        "bb_ls" => (&[b"busybox", b"ls", b"-l", b"data/solo/sub/leaf.txt"], None),
+        "bb_cat" => (&[b"busybox", b"cat", b"data/words.txt"], None),
+        "bb_cp" => (&[b"busybox", b"cp", b"-v", b"data/greeting.txt", b"/tmp/g_copy.txt"], None),
+        "bb_mv" => (&[b"busybox", b"mv", b"/tmp/missing_src", b"/tmp/missing_dst"], None),
+        "bb_tar_t" => (&[b"busybox", b"tar", b"-tvf", b"data/sample.tar"], None),
+        "bb_tar_x" => (&[b"busybox", b"tar", b"-xvf", b"data/sample.tar", b"-C", b"/tmp"], None),
+        "bb_gzip" => (&[b"busybox", b"gzip", b"-dc", b"data/sample.txt.gz"], None),
+        "bb_gunzip" => (&[b"busybox", b"gunzip", b"-c", b"data/sample.txt.gz"], None),
+        "bb_sh" => (&[b"busybox", b"sh", b"data/ash_test.sh"], None),
+        "bb_mkdir" => (&[b"busybox", b"mkdir", b"-pv", b"/tmp/d1/d2"], None),
+        "bb_cmp" => (&[b"busybox", b"cmp", b"data/greeting.txt", b"data/words.txt"], None),
+        _ => return None,
+    };
+    Some(bb_bundle(argv, stdin))
+}
 
 /// The shell's `linux <name>` (PC only, shell_pc.rs): run one of the test programs through the Linux bridge.
 pub fn linux_command(name: &str) {
     #[cfg(feature = "compat0")]
     {
-        let bundle = match name {
+        let dyn_buf;
+        let bundle: &[u8] = match name {
             "hello0" => BUNDLE_HELLO0,
             "fault0" => BUNDLE_FAULT0,
             "bench0" => BUNDLE_BENCH0,
             "mprot0" => BUNDLE_MPROT0,
             "mprot1" => BUNDLE_MPROT1,
-            "lua" => BUNDLE_LUA,
+            "lua" => {
+                dyn_buf = dyn_bundle(BUNDLE_LUA_BASE, &[b"lua", b"data/lua1.lua"], None);
+                &dyn_buf
+            }
+            "lua_bench" => {
+                dyn_buf = dyn_bundle(
+                    BUNDLE_LUA_BASE,
+                    &[b"lua", b"-e", b"local s=0; for i=1,1000000 do s=(s+i)%65537 end; print(s)"],
+                    None,
+                );
+                &dyn_buf
+            }
             "clock1" => BUNDLE_CLOCK1,
-            _ => {
-                crate::kprintln!("linux: type linux hello0, fault0, bench0, mprot0, mprot1, lua or clock1 (the test programs)");
-                return;
+            "fs0" => BUNDLE_FS0,
+            "fs1" => BUNDLE_FS1,
+            "fs2" => BUNDLE_FS2,
+            "sqlite3" => {
+                dyn_buf = dyn_bundle(
+                    BUNDLE_SQLITE3_BASE,
+                    &[b"sqlite3", b"-init", b"data/empty.sql", b"/tmp/l13.db"],
+                    Some(BUNDLE_SQL_TEST),
+                );
+                &dyn_buf
+            }
+            "sqlite_bench" => {
+                let sql = sqlite_bench_sql();
+                dyn_buf = dyn_bundle(
+                    BUNDLE_SQLITE3_BASE,
+                    &[b"sqlite3", b"-init", b"data/empty.sql", b"/tmp/bench.db"],
+                    Some(&sql),
+                );
+                &dyn_buf
+            }
+            other => {
+                let Some(b) = bb_command(other) else {
+                    crate::kprintln!(
+                        "linux: type hello0, fault0, bench0, mprot0, mprot1, lua, lua_bench, clock1, fs0, fs1, fs2, sqlite3, sqlite_bench, or bb_<cmd>"
+                    );
+                    return;
+                };
+                dyn_buf = b;
+                &dyn_buf
             }
         };
         crate::kprintln!("[daraja] linux {}: begin (bridge {} bytes, bundle {} bytes)", name, BRIDGE.len(), bundle.len());
@@ -122,12 +284,64 @@ pub fn linux_command(name: &str) {
             crate::kprintln!("[daraja] linux {}: the pair was not spawned (reason above)", name);
             return;
         }
+        let c0 = CALLS.load(Ordering::Relaxed);
+        let r0 = FPROC_READS.load(Ordering::Relaxed);
+        let w0 = FPROC_WRITES.load(Ordering::Relaxed);
+        let t0 = crate::timer::monotonic_ns();
         proc::run_all();
+        let us = crate::timer::monotonic_ns().saturating_sub(t0) / 1_000;
+        let calls = CALLS.load(Ordering::Relaxed) - c0;
+        let reads = FPROC_READS.load(Ordering::Relaxed) - r0;
+        let writes = FPROC_WRITES.load(Ordering::Relaxed) - w0;
         TRACE.store(false, Ordering::Relaxed);
+        crate::kprintln!(
+            "[daraja] linux {}: stats calls={} fproc_read={} fproc_write={} us={}",
+            name, calls, reads, writes, us
+        );
         crate::kprintln!("[daraja] linux {}: end", name);
     }
     #[cfg(not(feature = "compat0"))]
     crate::kprintln!("linux {}: not in this build (test images with the compat0 feature only)", name);
+}
+
+#[cfg(feature = "win0")]
+static WIN_BRIDGE: &[u8] = include_bytes!(env!("DARAJA_WIN_BRIDGE_BIN"));
+#[cfg(feature = "win0")]
+static WIN_BUNDLE_HELLO0: &[u8] = include_bytes!(concat!(env!("DARAJA_WIN_BUNDLE_DIR"), "/win_hello0.cpio"));
+#[cfg(feature = "win0")]
+static WIN_BUNDLE_FILE0: &[u8] = include_bytes!(concat!(env!("DARAJA_WIN_BUNDLE_DIR"), "/win_file0.cpio"));
+#[cfg(feature = "win0")]
+static WIN_BUNDLE_CAPS0: &[u8] = include_bytes!(concat!(env!("DARAJA_WIN_BUNDLE_DIR"), "/win_caps0.cpio"));
+#[cfg(feature = "win0")]
+static WIN_BUNDLE_RAW_SYS0: &[u8] = include_bytes!(concat!(env!("DARAJA_WIN_BUNDLE_DIR"), "/win_raw_sys0.cpio"));
+
+/// The shell's `win <name>` (PC only, shell_pc.rs): run one of the W0 test programs through daraja-win.
+pub fn windows_command(name: &str) {
+    #[cfg(feature = "win0")]
+    {
+        let bundle: &[u8] = match name {
+            "win_hello0" => WIN_BUNDLE_HELLO0,
+            "win_file0" => WIN_BUNDLE_FILE0,
+            "win_caps0" => WIN_BUNDLE_CAPS0,
+            "win_raw_sys0" => WIN_BUNDLE_RAW_SYS0,
+            _ => {
+                crate::kprintln!("win: type win_hello0, win_file0, win_caps0, or win_raw_sys0");
+                return;
+            }
+        };
+        crate::kprintln!("[daraja] win {}: begin (bridge {} bytes, bundle {} bytes)", name, WIN_BRIDGE.len(), bundle.len());
+        TRACE.store(bundle_has(bundle, b"daraja/trace"), Ordering::Relaxed);
+        if proc::spawn_pair(WIN_BRIDGE, proc::PERS_WINDOWS_X86_64, bundle).is_none() {
+            TRACE.store(false, Ordering::Relaxed);
+            crate::kprintln!("[daraja] win {}: the pair was not spawned (reason above)", name);
+            return;
+        }
+        proc::run_all();
+        TRACE.store(false, Ordering::Relaxed);
+        crate::kprintln!("[daraja] win {}: end", name);
+    }
+    #[cfg(not(feature = "win0"))]
+    crate::kprintln!("win {}: not in this build (test images with the win0 feature only)", name);
 }
 
 /// `int 0x80` from a foreign process: refused, before any Mansa call can run (AFR-0001 7.7).
@@ -256,7 +470,7 @@ extern "C" {
 
 fn prog(a: &'static u8, b: &'static u8) -> &'static [u8] {
     // SAFETY: each pair of labels brackets one program's machine code in .text.
-    unsafe { core::slice::from_raw_parts(a as *const u8, b as *const u8 as usize - a as *const u8 as usize) } // uaccess: the kernel's own program code
+    unsafe { core::slice::from_raw_parts(a as *const u8, b as *const u8 as usize - a as *const u8 as usize) } // uaccess: the kernel's own program code // c2: a code label's own address
 }
 
 /// Run what was spawned, with interrupts masked in the kernel as the other ring-3 commands do.
@@ -408,18 +622,18 @@ pub fn selftest() {
     };
     t.check(ok, format_args!("wrfsbase in a foreign process: an invalid opcode (CR4.FSGSBASE off)"));
 
-    // 8. spawn refusals: a foreign process with a handle, and the reserved personalities
+    // 8. spawn refusals: a foreign process with a handle, and the reserved/unknown personalities
     // SAFETY: label addresses only.
     let code = prog(unsafe { &daraja_prog_call }, unsafe { &daraja_prog_call_end });
     let with_cap = proc::spawn_as(code, &[(0, proc::RIGHT_SEND)], &[], false, LINUX, 0, 0, 0x2).is_none();
     let cell = [proc::Grant::Cell { title: b"daraja (test)" }];
     let with_grant = proc::spawn_as(code, &[], &cell, false, LINUX, 0, 0, 0x2).is_none();
-    let windows = proc::spawn_as(code, &[], &[], false, 2, 0, 0, 0x2).is_none();
     let darwin = proc::spawn_as(code, &[], &[], false, 3, 0, 0, 0x2).is_none();
+    let unknown = proc::spawn_as(code, &[], &[], false, 4, 0, 0, 0x2).is_none();
     run(); // nothing should be there to run
-    t.check(with_cap && with_grant && windows && darwin, format_args!(
-        "refused: a foreign process with a handle {}, with a grant {}, personality 2 {}, personality 3 {}",
-        with_cap, with_grant, windows, darwin
+    t.check(with_cap && with_grant && darwin && unknown, format_args!(
+        "refused: a foreign process with a handle {}, with a grant {}, personality 3 {}, personality 4 {}",
+        with_cap, with_grant, darwin, unknown
     ));
 
     // 9. step 2: the pair, the memory vectors, the call channel, the ends
@@ -427,6 +641,9 @@ pub fn selftest() {
 
     // 9b. L1.1: ranges that grow, split and only lose rights (7.7 as amended, 21 Nov 2026)
     l11_ranges(&mut t);
+
+    // 9c. W0 (7.8): Personality 2 spawn, GS base via fproc_set_tls(1, ...), and EXITED personality 2
+    win2(&mut t);
 
     // 10. nothing left behind
     let frames1 = crate::frame::used_frames();
@@ -657,13 +874,16 @@ pub fn fproc_map(pid: usize, h: u64, addr: u64, len: u64, prot: u64) -> Result<u
     if grow.is_none() && free.is_none() {
         return Err(proc::E_NOMEM);
     }
+    if !crate::frame::workload_room(pages as usize) {
+        return Err(proc::E_NOMEM);
+    }
     proc::charge_foreign(fs, pid, pages)?;
     let root = proc::root_of(fs);
     for i in 0..pages as u64 {
-        let ok = match crate::frame::alloc() {
+        let ok = match crate::frame::alloc_for_workload() {
             Some(fr) => {
                 // SAFETY: a frame the pool just gave us, 1:1 mapped, not yet in any ring-3 space.
-                unsafe { core::ptr::write_bytes(fr as *mut u8, 0, 4096) }; // uaccess: a fresh frame by its 1:1 address
+                unsafe { core::ptr::write_bytes(crate::mem::virt_of(fr as u64), 0, 4096) }; // uaccess: a fresh frame by its 1:1 address
                 crate::mmu::map_user_prot_in(root, addr + i * 4096, fr as u64, p & P_W != 0, false) || {
                     crate::frame::free(fr);
                     false
@@ -830,7 +1050,7 @@ fn copy(pid: usize, fs: usize, faddr: u64, ptr: u64, len: u64, to_foreign: bool)
         let fr = crate::mmu::user_frame_in(root, va & !0xFFF).ok_or(proc::E_FAULT)?;
         // SAFETY: `fr + off .. + n` lies inside one frame of the foreign process (checked by copy_checks and found just
         // above), reached through the kernel's 1:1 map; nothing else holds a reference to it during this call.
-        let frame = unsafe { core::slice::from_raw_parts_mut((fr + off) as *mut u8, n as usize) }; // uaccess: a foreign frame by its 1:1 address
+        let frame = unsafe { core::slice::from_raw_parts_mut(crate::mem::virt_of((fr + off) as u64), n as usize) }; // uaccess: a foreign frame by its 1:1 address
         if to_foreign {
             from_user(pid, ptr + done, frame)?;
         } else {
@@ -843,6 +1063,7 @@ fn copy(pid: usize, fs: usize, faddr: u64, ptr: u64, len: u64, to_foreign: bool)
 
 /// 51 `fproc_read(fproc h, faddr, my ptr, len)`: bytes copied out of the foreign process.
 pub fn fproc_read(pid: usize, h: u64, faddr: u64, ptr: u64, len: u64) -> Result<u64, i64> {
+    FPROC_READS.fetch_add(1, Ordering::Relaxed);
     let fs = proc::fproc_of(pid, h, proc::R_READ)?;
     copy_checks(pid, fs, faddr, ptr, len, P_R, true)?;
     copy(pid, fs, faddr, ptr, len, false)
@@ -851,6 +1072,7 @@ pub fn fproc_read(pid: usize, h: u64, faddr: u64, ptr: u64, len: u64) -> Result<
 /// 52 `fproc_write(fproc h, faddr, my ptr, len)`: bytes copied into the foreign process; only into WRITE pages, so
 /// never into an executable or sealed one.
 pub fn fproc_write(pid: usize, h: u64, faddr: u64, ptr: u64, len: u64) -> Result<u64, i64> {
+    FPROC_WRITES.fetch_add(1, Ordering::Relaxed);
     let fs = proc::fproc_of(pid, h, proc::R_WRITE)?;
     copy_checks(pid, fs, faddr, ptr, len, P_W, false)?;
     copy(pid, fs, faddr, ptr, len, true)
@@ -893,7 +1115,7 @@ fn chan() -> &'static mut Chan {
 }
 
 /// The pair's slots (bridge, foreign), if there is one.
-fn pair() -> Option<(usize, usize)> {
+pub(crate) fn pair() -> Option<(usize, usize)> {
     // SAFETY: as partner.
     unsafe { *core::ptr::addr_of!(PAIR) }
 }
@@ -984,7 +1206,7 @@ fn ended_by_kernel(slot: usize, code: u64) {
     if chan().gone {
         return;
     }
-    push(KIND_EXITED, proc::PERS_LINUX_X86_64, code, [0; 6], 0, 0);
+    push(KIND_EXITED, proc::personality_of(slot), code, [0; 6], 0, 0);
     let c = chan();
     c.waiting = None;
     c.gone = true;
@@ -1482,7 +1704,7 @@ fn l11_ranges(t: &mut Tally) {
     let mc = fproc_map(b, 0, c, PG, rw);
     if let Some(fr) = crate::mmu::user_frame_in(root, c) {
         // SAFETY: the frame of C, just mapped for the foreign process, which has not run; 1:1 mapped in the kernel.
-        unsafe { core::ptr::copy_nonoverlapping(fp.as_ptr(), fr as *mut u8, fp.len()) }; // uaccess: a fresh frame by its 1:1 address, before the process runs
+        unsafe { core::ptr::copy_nonoverlapping(fp.as_ptr(), crate::mem::virt_of(fr as u64), fp.len()) }; // uaccess: a fresh frame by its 1:1 address, before the process runs
     }
     let pc = fproc_protect(b, 0, c, PG, rx);
     let ms = fproc_map(b, 0, s, PG, rw);
@@ -1583,6 +1805,159 @@ fn step2(t: &mut Tally) {
     ));
 }
 
+global_asm!(
+    r#"
+.global daraja_win2
+.global daraja_win2_end
+daraja_win2:
+    movabs r12, {data}
+    mov eax, 0xC0DE57AB
+    mov qword ptr [r12], rax
+    mov eax, 49                 // fproc_map(0, A, 4096, RW)
+    xor edi, edi
+    movabs rsi, {fa}
+    mov edx, 4096
+    mov ecx, 3
+    int 0x80
+    lea rcx, [rip + daraja_fp_win2_end]
+    lea rdx, [rip + daraja_fp_win2]
+    sub rcx, rdx
+    mov eax, 52                 // fproc_write(0, A, fp_win2, len)
+    xor edi, edi
+    movabs rsi, {fa}
+    int 0x80
+    mov eax, 56                 // fproc_protect(0, A, 4096, RX)
+    xor edi, edi
+    movabs rsi, {fa}
+    mov edx, 4096
+    mov ecx, 5
+    int 0x80
+    mov eax, 49                 // fproc_map(0, S, 4096, RW)
+    xor edi, edi
+    movabs rsi, {fsa}
+    mov edx, 4096
+    mov ecx, 3
+    int 0x80
+    mov eax, 49                 // fproc_map(0, TEB, 4096, RW)
+    xor edi, edi
+    movabs rsi, {teb}
+    mov edx, 4096
+    mov ecx, 3
+    int 0x80
+    mov eax, 52                 // fproc_write(0, TEB, 0xC0DE57AB, 8)
+    xor edi, edi
+    movabs rsi, {teb}
+    mov rdx, r12
+    mov ecx, 8
+    int 0x80
+    mov eax, 54                 // fproc_set_tls(0, 1=GS, TEB)
+    xor edi, edi
+    mov esi, 1
+    movabs rdx, {teb}
+    int 0x80
+    mov eax, 53                 // fproc_start(0, A, S + 4096)
+    xor edi, edi
+    movabs rsi, {fa}
+    movabs rdx, {fsa}
+    add rdx, 4096
+    int 0x80
+2:
+    mov eax, 24                 // wait_one(1, READABLE | PEER_CLOSED, -1)
+    mov edi, 1
+    mov esi, 5
+    mov rdx, -1
+    int 0x80
+    test eax, 1
+    jz 4f
+    mov eax, 18                 // channel_read(1, data + 64, 96)
+    mov edi, 1
+    lea rsi, [r12 + 64]
+    mov edx, 96
+    xor ecx, ecx
+    xor r8d, r8d
+    int 0x80
+    movzx eax, word ptr [r12 + 66]
+    cmp eax, 1
+    je 3f
+    call 90f                    // EXITED kind (0x3)
+    movzx eax, word ptr [r12 + 68]
+    call 90f                    // EXITED personality (0x2)
+    mov rax, qword ptr [r12 + 80]
+    call 90f                    // EXITED code (0x9)
+    jmp 2b
+3:
+    movzx eax, word ptr [r12 + 68]
+    call 90f                    // CALL personality (0x2)
+    mov rax, qword ptr [r12 + 88]
+    call 90f                    // CALL args[0] = gs:[0] (0xc0de57ab)
+    mov word ptr [r12 + 192], 1
+    mov word ptr [r12 + 194], 2 // REPLY_EXIT
+    mov dword ptr [r12 + 196], 0
+    mov rax, qword ptr [r12 + 72]
+    mov qword ptr [r12 + 200], rax
+    mov qword ptr [r12 + 208], 9
+    mov eax, 17
+    mov edi, 1
+    lea rsi, [r12 + 192]
+    mov edx, 24
+    xor ecx, ecx
+    xor r8d, r8d
+    int 0x80
+    jmp 2b
+4:
+    xor eax, eax
+    xor edi, edi
+    int 0x80
+90:
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    ret
+.global daraja_fp_win2
+.global daraja_fp_win2_end
+daraja_fp_win2:
+    mov rdi, qword ptr gs:[0]
+    mov eax, 0x2007
+    syscall
+    ud2
+daraja_fp_win2_end:
+daraja_win2_end:
+"#,
+    data = const proc::DATA_VA,
+    fa = const crate::mmu::USER_BASE + 0x40_0000,
+    fsa = const crate::mmu::USER_BASE + 0x50_0000,
+    teb = const crate::mmu::USER_BASE + 0x3010_0000,
+);
+
+extern "C" {
+    static daraja_win2: u8;
+    static daraja_win2_end: u8;
+}
+
+/// W0 (AFR-0001 7.8) checks: Personality 2 spawn, `fproc_set_tls(1, gs)`, and `KIND_EXITED` personality 2.
+/// Skipped quietly when `spawn_pair` refuses on a CPU without RDRAND/RDSEED (Boot 2).
+fn win2(t: &mut Tally) {
+    let frames0 = crate::frame::used_frames();
+    let (res0, _, _) = proc::vmo_stats();
+    let c0 = CALLS.load(Ordering::Relaxed);
+    // SAFETY: label addresses only.
+    let code = prog(unsafe { &daraja_win2 }, unsafe { &daraja_win2_end });
+    let Some(_) = proc::spawn_pair(code, proc::PERS_WINDOWS_X86_64, b"win2: no bundle is read") else {
+        crate::kprintln!("  (W0 personality 2 checks skipped: no pair on this machine)");
+        return;
+    };
+    proc::run_all();
+    let calls = CALLS.load(Ordering::Relaxed) - c0;
+    let (_, nr, a) = last();
+    let frames1 = crate::frame::used_frames();
+    let (res1, _, _) = proc::vmo_stats();
+    let ok = calls == 1 && nr == 0x2007 && a[0] == 0xC0DE_57AB && frames1 == frames0 && res1 == res0;
+    t.check(ok, format_args!(
+        "W0: personality 2 spawned, GS base {:#x}, EXITED personality 2, frames {} before and {} after",
+        a[0], frames0, frames1
+    ));
+}
+
 // ---------------------------------------------------- `daraja bench` (COMPAT_STAGE0_PLAN 17, the perf method) --
 // The cost of one forwarded call, beside two native floors, in one boot (the performance engineer's method):
 //   (a) native-null: a native `int 0x80` with an unknown number, refused at once;
@@ -1596,6 +1971,7 @@ fn step2(t: &mut Tally) {
 // is the forwarding protocol's own per-call work: the CALL and reply messages, wait_one and the channel copies.
 // Every build has it (no cloud-built bridge needed), so pc-perf and pc-perf-release can run it.
 //   [daraja] bench: 10000 calls: native-null N us, native-ipc N us, forwarded N us
+// Each number is the best of BENCH_ROUNDS rounds (5), each round N calls minus 0 calls.
 
 
 const BENCH_N: u32 = 10_000;
@@ -1798,11 +2174,22 @@ fn timed(n: u32, spawn: &dyn Fn() -> Option<[Option<usize>; 2]>) -> Option<u64> 
     Some(us)
 }
 
-/// The N calls alone: the run with N minus the run with 0.
+/// Rounds per timing; the best is printed. A timer tick's screen redraw (about 5 ms) that lands inside one round's
+/// calls moves only that round: one byte-identical kernel read native-ipc as 1680, 1741 or 2272 ns per call on the
+/// perf rig (the performance engineer's bisect, 22 Nov 2026). Nothing prints between rounds.
+const BENCH_ROUNDS: usize = 5;
+
+/// The N calls alone: the run with N minus the run with 0, the best of BENCH_ROUNDS rounds. None if any spawn is
+/// refused (the bridge pair on a CPU without secret random bytes).
 fn net(spawn: &dyn Fn() -> Option<[Option<usize>; 2]>) -> Option<u64> {
-    let full = timed(BENCH_N, spawn)?;
-    let empty = timed(0, spawn)?;
-    Some(full.saturating_sub(empty))
+    let mut best: Option<u64> = None;
+    for _round in 0..BENCH_ROUNDS {
+        let full = timed(BENCH_N, spawn)?;
+        let empty = timed(0, spawn)?;
+        let d = full.saturating_sub(empty);
+        best = Some(best.map_or(d, |b| b.min(d)));
+    }
+    best
 }
 
 /// `daraja bench`: the three numbers and the one line.

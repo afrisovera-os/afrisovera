@@ -27,7 +27,8 @@ echo "  --- the judge's selftest ---"
 
 echo "  --- 1. the Linux reference ---"
 bash scripts/compat-linux-ref-test.sh > "$T/compat0-ref.log" 2>&1 || { tail -30 "$T/compat0-ref.log"; fail "compat-linux-ref"; }
-grep -aE '^  (hello0|fault0|bench0|mprot0|mprot1|lua|clock1): ' "$T/compat0-ref.log" | sed 's/^/  | /'
+grep -aE '^  (hello0|fault0|bench0|mprot0|mprot1|lua|clock1|fs0|fs2|sqlite3|busybox|bb_): ' "$T/compat0-ref.log" | sed 's/^/  | /'
+grep -aE 'L1\.(2|3) unique syscalls' "$T/compat0-ref.log" | sed 's/^/  | /'
 REF="$ROOT/build/compat-ref"
 
 echo "  --- 2. the bundles ---"
@@ -37,32 +38,60 @@ rm -rf "$B"; mkdir -p "$B/bundles"
 import os, sys
 ref, files, out = sys.argv[1], sys.argv[2], sys.argv[3]
 ARGS = {"hello0": ["hello0", "one", "two"], "fault0": ["fault0"], "bench0": ["bench0"],
-        "mprot0": ["mprot0"], "mprot1": ["mprot1"], "lua": ["lua", "data/lua1.lua"], "clock1": ["clock1"]}
+        "mprot0": ["mprot0"], "mprot1": ["mprot1"], "clock1": ["clock1"],
+        "fs0": ["fs0"], "fs1": ["fs1"], "fs2": ["fs2"]}
 TRACED = {"hello0", "fault0", "bench0"}  # stage 0's programs: the call order is compared with strace
+MTIME = 1768478400
+uid_gid = open(os.path.join(ref, "ref_ids"), "r").read().split()
+REF_UID, REF_GID = int(uid_gid[0]), int(uid_gid[1])
 
-def entry(buf, name, mode, data):
+next_ino = [1]
+def entry(buf, name, mode, data, uid=REF_UID, gid=REF_GID):
+    ino = next_ino[0] if name != "TRAILER!!!" else 0
+    if name != "TRAILER!!!":
+        next_ino[0] += 1
     n = name.encode() + b"\0"
-    h = "070701" + "".join("%08x" % v for v in (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(n), 0))
+    h = "070701" + "".join("%08x" % v for v in (ino, mode, uid, gid, 1, MTIME if name != "TRAILER!!!" else 0, len(data), 0, 0, 0, 0, len(n), 0))
     buf += h.encode() + n
     buf += b"\0" * (-len(buf) % 4)
     buf += data
     buf += b"\0" * (-len(buf) % 4)
 
+def add_data_tree(buf):
+    data_root = os.path.join(files, "data")
+    entry(buf, "data", 0o040755, b"")
+    for cur, dirs, filenames in os.walk(data_root):
+        dirs.sort()
+        filenames.sort()
+        rel_cur = os.path.relpath(cur, files).replace(os.sep, "/")
+        for d in dirs:
+            entry(buf, rel_cur + "/" + d, 0o040755, b"")
+        for f in filenames:
+            p = os.path.join(cur, f)
+            entry(buf, rel_cur + "/" + f, 0o100644, open(p, "rb").read())
+
 for prog, argv in ARGS.items():
     buf = bytearray()
-    entry(buf, "data", 0o040755, b"")
-    for f in sorted(os.listdir(os.path.join(files, "data"))):
-        entry(buf, "data/" + f, 0o100644, open(os.path.join(files, "data", f), "rb").read())
-    entry(buf, "daraja", 0o040755, b"")
-    entry(buf, "daraja/argv", 0o100644, b"\0".join(a.encode() for a in argv) + b"\0")
+    add_data_tree(buf)
+    entry(buf, "daraja", 0o040755, b"", 0, 0)
+    entry(buf, "daraja/argv", 0o100644, b"\0".join(a.encode() for a in argv) + b"\0", 0, 0)
     # traced: stage 0's three programs are where the call order is compared with strace, so their bundles ask for the
     # per-call lines (AFR-0001 7.7 as amended for L1.1: off unless a bundle holds daraja/trace)
     if prog in TRACED:
-        entry(buf, "daraja/trace", 0o100644, b"")
-    entry(buf, prog, 0o100755, open(os.path.join(ref, prog), "rb").read())
+        entry(buf, "daraja/trace", 0o100644, b"", 0, 0)
+    entry(buf, prog, 0o100755, open(os.path.join(ref, prog), "rb").read(), 0, 0)
     entry(buf, "TRAILER!!!", 0, b"")
     open(os.path.join(out, prog + ".cpio"), "wb").write(buf)
     print("  %s.cpio: %d bytes" % (prog, len(buf)))
+
+# Shared base archives (without daraja/argv, daraja/stdin, or TRAILER!!!): kernel appends per-command entries.
+for base_name, bin_name in (("busybox_base", "busybox"), ("lua_base", "lua"), ("sqlite3_base", "sqlite3")):
+    base = bytearray()
+    add_data_tree(base)
+    entry(base, "daraja", 0o040755, b"", 0, 0)
+    entry(base, bin_name, 0o100755, open(os.path.join(ref, bin_name), "rb").read())
+    open(os.path.join(out, base_name + ".cpio"), "wb").write(base)
+    print("  %s.cpio: %d bytes" % (base_name, len(base)))
 EOF
 
 echo "  --- 3. the bridge ---"
@@ -79,10 +108,11 @@ echo "  daraja-linux.bin: $size bytes, sha256 $(sha256sum "$B/daraja-linux.bin" 
 [ "$size" -le 65536 ] || fail "the bridge is $size bytes, more than a native program's 64 KiB (proc.rs CODE_PAGES)"
 
 echo "  --- 4. the kernel with compat0 ---"
+COMPAT0_TARGET="${CARGO_TARGET_DIR:-$ROOT/target/compat0}"
 DARAJA_BRIDGE_BIN="$B/daraja-linux.bin" DARAJA_BUNDLE_DIR="$B/bundles" \
-    cargo build -p mansa-kernel --bin mansa-pc --features pc,compat0 --target x86_64-unknown-uefi > "$T/kernel-build.log" 2>&1 \
+    CARGO_TARGET_DIR="$COMPAT0_TARGET" cargo build -p mansa-kernel --bin mansa-pc --features pc,compat0 --target x86_64-unknown-uefi > "$T/kernel-build.log" 2>&1 \
     || { grep -E -A20 '^error' "$T/kernel-build.log" | head -60; fail "the kernel did not build with compat0"; }
-PC_EFI="$ROOT/target/x86_64-unknown-uefi/debug/mansa-pc.efi"
+PC_EFI="$COMPAT0_TARGET/x86_64-unknown-uefi/debug/mansa-pc.efi"
 [ -r "$PC_EFI" ] || fail "$PC_EFI was not built"
 
 echo "  --- 5. boot: linux hello0, fault0, bench0 ---"
@@ -112,7 +142,13 @@ export AFRISH_CMD_QUIET="${AFRISH_CMD_QUIET:-120}" AFRISH_CMD_CEILING="${AFRISH_
     -serial "tcp:127.0.0.1:5478,server,nowait" -qmp "tcp:127.0.0.1:5479,server,nowait" &
 Q=$!
 AFRISH_BOOT_GRACE="${AFRISH_BOOT_GRACE:-10}" "$PY" scripts/shell-demo.py 5478 5479 "$W/shot.png" \
-    "linux hello0" "linux fault0" "linux bench0" "linux mprot0" "linux mprot1" "linux lua" "linux clock1" > "$W/boot.log" 2>&1
+    "linux hello0" "linux fault0" "linux bench0" "linux mprot0" "linux mprot1" "linux lua" "linux clock1" \
+    "linux fs0" "linux fs1" "linux fs2" "linux sqlite3" \
+    "linux bb_sort" "linux bb_uniq" "linux bb_wc" "linux bb_cut" "linux bb_tr" "linux bb_sed" \
+    "linux bb_awk" "linux bb_grep" "linux bb_head" "linux bb_tail" "linux bb_md5" "linux bb_sha256" \
+    "linux bb_b64" "linux bb_od" "linux bb_find" "linux bb_ls" "linux bb_cat" "linux bb_cp" \
+    "linux bb_mv" "linux bb_tar_t" "linux bb_tar_x" "linux bb_gzip" "linux bb_gunzip" "linux bb_sh" \
+    "linux bb_mkdir" "linux bb_cmp" > "$W/boot.log" 2>&1
 kill "$Q" 2> /dev/null
 wait "$Q" 2> /dev/null
 tr -d '\r' < "$W/boot.log" | grep -aE '^\[daraja\] (linux|exit|unknown|bridge stopped)|^\[daraja\] P[0-9] (personality|ended|memory)|NOT (given|spawned)' | sed 's/^/  | /'
@@ -147,7 +183,22 @@ if [ "$m1_text" != "$m1_want" ] || ! grep -qE '^\[daraja\] exit 0$' <<< "$M1"; t
     echo "PC COMPAT0 TEST FAILED"
     exit 1
 fi
-if "$PY" scripts/lib/compat0-compare.py "$W/boot.log" "$REF" hello0 fault0 bench0 mprot0 lua clock1; then
+# L1.2: fs1 tests AfriSovera capability rules (EROFS bundle, /work, atomic 8 MiB ENOSPC, private file mmap W^X)
+FS1="$(tr -d '\r' < "$W/boot.log" | sed -n '/linux fs1: begin/,/linux fs1: end/p')"
+fs1_out="$(sed -nE 's/^\[daraja\] out1 ([0-9a-f]+)$/\1/p' <<< "$FS1" | tr -d '\n')"
+fs1_text="$("$PY" -c "import sys; print(bytes.fromhex(sys.argv[1]).decode(), end='')" "$fs1_out" 2> /dev/null)"
+fs1_exit="$(sed -nE '/^\[daraja\] exit [0-9]+$/{p;q;}' <<< "$FS1")"
+echo "  fs1 through the bridge: $(grep -c ': PASS' <<< "$fs1_text") PASS, $(grep -c ': FAIL' <<< "$fs1_text") FAIL, ${fs1_exit:-no exit}"
+if grep -q ': FAIL' <<< "$fs1_text" || ! grep -q '^fs1 failures=0$' <<< "$fs1_text" || ! grep -qE '^\[daraja\] exit 0$' <<< "$FS1"; then
+    echo "  FAIL: fs1 did not pass all AfriSovera L1.2 checks cleanly"
+    printf '%s\n' "$fs1_text" | sed 's/^/  | /'
+    echo "  logs kept in $W"
+    echo "PC COMPAT0 TEST FAILED"
+    exit 1
+fi
+if "$PY" scripts/lib/compat0-compare.py "$W/boot.log" "$REF" hello0 fault0 bench0 mprot0 lua clock1 fs0 fs2 sqlite3 \
+    bb_sort bb_uniq bb_wc bb_cut bb_tr bb_sed bb_awk bb_grep bb_head bb_tail bb_md5 bb_sha256 bb_b64 bb_od \
+    bb_find bb_ls bb_cat bb_cp bb_mv bb_tar_t bb_tar_x bb_gzip bb_gunzip bb_sh bb_mkdir bb_cmp; then
     # the serial log's lines end in CR: strip it first, or the end-of-line match below finds nothing (first runs)
     cyc="$(tr -d '\r' < "$W/boot.log" | sed -n '/linux bench0: begin/,/linux bench0: end/p' | sed -nE 's/^\[daraja\] out1 ([0-9a-f]+)$/\1/p' | head -1)"
     [ -n "$cyc" ] && echo "  bench0 through the bridge: $("$PY" -c "import sys; print(bytes.fromhex(sys.argv[1]).decode().strip())" "$cyc")" \

@@ -52,6 +52,8 @@ static SCANCODES: AtomicU64 = AtomicU64::new(0);
 static mut SHIFT: bool = false;
 /// Caps Lock for every keyboard (PS/2 and USB); `toggle_caps` turns it and asks for the lights.
 static CAPS: AtomicBool = AtomicBool::new(false);
+/// UK (#ABU / ISO) layout vs US layout (auto-enabled on laptops without COM1 serial rig).
+static UK_LAYOUT: AtomicBool = AtomicBool::new(false);
 static LED_WANT: AtomicBool = AtomicBool::new(false);
 static LED_SETS: AtomicU64 = AtomicU64::new(0);
 static LED_FAILS: AtomicU64 = AtomicU64::new(0);
@@ -122,6 +124,7 @@ unsafe fn desk_key(code: u8, ext: bool) -> Option<u32> {
         (0x4B, true) if !ALT && !SUPER && walking() => KEY_LEFT,
         (0x4D, true) if !ALT && !SUPER && walking() => KEY_RIGHT,
         (0x1C, _) if !ALT && !SUPER && walking() => KEY_ENTER,
+        (0x53, true) if !ALT && !SUPER && walking() => KEY_DELETE,
         (0x02..=0x05, false) if SUPER => KEY_SUPER_1 + (code - 0x02) as u32,
         _ => return None,
     })
@@ -146,6 +149,12 @@ static mut RATE: u8 = 0; // samples a second set, 0 = left as the pad started
 static mut RES: u8 = 0; // counts per mm set, 0 = left as the pad started
 static AUX_IRQ: AtomicBool = AtomicBool::new(false);
 static AUX_IRQS: AtomicU64 = AtomicU64::new(0);
+/// Suppress PS/2 aux pointer/button emission while an active I2C-HID Precision Touchpad drives the
+/// cursor (avoiding duplicate cursor movement when firmware mirrors both buses). Importantly, `poll()`
+/// MUST keep reading & discarding AUX bytes (`st & 0x20 != 0`) from i8042 port `0x60` so a real
+/// single-byte i8042 FIFO never overflows and wedges the shared PS/2 keyboard.
+static I2C_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+static AUX_SUPPRESSED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ACCEL: AtomicBool = AtomicBool::new(true);
 static mut LAST_PKT: u64 = 0; // timer::cycles() when the packet before completed
 static mut REM: (i32, i32) = (0, 0); // sixteenths of a count carried to the next packet
@@ -204,6 +213,7 @@ pub fn init() {
             crate::kprintln!("[ps2] i8042 did not answer, so no PS/2 keyboard");
             return;
         };
+        UK_LAYOUT.store(!crate::uart::present(), Ordering::Relaxed);
         ON.store(true, Ordering::Relaxed);
         crate::kprintln!("[ps2] i8042 keyboard controller (config {:#04x} -> {:#04x}), scancode set 1, polled", cfg, new);
         mouse_init();
@@ -529,15 +539,34 @@ fn ascii(sc: u8) -> Option<(u8, u8)> {
     const ROW3S: &[u8; 12] = b"ASDFGHJKL:\"~";
     const ROW4: &[u8; 11] = b"\\zxcvbnm,./";
     const ROW4S: &[u8; 11] = b"|ZXCVBNM<>?";
+    let uk = uk_layout();
     Some(match sc {
         0x01 => (0x1B, 0x1B),
+        0x03 if uk => (b'2', b'"'),
         0x02..=0x0E => (ROW1[(sc - 0x02) as usize], ROW1S[(sc - 0x02) as usize]),
         0x0F => (b'\t', b'\t'),
         0x10..=0x1B => (ROW2[(sc - 0x10) as usize], ROW2S[(sc - 0x10) as usize]),
         0x1C => (b'\r', b'\r'),
+        0x28 if uk => (b'\'', b'@'),
         0x1E..=0x29 => (ROW3[(sc - 0x1E) as usize], ROW3S[(sc - 0x1E) as usize]),
+        0x2B if uk => (b'#', b'~'),
         0x2B..=0x35 => (ROW4[(sc - 0x2B) as usize], ROW4S[(sc - 0x2B) as usize]),
+        0x37 => (b'*', b'*'),
         0x39 => (b' ', b' '),
+        0x47 => (b'7', b'7'),
+        0x48 => (b'8', b'8'),
+        0x49 => (b'9', b'9'),
+        0x4A => (b'-', b'-'),
+        0x4B => (b'4', b'4'),
+        0x4C => (b'5', b'5'),
+        0x4D => (b'6', b'6'),
+        0x4E => (b'+', b'+'),
+        0x4F => (b'1', b'1'),
+        0x50 => (b'2', b'2'),
+        0x51 => (b'3', b'3'),
+        0x52 => (b'0', b'0'),
+        0x53 => (b'.', b'.'),
+        0x56 => (b'\\', b'|'),
         _ => return None,
     })
 }
@@ -557,7 +586,9 @@ pub fn poll() {
             }
             let sc = inb(DATA);
             if st & 0x20 != 0 {
-                if MOUSE.load(Ordering::Relaxed) {
+                if I2C_SUPPRESSED.load(Ordering::Acquire) {
+                    AUX_SUPPRESSED_BYTES.fetch_add(1, Ordering::Relaxed);
+                } else if MOUSE.load(Ordering::Relaxed) {
                     mouse_byte(sc);
                 }
                 continue; // a mouse byte (port 2), not a key
@@ -614,9 +645,9 @@ unsafe fn key_byte(sc: u8) {
         CTRL = !release; // left Ctrl, or right Ctrl (E0 1D)
         return;
     }
-    // A4: while a Nia app runs, the keys the shell drops reach the app as a terminal sends them (keyseq.rs decodes
-    // them into key codes); Super with anything stays the desk's. With no app running nothing here changes.
-    if !release && !SUPER && crate::nia::app_running() {
+    // A4: while a Nia app or Ring-3 Cell app runs (except while typing a Wi-Fi password),
+    // keys reach the app as terminal sequences; Super with anything stays the desk's.
+    if !release && !SUPER && (crate::nia::app_running() || crate::desk::cell_owned()) && !crate::desk::wifi_typing_active() {
         let mods = if SHIFT { crate::desk::cell_abi::SHIFT } else { 0 }
             | if ALT { crate::desk::cell_abi::ALT } else { 0 }
             | if CTRL { crate::desk::cell_abi::CTRL } else { 0 };
@@ -641,6 +672,10 @@ unsafe fn key_byte(sc: u8) {
         0x3A if !release => toggle_caps(),
         0x48 | 0x50 if ext && !release => crate::uart::history_key(code == 0x48), // Up/Down: shell history
         0x49 | 0x51 if ext && !release && SHIFT => crate::uart::console_page(code == 0x49), // Shift+PgUp/PgDn
+        0x35 if ext && !release => {
+            crate::uart::inject(b'/');
+            KEYS.fetch_add(1, Ordering::Relaxed);
+        }
         _ if release || ext && code != 0x1C => {} // releases; Left/Right and the like
         _ => {
             if let Some((plain, shifted)) = ascii(code) {
@@ -688,6 +723,16 @@ pub fn toggle_caps() {
     crate::xhci::caps_light();
 }
 
+/// True when UK (#ABU / ISO) keyboard mapping is active (`Shift+2 -> "`, `Shift+' -> @`, `0x2B -> #/~`).
+pub fn uk_layout() -> bool {
+    UK_LAYOUT.load(Ordering::Relaxed)
+}
+
+/// Toggle between UK and US keyboard mappings; returns the new state (`true` = UK).
+pub fn toggle_uk_layout() -> bool {
+    !UK_LAYOUT.fetch_xor(true, Ordering::Relaxed)
+}
+
 /// The i8042 status bit `bit` set (or clear) before TSC `until`, and within 200,000 reads.
 fn wait_by(bit: u8, set: bool, until: u64) -> bool {
     for _ in 0..KBC_SPIN_CAP {
@@ -719,7 +764,9 @@ unsafe fn kbd_cmd(b: u8, until: u64, mute: bool) -> bool {
         let st = inb(STATUS);
         let v = inb(DATA);
         if st & 0x20 != 0 {
-            if MOUSE.load(Ordering::Relaxed) {
+            if I2C_SUPPRESSED.load(Ordering::Acquire) {
+                AUX_SUPPRESSED_BYTES.fetch_add(1, Ordering::Relaxed);
+            } else if MOUSE.load(Ordering::Relaxed) {
                 mouse_byte(v);
             }
             continue;
@@ -842,6 +889,14 @@ pub fn list() {
         if AUX_LATE > 0 {
             crate::kprintln!("ps2: {} late mouse byte(s) dropped before or after a command", { AUX_LATE });
         }
+        let sup_bytes = AUX_SUPPRESSED_BYTES.load(Ordering::Relaxed);
+        if I2C_SUPPRESSED.load(Ordering::Acquire) || sup_bytes > 0 {
+            crate::kprintln!(
+                "ps2: aux {} by i2c-hid ({} byte(s) drained from i8042)",
+                if I2C_SUPPRESSED.load(Ordering::Acquire) { "suppressed" } else { "restored" },
+                sup_bytes
+            );
+        }
     }
 }
 
@@ -944,4 +999,19 @@ pub fn mouse_present() -> bool {
 /// True once the PS/2 mouse or touchpad has sent a packet (the pointer is shown from then on).
 pub fn mouse_used() -> bool {
     MOUSE_USED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable PS/2 aux mouse event suppression when I2C-HID Precision Touchpad takes over.
+/// The i8042 hardware FIFO continues to be drained & discarded so the shared PS/2 keyboard never wedges.
+pub fn set_i2c_suppressed(on: bool) {
+    // SAFETY: PKT_N is only touched with interrupts off or before sti; reset partial packet state on transition.
+    if !on {
+        unsafe { PKT_N = 0 };
+    }
+    I2C_SUPPRESSED.store(on, Ordering::Release);
+}
+
+/// True while PS/2 aux pointer events are suppressed in favor of an active I2C-HID touchpad.
+pub fn i2c_suppressed() -> bool {
+    I2C_SUPPRESSED.load(Ordering::Acquire)
 }

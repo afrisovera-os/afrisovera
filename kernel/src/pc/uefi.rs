@@ -59,6 +59,9 @@ pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 pub const GOP_GUID: Guid =
     Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+/// EFI_EDID_ACTIVE_PROTOCOL and EFI_EDID_DISCOVERED_PROTOCOL (UEFI spec 12.9).
+const EDID_ACTIVE_GUID: Guid = Guid(0xbd8c1056, 0x9f36, 0x44ec, [0x92, 0xa8, 0xa6, 0x33, 0x7f, 0x81, 0x79, 0x86]);
+const EDID_DISCOVERED_GUID: Guid = Guid(0x1c0c34f6, 0xd380, 0x41fa, [0xa0, 0x49, 0x8a, 0xd0, 0x6c, 0x1a, 0x66, 0xaa]);
 
 /// One entry of the firmware's memory map. Entries are `desc_size` apart, which may be
 /// larger than this struct; always step by `desc_size`, never by `size_of`.
@@ -222,6 +225,33 @@ impl Uefi {
         Some(unsafe { &*(p as *const GraphicsOutput) })
     }
 
+    /// The panel's EDID base block (afriui.md section 29, slice 2): the firmware's EDID_ACTIVE protocol, else
+    /// EDID_DISCOVERED. The first 128 bytes are copied into `out`, nothing past them is read, and a block under 128
+    /// bytes counts as none. Returns 1 (active), 2 (discovered) or 0 (none). Before exit_boot_services only.
+    pub fn edid(&self, out: &mut [u8; 128]) -> u8 {
+        #[repr(C)]
+        struct EdidProtocol {
+            size: u32,
+            edid: *const u8,
+        }
+        // SAFETY: slot LOCATE_PROTOCOL has this signature per the UEFI spec.
+        let f: LocateProtocolFn = unsafe { core::mem::transmute(self.bs().f[LOCATE_PROTOCOL]) };
+        for (k, g) in [(1u8, &EDID_ACTIVE_GUID), (2u8, &EDID_DISCOVERED_GUID)] {
+            let mut p: *mut core::ffi::c_void = core::ptr::null_mut();
+            if f(g, core::ptr::null_mut(), &mut p) != SUCCESS || p.is_null() {
+                continue;
+            }
+            // SAFETY: the firmware returned an EDID protocol interface for its GUID: a size and a pointer.
+            let e = unsafe { &*(p as *const EdidProtocol) }; // c2: UEFI boot-services protocol pointer before exit_boot_services
+            if e.size as usize >= out.len() && !e.edid.is_null() {
+                // SAFETY: the firmware says the block holds `size` bytes, at least 128; only 128 are copied.
+                unsafe { core::ptr::copy_nonoverlapping(e.edid, out.as_mut_ptr(), out.len()) };
+                return k;
+            }
+        }
+        0
+    }
+
     pub fn exit_boot_services(&self, key: usize) -> Status {
         // SAFETY: slot EXIT_BOOT_SERVICES has this signature per the UEFI spec.
         let f: ExitBootServicesFn =
@@ -268,6 +298,26 @@ pub enum Medium {
 static mut BOOT_MEDIUM: Medium = Medium::Unknown;
 /// The boot file's path on its volume (ASCII, '?' for others), as the firmware loaded it.
 static mut OWN_PATH: ([u8; 128], usize) = ([0; 128], 0);
+
+/// Boot mode declared by `\EFI\afrisovera\cloud.mode` (or QEMU test-rig fw_cfg).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloudBootMode {
+    Normal,
+    Headless,
+    SemiGui,
+}
+
+static mut CLOUD_MODE: CloudBootMode = CloudBootMode::Normal;
+
+pub fn cloud_mode() -> CloudBootMode {
+    // SAFETY: written once during single-core boot before shell starts.
+    unsafe { CLOUD_MODE }
+}
+
+pub fn set_cloud_mode(mode: CloudBootMode) {
+    // SAFETY: called once during single-core boot before ExitBootServices or right after.
+    unsafe { CLOUD_MODE = mode };
+}
 
 /// What the kernel was started from.
 pub fn boot_medium() -> Medium {
@@ -348,6 +398,22 @@ struct File {
 
 /// (address, bytes) of the boot file kept in memory; (0, 0) if it could not be read.
 static mut OWN: (u64, usize) = (0, 0);
+static mut BOOT_FW: (u64, usize) = (0, 0);
+static mut BOOT_FW_NAME: &str = "";
+
+/// Pre-loaded Wi-Fi firmware from the boot volume (read before ExitBootServices via UEFI SimpleFS).
+pub fn boot_fw(name: &str, want: usize, out: &mut [u8]) -> bool {
+    // SAFETY: written once before ExitBootServices; read-only after.
+    let (at, len) = unsafe { BOOT_FW };
+    let fw_name = unsafe { BOOT_FW_NAME };
+    if at == 0 || len != want || want > out.len() || fw_name != name {
+        return false;
+    }
+    // SAFETY: pages allocated with MEM_OWN_IMAGE below 4 GiB, mapped through virt_of.
+    let src = unsafe { core::slice::from_raw_parts(crate::mem::virt_of(at), len) };
+    out[..want].copy_from_slice(src);
+    true
+}
 
 /// The boot file the kernel was started from, if it was kept: its bytes.
 pub fn own_image() -> Option<&'static [u8]> {
@@ -429,6 +495,85 @@ impl Uefi {
                 crate::kprintln!("[pc] own boot file: the boot volume could not be opened; installdisk will not be possible");
                 return;
             }
+            // Read optional `\EFI\afrisovera\cloud.mode` before closing `root`.
+            for cand in [
+                b"EFI\\afrisovera\\cloud.mode\0" as &[u8],
+                b"\\EFI\\afrisovera\\cloud.mode\0" as &[u8],
+            ] {
+                let mut u16p = [0u16; 64];
+                for (i, &b) in cand.iter().enumerate().take(u16p.len()) {
+                    u16p[i] = b as u16;
+                }
+                let mut cf: *mut File = core::ptr::null_mut();
+                if ((*root).open)(root, &mut cf, u16p.as_ptr(), 1, 0) == SUCCESS && !cf.is_null() {
+                    let mut mbuf = [0u8; 64];
+                    let mut mlen = mbuf.len();
+                    if ((*cf).read)(cf, &mut mlen, mbuf.as_mut_ptr()) == SUCCESS && mlen > 0 {
+                        let raw = core::str::from_utf8(&mbuf[..mlen]).unwrap_or("").trim();
+                        if raw.eq_ignore_ascii_case("headless") {
+                            CLOUD_MODE = CloudBootMode::Headless;
+                        } else if raw.eq_ignore_ascii_case("semi-gui") {
+                            CLOUD_MODE = CloudBootMode::SemiGui;
+                        }
+                    }
+                    ((*cf).close)(cf);
+                    break;
+                }
+            }
+            let ap: AllocatePagesFn = core::mem::transmute(self.bs().f[ALLOCATE_PAGES]);
+            // Pre-load Intel Wi-Fi firmware before own_image so any own-image path quirk never skips firmware.
+            for &(fw_name, fw_want, rel_path, abs_path) in &[
+                (
+                    "iwlwifi-7265D-29.ucode",
+                    1_036_312usize,
+                    b"EFI\\afrisovera\\firmware\\iwlwifi-7265D-29.ucode\0" as &[u8],
+                    b"\\EFI\\afrisovera\\firmware\\iwlwifi-7265D-29.ucode\0" as &[u8],
+                ),
+                (
+                    "iwlwifi-7265-17.ucode",
+                    1_180_412usize,
+                    b"EFI\\afrisovera\\firmware\\iwlwifi-7265-17.ucode\0" as &[u8],
+                    b"\\EFI\\afrisovera\\firmware\\iwlwifi-7265-17.ucode\0" as &[u8],
+                ),
+            ] {
+                let mut ff: *mut File = core::ptr::null_mut();
+                for cand in [rel_path, abs_path] {
+                    let mut u16p = [0u16; 64];
+                    for (i, &b) in cand.iter().enumerate().take(u16p.len()) {
+                        u16p[i] = b as u16;
+                    }
+                    if ((*root).open)(root, &mut ff, u16p.as_ptr(), 1, 0) == SUCCESS && !ff.is_null() {
+                        break;
+                    }
+                    ff = core::ptr::null_mut();
+                }
+                if !ff.is_null() {
+                    let mut fat: u64 = 0xFFFF_F000;
+                    let fpages = fw_want.div_ceil(4096);
+                    if ap(ALLOC_MAX_ADDRESS, MEM_OWN_IMAGE, fpages, &mut fat) == SUCCESS && fat != 0 {
+                        let mut fgot = 0usize;
+                        while fgot < fw_want {
+                            let mut chunk = (fw_want - fgot).min(1 << 20);
+                            if ((*ff).read)(ff, &mut chunk, (fat as usize + fgot) as *mut u8) != SUCCESS || chunk == 0 { // c2: UEFI boot-services buffer before exit_boot_services
+                                break;
+                            }
+                            fgot += chunk;
+                        }
+                        if fgot == fw_want {
+                            let mut extra = [0u8; 1];
+                            let mut probe = 1usize;
+                            let over = ((*ff).read)(ff, &mut probe, extra.as_mut_ptr()) == SUCCESS && probe > 0;
+                            if !over {
+                                BOOT_FW = (fat, fgot);
+                                BOOT_FW_NAME = fw_name;
+                                ((*ff).close)(ff);
+                                break;
+                            }
+                        }
+                    }
+                    ((*ff).close)(ff);
+                }
+            }
             let mut f: *mut File = core::ptr::null_mut();
             if ((*root).open)(root, &mut f, path.as_ptr(), 1, 0) != SUCCESS || f.is_null() {
                 ((*root).close)(root);
@@ -445,7 +590,6 @@ impl Uefi {
                 crate::kprintln!("[pc] own boot file: its size could not be read ({} B); installdisk will not be possible", size);
                 return;
             }
-            let ap: AllocatePagesFn = core::mem::transmute(self.bs().f[ALLOCATE_PAGES]);
             let mut at: u64 = 0xFFFF_F000; // highest address allowed: below 4 GiB
             let pages = (size as usize).div_ceil(4096);
             if ap(ALLOC_MAX_ADDRESS, MEM_OWN_IMAGE, pages, &mut at) != SUCCESS || at == 0 {

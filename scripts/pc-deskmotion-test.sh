@@ -110,7 +110,7 @@ afrisovera> desk verify
 afrisovera> desk motion hold 1 circle
 [desk] launcher open
 [desk] motion: grow circle held at 1/3
-afrisovera> desk tap 400 286
+afrisovera> desk tap 438 228
 [desk] open settings
 afrisovera> desk motion
 [desk] motion on; 4 motion(s) run
@@ -209,7 +209,7 @@ boot() { # boot <serial port> <qmp port> <log> <png> <command>...
 }
 boot 5976 5977 "$W/serial1.log" "$W/shot1.png" \
     "screen ui" "gui" "desk motion" "desk open about" "desk motion" "desk verify" \
-    "desk motion hold 1 files" "desk verify" "desk motion hold 1 circle" "desk tap 400 286" "desk motion" \
+    "desk motion hold 1 files" "desk verify" "desk motion hold 1 circle" "desk tap 438 228" "desk motion" \
     "desk verify" "desk tap 425 250" "desk close about" "desk open about" "desk motion" "desk motion on" \
     "desk verify" "desk perf"
 boot 5978 5979 "$W/serial2.log" "$W/shot2.png" "gui" "desk open about" "desk motion hold 1 files"

@@ -72,8 +72,14 @@ fn clus_of(e: &[u8]) -> u32 {
     (u16::from_le_bytes([e[20], e[21]]) as u32) << 16 | u16::from_le_bytes([e[26], e[27]]) as u32
 }
 
-/// Clusters marked by the orphan check (one bit each); a partition with more clusters is not reclaimed.
-static mut MARK: [u8; 65536] = [0; 65536];
+/// Temporary 64 KiB orphan-check bitmap allocated from frames only while `orphan()` runs.
+struct MarkRun(usize);
+
+impl Drop for MarkRun {
+    fn drop(&mut self) {
+        crate::frame::free_run(self.0, 16);
+    }
+}
 
 impl Esp {
     pub fn cluster_bytes(&self) -> u64 {
@@ -214,9 +220,12 @@ impl Esp {
         if last >= 65536 * 8 {
             return Ok(None); // too many clusters to mark: left alone
         }
-        // SAFETY: shell context only; nothing else uses MARK.
-        let mark = unsafe { &mut *core::ptr::addr_of_mut!(MARK) };
-        mark.fill(0);
+        let Some(mark_pa) = crate::frame::alloc_run(16, 4096) else {
+            return Ok(None);
+        };
+        let _mark_guard = MarkRun(mark_pa);
+        // SAFETY: `mark_pa` is a zeroed 16-page contiguous run owned by this call until `_mark_guard` drops.
+        let mark = unsafe { core::slice::from_raw_parts_mut(crate::mem::virt_of(mark_pa as u64), 65536) };
         let mut cache = (u64::MAX, [0u8; 512]);
         let (mut c, mut n) = (first, 0u64);
         loop {

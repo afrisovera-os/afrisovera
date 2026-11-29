@@ -279,6 +279,7 @@ pub fn at_boot() {
             RELEASE
         );
         crate::desk::notify("Trial of a new AfriSovera version: nothing you change is saved until it is kept.");
+        crate::desk::set_trial(RELEASE); // the lasting mark on the Spine for as long as the trial runs
         if VERDICT.load(Ordering::Relaxed) == 2 {
             fail_selftest(&mut r);
         }
@@ -414,6 +415,7 @@ fn keep(cmd: &str) -> bool {
     r.trial_version = RELEASE;
     r.write(cmd);
     TRIAL.store(2, Ordering::Relaxed);
+    crate::desk::set_trial(0); // kept: the Spine's trial mark goes
     crate::virtio::set_read_only(false);
     let saved = crate::vfs::sync_to_disk();
     if back.known {

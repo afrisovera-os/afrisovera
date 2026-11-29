@@ -11,7 +11,7 @@ cd "$(dirname "$0")/../userland/afri-elf"
 HOST="$(rustc -vV | sed -n 's/^host: //p')"
 out="$(cargo test --offline --target "$HOST" 2>&1)"; rc=$?
 printf '%s\n' "$out" | grep -E '^test |test result:' | sed 's/^/  | /'
-if [ $rc -eq 0 ] && grep -qE '^test result: ok\. 6 passed; 0 failed' <<< "$out"; then
+if [ $rc -eq 0 ] && grep -qE '^test result: ok\. 14 passed; 0 failed' <<< "$out"; then
     echo "AFRI-ELF TEST PASSED"; exit 0
 fi
 printf '%s\n' "$out" | tail -30

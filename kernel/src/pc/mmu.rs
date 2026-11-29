@@ -83,9 +83,9 @@ pub fn cr3() -> u64 {
 }
 
 fn table(pa: u64) -> &'static mut [u64; 512] {
-    // SAFETY: every table frame comes from the frame pool, which is inside the 1:1 map both
-    // before and after the switch, and is owned by these tables alone.
-    unsafe { &mut *(pa as *mut [u64; 512]) }
+    // SAFETY: every table frame comes from the frame pool and is owned by these tables alone; virt_of gives its
+    // kernel address (identity until C2 step 2 moves RAM to the direct map).
+    unsafe { &mut *crate::mem::virt_of(pa).cast::<[u64; 512]>() }
 }
 
 fn index(va: u64, level: u32) -> usize {

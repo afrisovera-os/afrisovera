@@ -39,6 +39,11 @@ mod qemu;
 mod shims;
 mod smp;
 mod stackinfo;
+// C2 step 0: virt_of, phys_of and the one MMIO door; their callers come in steps 1a to 1h
+#[allow(dead_code)]
+mod mem;
+#[allow(dead_code)]
+mod mmio;
 use shims::{frame, paging};
 
 // Shared with the ARM kernel, unchanged.
@@ -90,6 +95,9 @@ mod framebuffer;
 #[path = "../integrity.rs"]
 mod integrity;
 #[allow(dead_code)]
+#[path = "../mesh/mod.rs"]
+mod mesh;
+#[allow(dead_code)]
 #[path = "../nia.rs"]
 mod nia;
 #[path = "../keyseq.rs"]
@@ -106,6 +114,8 @@ mod store;
 #[allow(dead_code)]
 #[path = "../tonga.rs"]
 mod tonga;
+#[path = "../zvault.rs"]
+mod zvault;
 
 #[path = "../afriui/desk.rs"] // the Sovereign UI (docs/design/afriui.md); the phone builds it too
 mod desk;
@@ -166,6 +176,7 @@ mod nic;
 mod xhci;
 mod ps2;
 mod screen;
+mod edid; // the panel's EDID and the desk's scale from it (docs/design/afriui.md section 29, slice 2)
 mod canvas; // the desktop at the screen's own resolution (docs/design/afriui.md section 13)
 mod conback;
 mod helpview;
@@ -181,11 +192,15 @@ mod tpm_crb; // TPM 2.0 over CRB (start method 7, firmware TPMs)
 mod gpt;
 mod bootent;
 mod update;
+// the update file's read-only half: the stick reader and header check (fuzzed as update_stick)
+mod update_read;
 mod trial;
 mod esp;
 mod fwinfo;
 mod wifi;
-mod backlight; // the laptop screen's backlight PWM on Intel graphics, read only (14 Nov 2026)
+mod backlight; // the laptop screen's backlight PWM on Intel graphics (14 Nov 2026; Stage G1 bounded set)
+mod intel_gfx_proto; // pure Skylake Gen9 display & PWM codecs
+mod intel_gfx; // Skylake GT2 (8086:1916) Stage G1 read-only display probe
 mod nmea; // sensors S1: NMEA 0183 sentences from a GPS receiver (pure; fuzz target nmea)
 mod gps; // sensors S1: a GPS on a USB serial cable, and the shell's `sensors` (the position on the screen only)
 // Our own Wi-Fi stack (WIFI_PLAN.md, architect 14 Nov 2026); PC only, so the ARM image does not change.
@@ -196,30 +211,50 @@ mod wifinet;
 // the Intel Wireless 7265 / 3165: its firmware file, its words, its registers, and the driver to ALIVE (W5)
 mod iwm_fw;
 mod iwm_rx;
+mod iwm_cmd;
 mod iwm_reg;
 mod iwm;
-// the radio under it: the real one (W5: the Intel 7265), or the test image's pretend radio and access point. The one
-// place feature `wifi-sim` is named; suite pc-wifi-sim checks the normal image holds none of the test radio.
+// The radio under it: the real one (W5: the Intel 7265), or the test image's pretend radio and access point.
+// Release builds refuse `wifi-sim` in pc/update.rs alongside `test-apps`, `bench-apps`, `compat0`, and `win0`;
+// suite pc-wifi-sim checks the normal image holds none of the test radio.
 #[cfg(not(feature = "wifi-sim"))]
 #[path = "wifiradio.rs"]
 mod air;
 #[cfg(feature = "wifi-sim")]
 #[path = "wifisim.rs"]
 mod air;
-#[cfg(all(feature = "wifi-sim", feature = "release"))]
-compile_error!("wifi-sim is the Wi-Fi test image: never in a release build");
 mod cdcncm;
 mod uvc;
 mod btparse;
+mod bt_l2cap;
+mod bt_gatt;
+mod hidparse;
 mod bt;
 mod fwdb;
+mod drvidx;
 mod hwdb;
 mod hwscan;
 mod hda;
 mod sdhci;
+mod rtsx_proto;
+mod rtsx;
 mod report;
 mod aml; // the pure part of the read-only AML subset (fuzz-host target aml_eval)
 mod battery; // battery: the battery, AC adapter, lid and EC the firmware describes (structural AML read, read only)
+mod lpss_i2c; // Intel Serial IO (LPSS) DesignWare I2C master
+mod i2c_hid_proto; // pure HID-over-I2C v1.0 & PTP contact codecs
+mod i2c_hid; // PNP0C50 HID-over-I2C Precision Touchpad driver
+mod afriwall; // AfriWall SC-10a stateful firewall, SYN-cookie, and AfriRoute NAT engine
+#[allow(dead_code)]
+mod afri_sqm; // Afri-SQM SC-10b-net RFC 8290 FlowQueue-CoDel queue scheduler
+#[allow(dead_code)]
+mod mbim_proto; // AfriLink SC-11a USB CDC-MBIM 1.0 IPS\0 and Basic Connect codec
+#[allow(dead_code)]
+mod pppoe_proto; // AfriLink SC-11a PPPoE Discovery/Session, TCP MSS clamp, and DHCPv6 IA_PD codec
+#[allow(dead_code)]
+mod afrilink; // AfriLink SC-11a multi-WAN failover & Starlink satellite profile engine
+#[allow(dead_code)]
+mod afriadmin; // SC-9 Deterministic Preview-and-Confirm server admin engine
 
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
@@ -314,17 +349,90 @@ static mut MAP_BUF: [u8; 64 * 1024] = [0; 64 * 1024];
 /// managed frame"). The `"bw"` flags make `.bss$zz` uninitialised (reserved by the
 /// loader, absent from the file), and the PE linker places it after the image's data.
 /// Still CHECKED at boot (the frame-pool line and the heap self-test), never assumed.
-const POOL_FRAMES: usize = 16 * 1024; // 64 MiB: the allocator's whole range (shims.rs MAX_FRAMES), so the heap's 1/4 share can serve the registry's growth asks
+const POOL_FRAMES: usize = 512; // 2 MiB bootstrap pool inside .bss$zz for mmu::init; real RAM is adopted right after
 core::arch::global_asm!(
     ".section .bss$zz,\"bw\"",
     ".balign 4096",
     ".global mansa_pc_frame_pool",
     "mansa_pc_frame_pool:",
-    ".space 67108864", // POOL_FRAMES * 4096
+    ".space 2097152", // POOL_FRAMES * 4096
     ".text",
 );
 extern "C" {
     static mansa_pc_frame_pool: u8;
+}
+
+/// Subtract one closed-half-open exclusion `[ex.0, ex.1)` from all spans in `spans[..*n]`.
+fn subtract_span(spans: &mut [(u64, u64); 8], n: &mut usize, ex: (u64, u64)) {
+    if ex.1 <= ex.0 {
+        return;
+    }
+    let mut out = [(0u64, 0u64); 8];
+    let mut m = 0usize;
+    for &(sa, sb) in &spans[..*n] {
+        if ex.1 <= sa || ex.0 >= sb {
+            if m < out.len() {
+                out[m] = (sa, sb);
+                m += 1;
+            }
+        } else {
+            if sa < ex.0 && m < out.len() {
+                out[m] = (sa, ex.0);
+                m += 1;
+            }
+            if ex.1 < sb && m < out.len() {
+                out[m] = (ex.1, sb);
+                m += 1;
+            }
+        }
+    }
+    *spans = out;
+    *n = m;
+}
+
+/// Find the largest contiguous `d.ty == 7` conventional RAM sub-span strictly inside
+/// `[0x10_0000, 0x1_0000_0000)` after excluding the loaded image, the UEFI stack region,
+/// and the kernel heap arena. Returns `(page_aligned_start, frame_count)`.
+fn largest_below4g_conv_span(map: &uefi::MemoryMap) -> (u64, usize) {
+    let page_out = |(a, b): (u64, u64)| -> (u64, u64) {
+        if b <= a {
+            (0, 0)
+        } else {
+            (a & !0xFFF, b.saturating_add(0xFFF) & !0xFFF)
+        }
+    };
+    let img = page_out(mem::image());
+    let stk = page_out(stackinfo::region());
+    let heap_span = page_out((heap::base() as u64, heap::end() as u64));
+    let mut best_at = 0u64;
+    let mut best_frames = 0usize;
+    for d in map.entries() {
+        if d.ty != 7 {
+            continue;
+        }
+        let a = d.phys_start.max(0x10_0000);
+        let b = d.phys_start.saturating_add(d.pages.saturating_mul(4096)).min(0x1_0000_0000);
+        if b <= a {
+            continue;
+        }
+        let mut spans = [(a, b), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)];
+        let mut n = 1usize;
+        subtract_span(&mut spans, &mut n, img);
+        subtract_span(&mut spans, &mut n, stk);
+        subtract_span(&mut spans, &mut n, heap_span);
+        for &(sa, sb) in &spans[..n] {
+            let pa = (sa + 0xFFF) & !0xFFF;
+            let pb = sb & !0xFFF;
+            if pb > pa {
+                let frames = ((pb - pa) / 4096) as usize;
+                if frames > best_frames {
+                    best_frames = frames;
+                    best_at = pa;
+                }
+            }
+        }
+    }
+    (best_at, best_frames)
 }
 
 struct Screen {
@@ -446,13 +554,25 @@ fn early_resume(s: &Screen) {
 
 /// End the boot trail (the shell takes the screen); `clear` wipes what it drew.
 fn early_off(clear: bool) {
+    early_off_mode(clear, false);
+}
+
+fn early_off_mode(clear: bool, splash: bool) {
     while EARLY_BUSY.swap(true, Ordering::Acquire) {
         core::hint::spin_loop(); // a print (another core's) is drawing: let it finish
     }
     // SAFETY: EARLY_BUSY is held, so no print is drawing through EARLY.
     let s = unsafe { (*core::ptr::addr_of_mut!(EARLY)).take() };
-    if let (true, Some(s)) = (clear, s) {
-        s.fill(0, EARLY_TOP, s.w, s.h - EARLY_TOP.min(s.h), EARLY_BG);
+    if let Some(s) = s {
+        if splash {
+            let sc = early_scale(&s);
+            s.fill(0, 0, s.w, s.h, 0x10_0C_0A);
+            s.fill(0, 0, s.w, 6, 0xF2_C1_4E);
+            s.text(32, 36, "AfriSovera OS", 0xF2_EA_DC, sc + 1);
+            s.text(32, 36 + 16 * (sc + 1), "Starting wireless hardware and Sovereign Desktop...", 0xC8_96_3A, sc);
+        } else if clear {
+            s.fill(0, EARLY_TOP, s.w, s.h - EARLY_TOP.min(s.h), EARLY_BG);
+        }
     }
     mmu::wc_fence();
     EARLY_BUSY.store(false, Ordering::Release);
@@ -484,6 +604,12 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
     // The screen FIRST, before anything that could stop on a real machine: the title, then
     // every boot line below it (the boot trail), so a photo of a stuck PC says where.
     let scr = screen(&u);
+    // the panel's EDID, while the firmware is still here (afriui.md section 29, slice 2)
+    if scr.is_some() {
+        let mut b = [0u8; 128];
+        let src = u.edid(&mut b);
+        screen::set_edid(&b, src);
+    }
     if let Some(s) = &scr {
         s.fill(0, 0, s.w, s.h, 0x10_2018);
         s.fill(0, 0, s.w, 6, 0xE0_A030);
@@ -518,6 +644,18 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
     unsafe { acpi::init((*st).n_config, (*st).config_table as u64) };
     // the boot file itself, for installdisk (it cannot be read once the firmware is gone)
     u.keep_own_image();
+    if uefi::cloud_mode() == uefi::CloudBootMode::Normal {
+        if qemu::fw_cfg_file(b"opt/afrisovera/cloud-headless") {
+            uefi::set_cloud_mode(uefi::CloudBootMode::Headless);
+        } else if qemu::fw_cfg_file(b"opt/afrisovera/cloud-semigui") {
+            uefi::set_cloud_mode(uefi::CloudBootMode::SemiGui);
+        }
+    }
+    match uefi::cloud_mode() {
+        uefi::CloudBootMode::Headless => kprintln!("[pc] cloud mode: headless (SC-6)"),
+        uefi::CloudBootMode::SemiGui => kprintln!("[pc] cloud mode: semi-gui (SC-7b)"),
+        uefi::CloudBootMode::Normal => {}
+    }
     // the firmware's boot entries, for bootentries (read only; the firmware is not asked again)
     u.keep_boot_entries();
     // the firmware's Secure Boot state and version, for fwinfo (read only)
@@ -551,6 +689,7 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
     for d in map.entries() {
         n += 1;
         stackinfo::note_region(d.phys_start, d.pages, d.ty);
+        mmio::note_region(d.phys_start, d.pages, d.ty);
         hwscan::note_region(d.phys_start, d.pages, d.ty);
         if uefi::usable_after_exit(d.ty) {
             usable += d.pages * 4096;
@@ -608,6 +747,7 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
     // the shell's clock (`uptime`, `sleep`, `bench`) counts from here.
     timer::init();
     timer::report(); // the rate's source and the invariant-TSC line (call 79, CLOCK_PLAN 2)
+    mmio::report(); // C2 step 0: the RAM runs mmio::map refuses
     // SAFETY: boot mainline, one core (boot_step).
     unsafe { STEP_AT = timer::cycles() };
     // The frame pool lives inside the image (see mansa_pc_frame_pool), not in RAM the firmware
@@ -662,11 +802,40 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
             cpu::halt_forever();
         }
     }
+    let (low_big_at, avail_frames) = largest_below4g_conv_span(&map);
+    let target_frames = if avail_frames >= 16 * 1024 {
+        (avail_frames / 4).clamp(16 * 1024, 64 * 1024)
+    } else {
+        avail_frames
+    };
+    if !frame::adopt_below4g(low_big_at as usize, target_frames) {
+        kprintln!(
+            "[pc] adopted <4 GiB frame pool: FAILED at {:#x} ({} frames); halted",
+            low_big_at, target_frames
+        );
+        cpu::halt_forever();
+    }
+    kprintln!(
+        "[pc] adopted <4 GiB frame pool: {} frames ({} MiB) at {:#x}..{:#x}, {} the kernel heap arena ({:#x}..{:#x})",
+        frame::total_frames(),
+        frame::total_frames() * 4 / 1024,
+        frame::base(),
+        frame::end(),
+        if frame::end() <= heap::base() || frame::base() >= heap::end() {
+            "disjoint from"
+        } else {
+            "OVERLAPPING"
+        },
+        heap::base(),
+        heap::end()
+    );
     // F8: the firmware region under the stack is ours to scribble on only now (its page tables are retired).
     stackinfo::paint();
-    if let (Some((b, len)), Some(s)) = (early_fb, &scr) {
-        if mmu::map_mmio(b, len, "screen") {
-            early_resume(s);
+    if uefi::cloud_mode() != uefi::CloudBootMode::Headless {
+        if let (Some((b, len)), Some(s)) = (early_fb, &scr) {
+            if mmu::map_mmio(b, len, "screen") {
+                early_resume(s);
+            }
         }
     }
     if mmu::nx() {
@@ -880,8 +1049,10 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
         uefi::shutdown(rt);
     }
     // the shell's console and windows on the real screen (screen.rs)
-    if let Some(sc) = &scr {
-        screen::attach(sc.base as u64, sc.w, sc.h, sc.stride, sc.bgr);
+    if uefi::cloud_mode() != uefi::CloudBootMode::Headless {
+        if let Some(sc) = &scr {
+            screen::attach(sc.base as u64, sc.w, sc.h, sc.stride, sc.bgr);
+        }
     }
     boot_step("endpoints-test");
     start_shell();
@@ -922,13 +1093,21 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     // a SATA disk whose firmware is set to IDE (compatibility) mode, or an old IDE disk
     ide::init();
     boot_step("ide");
-    // an SD card in the PC's card reader (SDHCI)
+    // an SD card in the PC's card reader (SDHCI, or Realtek RTS522A PCIe)
     sdhci::init();
     boot_step("sdhci");
+    rtsx::init();
+    boot_step("rtsx");
     ps2::init();
     boot_step("ps2");
-    // Intel HD Audio: the PC's own sound chip (used when there is no virtio-sound device)
-    hda::init();
+    lpss_i2c::init();
+    i2c_hid::init();
+    boot_step("i2c-hid");
+    if uefi::cloud_mode() != uefi::CloudBootMode::Headless {
+        intel_gfx::init();
+        // Intel HD Audio: the PC's own sound chip (used when there is no virtio-sound device)
+        hda::init();
+    }
     boot_step("hda");
     // the PC's power button: a press saves the files and switches off (ACPI fixed feature)
     acpi::power_button_init();
@@ -949,8 +1128,14 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     if rtl8169::present() {
         asili::register("realtek-nic", asili::Class::Net, 0, rtl8169::link_up());
     }
+    if iwm::present() {
+        asili::register("intel-wifi", asili::Class::Net, 0, true);
+    }
     if sdhci::present() {
         asili::register("sd-card", asili::Class::Storage, 0, true);
+    }
+    if rtsx::present() {
+        asili::register("rtsx-sd", asili::Class::Storage, 0, true);
     }
     if xhci::msc_present() {
         asili::register("usb-storage", asili::Class::Storage, 0, true);
@@ -973,6 +1158,12 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     if ps2::mouse_present() {
         asili::register("ps2-mouse", asili::Class::Input, 0, true);
     }
+    if lpss_i2c::present() {
+        asili::register("lpss-i2c", asili::Class::Firmware, lpss_i2c::mmio_base(), true);
+    }
+    if i2c_hid::present() {
+        asili::register("i2c-hid", asili::Class::Input, 0, true);
+    }
     if hda::present() {
         asili::register("intel-hda", asili::Class::Audio, 0, true);
     }
@@ -981,6 +1172,9 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     }
     if xhci::serial_present() {
         asili::register("usb-serial", asili::Class::Console, 0, true);
+    }
+    if intel_gfx::present() {
+        asili::register("intel-gfx", asili::Class::Display, intel_gfx::bar0(), true);
     }
     asili::register("gop-display", asili::Class::Display, 0, screen::on());
     if virtio::net_present() && !nic::link_up() {
@@ -1013,6 +1207,7 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     nia::restore_bundled(); // a differing or missing bundled app gets its built-in copy back
     trial::at_boot(); // safe updates U4: a trial boot is read only from here on
     config::boot_apply();
+    screen::apply_saved_ui(); // the person's own `screen ui` choice, kept in afrisovera.conf, wins over auto
     // The manifest: each bundled app's hash from its COMPILED-IN bytes, never from the disk copy (a
     // tampered disk copy must not become "integrity OK"; claude/appget, architect's manifest decision).
     for (name, bytes) in nia::BUNDLED {
@@ -1030,23 +1225,62 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     // The local APIC timer keeps running under the shell: it is what wakes the console's
     // idle `hlt` (cpu::wfi) to poll COM1 again.
     cpu::lapic_init(0x2_0000);
-    // the shell takes the screen: drop the boot trail, paint a clean dark frame over the
-    // whole screen (the title and the boot ground that framed the centred window, F9), then
-    // draw the console on top of it
-    early_off(false);
-    screen::clear(0x0A_0E14);
-    screen::mark();
-    screen::present();
+    // the shell takes the screen: drop the boot trail. On a real display (no serial port), show a clean
+    // Sovereign transition screen and silence raw text console while `iwm::up()` initializes hardware.
+    let headless = uefi::cloud_mode() == uefi::CloudBootMode::Headless;
+    let semi_gui = uefi::cloud_mode() == uefi::CloudBootMode::SemiGui;
+    if !headless && screen::on() && !uart::present() {
+        early_off_mode(false, true);
+        framebuffer::set_console(false);
+    } else {
+        early_off(false);
+        if !headless && !semi_gui {
+            screen::clear(0x0A_0E14);
+            screen::mark();
+            screen::present();
+        }
+    }
     // typed input arrives by COM1's interrupt, as on the ARM kernel (PL011 RX IRQ)
     uart::enable_rx_irq();
     // the touchpad's bytes by IRQ 12 too: a real i8042 holds one byte at a time (F6)
     ps2::enable_aux_irq();
     cpu::sti();
+    if !headless && iwm::present() {
+        iwm::up();
+        if !wifinet::radio_ready() {
+            timer::busywait_ms(100);
+            iwm::up();
+        }
+    }
+    if !headless && screen::on() && (!uart::present() || semi_gui) {
+        crate::framebuffer::set_console(false);
+        crate::desk::show();
+        if semi_gui {
+            crate::kprintln!("[gui] Tonga desktop rendered; type 'clear' to return to console");
+        }
+    }
     shell::run();
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    kprintln!("[pc] PANIC: {}", info);
+    kprintln!("[pc] PANIC: {} (panic_fn={:#x})", info, panic as *const () as usize); // c2: kernel fn pointer anchor during fatal panic
+    let mut rbp: u64;
+    // SAFETY: read frame pointer only during fatal panic diagnostics.
+    unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nostack, nomem)) };
+    for _ in 0..8 {
+        if rbp < 0x10000 || rbp >= 0x8000_0000_0000 || rbp % 8 != 0 {
+            break;
+        }
+        // SAFETY: identity-mapped kernel stack frame pointer checked aligned & canonical.
+        let next = unsafe { *(rbp as *const u64) }; // c2: kernel stack frame pointer during fatal panic
+        // SAFETY: return address sits at rbp + 8 on x86_64 SysV frames.
+        let ret = unsafe { *((rbp + 8) as *const u64) }; // c2: return address on kernel stack during fatal panic
+        kprintln!("[pc]   bt: {:#x}", ret);
+        if next <= rbp || next - rbp > 0x10000 {
+            break;
+        }
+        rbp = next;
+    }
     cpu::halt_forever();
 }

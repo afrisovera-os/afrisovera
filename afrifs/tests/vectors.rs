@@ -92,6 +92,33 @@ fn vector4_mount_and_refusals() {
     assert!(m.fell_back);
 }
 
+/// Spec 4.2: a root record rewritten whole with a correct checksum but a value out of range is damage (the
+/// afrifs_image campaign's finding, 15 Nov 2026): generation 2^64 - 1, or inodes in use not below the next number.
+#[test]
+fn out_of_range_root_records_are_refused() {
+    let d = vector_volume();
+    let mut a = vec![0u8; BLOCK];
+    let mut tmp = d.clone();
+    tmp.read(AREA_START, &mut a);
+    let good = Root::decode(&a, 1536).expect("root A decodes");
+    for (what, bad) in [
+        ("generation 2^64 - 1", Root { gen: u64::MAX, ..good }),
+        ("inodes not below next_ino", Root { inodes: good.next_ino, ..good }),
+        ("next_ino past 2^28", Root { next_ino: MAX_INODE + 1, ..good }),
+        ("blocks in use past the area", Root { used: 1537, ..good }),
+    ] {
+        let blk = bad.encode();
+        assert!(Root::decode(&blk, 1536).is_none(), "{} decoded", what);
+        let mut x = d.clone();
+        for k in 0..8u64 {
+            let mut sec = [0u8; SECTOR];
+            sec.copy_from_slice(&blk[k as usize * SECTOR..(k as usize + 1) * SECTOR]);
+            x.set_sector(AREA_START + k, sec);
+        }
+        assert_eq!(Fs::mount(x).err(), Some(Error::Damaged), "{} mounted", what);
+    }
+}
+
 #[test]
 fn small_partitions_and_foreign_disks_are_refused() {
     assert_eq!(Fs::format(RamDisk::new(16383), [0; 16], T).err(), Some(Error::NoSpace));

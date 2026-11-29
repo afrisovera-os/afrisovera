@@ -149,7 +149,7 @@ afrisovera> desk key alt-tab
 [desk] focus terminal
 afrisovera> desk tap 20 22
 [desk] launcher open
-afrisovera> desk tap 400 286
+afrisovera> desk tap 438 228
 [desk] open settings
 afrisovera> desk tap 200 226
 [desk] settings: 24-hour clock off
@@ -235,7 +235,7 @@ python3 scripts/shell-demo.py 4940 4941 "$W/screen.png" \
     "gui" "desk open about" "desk list" "desk tap 614 18" "desk mode pointer" \
     "desk open files" "desk open about" "desk open terminal" "desk tap 150 55" "desk drag 150 55 40 30" \
     "desk tap 602 84" "desk tap 20 68" "desk tap 20 68" "desk key alt-tab" "desk tap 20 22" \
-    "desk tap 400 286" "desk tap 200 226" "desk tap 200 226" "desk key super" "desk key right" "desk key enter" \
+    "desk tap 438 228" "desk tap 200 226" "desk tap 200 226" "desk key super" "desk key right" "desk key enter" \
     "desk notify Tests running" "desk list" "desk verify" \
     > "$W/serial.log" 2>&1
 kill "$QPID" 2> /dev/null

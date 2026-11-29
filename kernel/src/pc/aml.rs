@@ -2,6 +2,7 @@
 //! 14 Nov): the DSDT/SSDT namespace walk, the `_STA` folding, the embedded controller's map, the controller's
 //! read handshake over any `EcIo`, and the read-only evaluator. No `crate::` paths: fuzz-host compiles this file
 //! unchanged (target `aml_eval`). battery.rs holds the commands, the real ports and the printing.
+#![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
 
@@ -15,6 +16,7 @@ pub const MAX_REGIONS: usize = 512;
 pub const MAX_FIELDS: usize = 1024;
 pub const MAX_SHOWN: usize = 16;
 pub const MAX_BODY: usize = 1024;
+pub const MAX_BUF: usize = 1024;
 pub const MAX_PKGS: usize = 256;
 /// the most elements a named Package may have to be kept (a _BIX has 21)
 pub const MAX_PKG_ELS: usize = 32;
@@ -36,6 +38,19 @@ pub enum Kind {
     Lid,
     Ec,
     Thermal,
+    I2cHid,
+}
+
+/// Extracted I2C-HID resource data from ACPI `_CRS` (`I2cSerialBusV2` + `Interrupt`/`GpioInt`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct I2cCrs {
+    pub slave_addr: u16,
+    pub addr_10bit: bool,
+    pub speed_hz: u32,
+    pub irq: Option<u32>,
+    pub gpio_irq: Option<u16>,
+    pub src: [u8; 64],
+    pub src_len: usize,
 }
 
 pub struct Dev {
@@ -48,6 +63,12 @@ pub struct Dev {
     /// its _GLK: whether the firmware asks for the ACPI global lock around the controller's use
     pub glk: Sta,
     pub crs: Crs,
+    /// constant `_CRS` buffer (after the `0x11` opcode and size), when present
+    pub crs_buf: Option<Vec<u8>>,
+    /// body of `_CRS` method (after the flags byte), when present and at most MAX_BODY bytes
+    pub crs_body: Option<Vec<u8>>,
+    /// body of `_DSM` method (after the flags byte), when present and at most MAX_BODY bytes
+    pub dsm: Option<Vec<u8>>,
     /// the body of its _PSR method (after the flags byte), when it has one of at most MAX_BODY bytes
     pub psr: Option<Vec<u8>>,
     /// the body of its _BST method (after the flags byte), when it has one of at most MAX_BODY bytes
@@ -97,6 +118,8 @@ pub struct Walk {
     pub ints: Vec<(Vec<[u8; 4]>, u64)>,
     /// every `Name(X, Package)` of constant integers and strings outside methods: its full path and elements
     pub pkgs: Vec<(Vec<[u8; 4]>, Vec<El>)>,
+    /// every `Name(X, Buffer)` of constant bytes outside methods: its full path and bytes
+    pub bufs: Vec<(Vec<[u8; 4]>, Vec<u8>)>,
     /// `Return(NAME)` statuses to settle: the device's path, the name, the kept device's index
     pub refs: Vec<(Vec<[u8; 4]>, Name, Option<usize>)>,
     pub sta_known: u32,
@@ -259,6 +282,25 @@ pub fn const_pkg(t: &[u8], j: usize, end: usize) -> Option<Vec<El>> {
     (v.len() == count).then_some(v)
 }
 
+/// A constant `Buffer (size) {bytes...}` at `j` (up to `MAX_BUF` bytes).
+pub fn buf_const(t: &[u8], j: usize, end: usize) -> Option<(Vec<u8>, usize)> {
+    if *t.get(j)? != 0x11 {
+        return None;
+    }
+    let (b, pe) = body_of(t, j + 1, end)?;
+    let (sz, k) = int_const(t, b, pe)?;
+    if sz > MAX_BUF as u64 {
+        return None;
+    }
+    let sz = sz as usize;
+    let init = t.get(k..pe)?;
+    let mut out = Vec::with_capacity(sz);
+    let copy_n = init.len().min(sz);
+    out.extend_from_slice(&init[..copy_n]);
+    out.resize(sz, 0);
+    Some((out, pe))
+}
+
 /// A constant integer at `j` (Zero, One, Ones, a byte, word, dword or qword): its value and where it ends.
 pub fn int_const(t: &[u8], j: usize, end: usize) -> Option<(u64, usize)> {
     let le = |n: usize| -> Option<u64> {
@@ -374,6 +416,87 @@ pub fn field_list(t: &[u8], mut j: usize, e: usize, scope: &[[u8; 4]], rn: &Name
     }
 }
 
+/// Parse ACPI ResourceTemplate bytes for `I2cSerialBusV2` (`0x8E`, bus type `0x01`) plus
+/// optional `IRQ` (`0x04`), `ExtendedInterrupt` (`0x89`), or `GpioInt` (`0x8C`, type `0x00`).
+pub fn parse_i2c_crs(buf: &[u8]) -> Option<I2cCrs> {
+    let mut k = 0usize;
+    let mut res = I2cCrs {
+        slave_addr: 0,
+        addr_10bit: false,
+        speed_hz: 0,
+        irq: None,
+        gpio_irq: None,
+        src: [0; 64],
+        src_len: 0,
+    };
+    let mut found_i2c = false;
+    while k < buf.len() {
+        let tag = buf[k];
+        if tag & 0x80 == 0 {
+            let len = (tag & 0x07) as usize;
+            let typ = (tag >> 3) & 0x0F;
+            let Some(end) = k.checked_add(1).and_then(|x| x.checked_add(len)) else { break };
+            if end > buf.len() || typ == 0x0F {
+                break;
+            }
+            if typ == 0x04 && len >= 2 && res.irq.is_none() {
+                let mask = u16::from_le_bytes([buf[k + 1], buf[k + 2]]);
+                if mask != 0 {
+                    res.irq = Some(mask.trailing_zeros());
+                }
+            }
+            k = end;
+        } else {
+            let Some(lh) = buf.get(k + 1..k + 3) else { break };
+            let len = u16::from_le_bytes([lh[0], lh[1]]) as usize;
+            let Some(end) = k.checked_add(3).and_then(|x| x.checked_add(len)) else { break };
+            if end > buf.len() {
+                break;
+            }
+            let pay = &buf[k + 3..end];
+            match tag {
+                0x89 if pay.len() >= 6 && pay[1] >= 1 && res.irq.is_none() => {
+                    res.irq = Some(u32::from_le_bytes([pay[2], pay[3], pay[4], pay[5]]));
+                }
+                0x8C if pay.len() >= 20 && pay[1] == 0x00 && res.gpio_irq.is_none() => {
+                    let pin_off = u16::from_le_bytes([pay[11], pay[12]]) as usize;
+                    if pin_off >= 23 {
+                        if let Some(at) = k.checked_add(pin_off) {
+                            if let Some(pb) = at.checked_add(2).filter(|&e| e <= end).and_then(|e| buf.get(at..e)) {
+                                res.gpio_irq = Some(u16::from_le_bytes([pb[0], pb[1]]));
+                            }
+                        }
+                    }
+                }
+                0x8E if pay.len() >= 15 && pay[2] == 0x01 && !found_i2c => {
+                    let type_flags = u16::from_le_bytes([pay[4], pay[5]]);
+                    let addr_10bit = (type_flags & 1) != 0;
+                    let type_data_len = u16::from_le_bytes([pay[7], pay[8]]) as usize;
+                    let Some(src_off) = 9usize.checked_add(type_data_len) else { break };
+                    if type_data_len >= 6 && src_off <= pay.len() {
+                        let speed = u32::from_le_bytes([pay[9], pay[10], pay[11], pay[12]]);
+                        let addr = u16::from_le_bytes([pay[13], pay[14]]);
+                        let valid_addr = if addr_10bit { addr <= 0x3FF } else { (1..=0x7F).contains(&addr) };
+                        if valid_addr {
+                            res.slave_addr = addr;
+                            res.addr_10bit = addr_10bit;
+                            res.speed_hz = speed;
+                            let raw_src = &pay[src_off..];
+                            let slen = raw_src.iter().position(|&b| b == 0).unwrap_or(raw_src.len()).min(res.src.len());
+                            res.src[..slen].copy_from_slice(&raw_src[..slen]);
+                            res.src_len = slen;
+                            found_i2c = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            k = end;
+        }
+    }
+    found_i2c.then_some(res)
+}
+
 /// The I/O ports of a `Name(_CRS, ResourceTemplate)` value at `p`: the first two I/O (0x47) or fixed I/O (0x4B)
 /// descriptors, in order.
 pub fn crs_of(t: &[u8], p: usize, end: usize) -> Crs {
@@ -484,8 +607,33 @@ pub fn hid_kind(t: &[u8], p: usize, end: usize) -> Kind {
         b"ACPI0003" => Kind::Ac,
         b"PNP0C0D" => Kind::Lid,
         b"PNP0C09" => Kind::Ec,
+        b"PNP0C50" | b"ACPI0C50" => Kind::I2cHid,
         _ => Kind::Other,
     }
+}
+
+/// True when a `_CID` object (single EisaId/string or Package of them) names `PNP0C50` or `ACPI0C50`.
+pub fn cid_is_i2c_hid(t: &[u8], p: usize, end: usize) -> bool {
+    if hid_kind(t, p, end) == Kind::I2cHid {
+        return true;
+    }
+    if t.get(p) != Some(&0x12) {
+        return false;
+    }
+    let Some((b, pe)) = body_of(t, p + 1, end) else { return false };
+    let Some(&count) = t.get(b).filter(|_| b < pe) else { return false };
+    let mut k = b + 1;
+    for _ in 0..usize::from(count).min(MAX_PKG_ELS) {
+        if k >= pe {
+            break;
+        }
+        if hid_kind(t, k, pe) == Kind::I2cHid {
+            return true;
+        }
+        let Some(next) = data_end(t, k, pe) else { break };
+        k = next;
+    }
+    false
 }
 
 /// A list of AML objects in `t[i..end]`, declared in `scope`, inside device `dev` when there is one.
@@ -525,7 +673,7 @@ pub fn one(t: &[u8], i: usize, end: usize, scope: &[[u8; 4]], dev: Option<&mut D
             let (b, e) = body_of(t, i + 2, end)?;
             let (nm, p) = name_string(t, b, e)?;
             let kind = if ext == 0x85 { Kind::Thermal } else { Kind::Other };
-            let mut d = Dev { path: resolve(scope, &nm), kind, methods: Vec::new(), ec_regions: 0, cut: false, sta: Sta::Absent, glk: Sta::Absent, crs: Crs::Absent, psr: None, bst: None, bif: None };
+            let mut d = Dev { path: resolve(scope, &nm), kind, methods: Vec::new(), ec_regions: 0, cut: false, sta: Sta::Absent, glk: Sta::Absent, crs: Crs::Absent, crs_buf: None, crs_body: None, dsm: None, psr: None, bst: None, bif: None };
             w.objects += 1;
             let inner = d.path.clone();
             block(t, p, e, &inner, Some(&mut d), w, depth + 1);
@@ -588,6 +736,12 @@ pub fn one(t: &[u8], i: usize, end: usize, scope: &[[u8; 4]], dev: Option<&mut D
                 }
                 if &s == b"_CRS" {
                     d.crs = Crs::Run;
+                    if p < e && e - p <= MAX_BODY {
+                        d.crs_body = Some(Vec::from(&t[p + 1..e]));
+                    }
+                }
+                if &s == b"_DSM" && p < e && e - p <= MAX_BODY {
+                    d.dsm = Some(Vec::from(&t[p + 1..e]));
                 }
                 if &s == b"_PSR" && p < e && e - p <= MAX_BODY {
                     d.psr = Some(Vec::from(&t[p + 1..e]));
@@ -618,9 +772,18 @@ pub fn one(t: &[u8], i: usize, end: usize, scope: &[[u8; 4]], dev: Option<&mut D
                     w.pkgs.push((resolve(scope, &nm), v));
                 }
             }
+            let buf = buf_const(t, p, end).map(|(b, _)| b);
+            if let Some(b) = &buf {
+                if w.bufs.len() < MAX_PKGS {
+                    w.bufs.push((resolve(scope, &nm), b.clone()));
+                }
+            }
             if let (Some(d), Some(s)) = (dev, plain(&nm)) {
                 if &s == b"_HID" && d.kind == Kind::Other {
                     d.kind = hid_kind(t, p, end);
+                }
+                if &s == b"_CID" && d.kind == Kind::Other && cid_is_i2c_hid(t, p, end) {
+                    d.kind = Kind::I2cHid;
                 }
                 if &s == b"_STA" {
                     d.sta = int.map_or(Sta::Run, Sta::Value);
@@ -630,6 +793,9 @@ pub fn one(t: &[u8], i: usize, end: usize, scope: &[[u8; 4]], dev: Option<&mut D
                 }
                 if &s == b"_CRS" {
                     d.crs = crs_of(t, p, end);
+                    if let Some(b) = buf {
+                        d.crs_buf = Some(b);
+                    }
                 }
             }
             data_end(t, p, end)
@@ -980,11 +1146,12 @@ pub enum Flow {
     Continue,
 }
 
-/// A value the evaluator works with: an integer, a string, or a Package (as a battery's _BST and _BIF give).
+/// A value the evaluator works with: an integer, a string, a buffer, or a Package (as a battery's _BST and _BIF give).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Val {
     Int(u64),
     Str(Vec<u8>),
+    Buf(Vec<u8>),
     Pkg(Vec<El>),
 }
 
@@ -1051,6 +1218,12 @@ impl<'a> Eval<'a, '_> {
         let v = w.pkgs.iter().find(|(q, _)| q == path)?.1.clone();
         self.named.push((path.clone(), v));
         Some(self.named.len() - 1)
+    }
+
+    /// A named constant Buffer (`Name(X, Buffer)`), found by ACPI search rules.
+    pub fn named_buf(&self, nm: &Name) -> Option<Vec<u8>> {
+        let w = self.w;
+        search(self.scope, nm, |p| w.bufs.iter().find(|(q, _)| q.as_slice() == p).map(|(_, b)| b.clone()))
     }
 
     /// The Package in slot `s`, if it holds one.
@@ -1160,7 +1333,7 @@ impl<'a> Eval<'a, '_> {
                 let x = match v {
                     Val::Int(x) => El::Int(x),
                     Val::Str(b) => El::Str(b),
-                    Val::Pkg(_) => return Err(Why::Pkg),
+                    Val::Pkg(_) | Val::Buf(_) => return Err(Why::Pkg),
                 };
                 if let Some(p) = self.slot(s) {
                     p[i] = x;
@@ -1205,7 +1378,38 @@ impl<'a> Eval<'a, '_> {
         }
     }
 
-    /// One value at `j` where a Package is allowed (a Return, or the value a Store copies).
+    /// `Buffer (size) {bytes...}` at `j` (up to `MAX_BUF` bytes).
+    pub fn buffer(&mut self, j: usize, e: usize, depth: usize) -> Result<(Val, usize), Why> {
+        let (b, pe) = body_of(self.t, j + 1, e).ok_or(Why::Bad)?;
+        let (sz, k) = self.term(b, pe, depth + 1)?;
+        if sz > MAX_BUF as u64 {
+            return Err(Why::Pkg);
+        }
+        let sz = sz as usize;
+        let init = self.t.get(k..pe).ok_or(Why::Bad)?;
+        let mut out = Vec::with_capacity(sz);
+        out.extend_from_slice(&init[..init.len().min(sz)]);
+        out.resize(sz, 0);
+        Ok((Val::Buf(out), pe))
+    }
+
+    /// `ConcatenateResTemplate (buf1, buf2, target)` (`0x84`) at `j`.
+    pub fn concat_res(&mut self, j: usize, e: usize, depth: usize) -> Result<(Val, usize), Why> {
+        let (a, k) = self.obj(j + 1, e, depth + 1)?;
+        let (b, k) = self.obj(k, e, depth + 1)?;
+        let (Val::Buf(mut ba), Val::Buf(bb)) = (a, b) else { return Err(Why::Pkg) };
+        if ba.len() >= 2 && ba[ba.len() - 2] == 0x79 {
+            ba.truncate(ba.len() - 2);
+        }
+        if ba.len().saturating_add(bb.len()) > MAX_BUF {
+            return Err(Why::Pkg);
+        }
+        ba.extend_from_slice(&bb);
+        let end = self.target(k, e, Val::Buf(ba.clone()), depth)?;
+        Ok((Val::Buf(ba), end))
+    }
+
+    /// One value at `j` where a Package or Buffer is allowed (a Return, or the value a Store copies).
     pub fn obj(&mut self, j: usize, e: usize, depth: usize) -> Result<(Val, usize), Why> {
         if depth > EVAL_DEPTH {
             return Err(Why::Deep);
@@ -1220,10 +1424,12 @@ impl<'a> Eval<'a, '_> {
                 Some(v) => Ok((v.clone(), j + 1)),
                 None => Err(Why::NoArg(x - 0x68)),
             },
+            Some(0x11) => self.buffer(j, e, depth),
             Some(0x12) => self.package(j, e, depth),
+            Some(0x84) => self.concat_res(j, e, depth),
             Some(0x70) => self.store(j, e, depth),
             Some(0x0D) => str_const(t, j, e).map(|(s, k)| (Val::Str(s), k)).ok_or(Why::Bad),
-            // a method call (whatever it returns), or a named Package: this run's copy of it
+            // a method call (whatever it returns), or a named Package/Buffer: this run's copy of it
             Some(&x) if name_lead(x) => {
                 let (nm, k) = name_string(t, j, e).ok_or(Why::Bad)?;
                 match (nm.n, lookup(&self.w.ints, self.scope, &nm)) {
@@ -1238,7 +1444,10 @@ impl<'a> Eval<'a, '_> {
                     }
                     _ => match self.named_pkg(&nm) {
                         Some(n) => Ok((Val::Pkg(self.named[n].1.clone()), k)),
-                        None => self.term(j, e, depth).map(|(v, k)| (Val::Int(v), k)),
+                        None => match self.named_buf(&nm) {
+                            Some(b) => Ok((Val::Buf(b), k)),
+                            None => self.term(j, e, depth).map(|(v, k)| (Val::Int(v), k)),
+                        },
                     },
                 }
             }
@@ -1332,14 +1541,46 @@ impl<'a> Eval<'a, '_> {
                     None => Err(Why::Index),
                 }
             }
-            // LAnd, LOr, LEqual, LGreater, LLess: true is Ones, false is Zero
-            0x90 | 0x91 | 0x93..=0x95 => {
+            // SizeOf (object)
+            0x87 => {
+                let (v, k) = self.obj(j + 1, e, depth + 1)?;
+                let len = match v {
+                    Val::Buf(b) => b.len(),
+                    Val::Str(s) => s.len(),
+                    Val::Pkg(p) => p.len(),
+                    Val::Int(_) => return Err(Why::Pkg),
+                };
+                Ok((len as u64, k))
+            }
+            // ToInteger (object, target)
+            0x99 => {
+                let (v, k) = self.obj(j + 1, e, depth + 1)?;
+                let n = match v {
+                    Val::Int(x) => x,
+                    Val::Buf(b) => b.iter().take(8).enumerate().fold(0u64, |acc, (idx, &byte)| acc | ((byte as u64) << (8 * idx))),
+                    Val::Str(_) | Val::Pkg(_) => return Err(Why::Pkg),
+                };
+                Ok((n, self.target(k, e, Val::Int(n), depth)?))
+            }
+            // LEqual: supports integers, Buffers (e.g. ToUUID in _DSM), and Strings; Packages still give Why::Pkg
+            0x93 => {
+                let (a, k) = self.obj(j + 1, e, depth + 1)?;
+                let (b, k) = self.obj(k, e, depth + 1)?;
+                let eq = match (a, b) {
+                    (Val::Int(x), Val::Int(y)) => x == y,
+                    (Val::Buf(x), Val::Buf(y)) => x == y,
+                    (Val::Str(x), Val::Str(y)) => x == y,
+                    _ => return Err(Why::Pkg),
+                };
+                Ok((if eq { u64::MAX } else { 0 }, k))
+            }
+            // LAnd, LOr, LGreater, LLess: true is Ones, false is Zero
+            0x90 | 0x91 | 0x94..=0x95 => {
                 let (a, k) = self.term(j + 1, e, depth + 1)?;
                 let (b, k) = self.term(k, e, depth + 1)?;
                 let r = match op {
                     0x90 => a != 0 && b != 0,
                     0x91 => a != 0 || b != 0,
-                    0x93 => a == b,
                     0x94 => a > b,
                     _ => a < b,
                 };
@@ -1466,6 +1707,62 @@ pub fn eval_int(w: &Walk, scope: &[[u8; 4]], body: &[u8], read: &mut FieldRead<'
     match eval_method(w, scope, body, read)? {
         Val::Int(v) => Ok(v),
         _ => Err(Why::Pkg),
+    }
+}
+
+/// ACPI HID-over-I2C `_DSM` UUID `3cdff6f7-4267-4555-ad05-b30a3d8938de` in Microsoft mixed-endian wire order.
+pub const HID_I2C_UUID: [u8; 16] = [
+    0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE,
+];
+
+/// Evaluate a `PNP0C50` device's `_DSM` (UUID `3cdff6f7-4267-4555-ad05-b30a3d8938de`, revision 1, function 1)
+/// strictly read-only: any OperationRegion write or SystemIO/SystemMemory/PCI_Config/EmbeddedControl hardware
+/// read fails safely without touching hardware. Returns the `u16` `HIDDescAddress`.
+pub fn eval_dsm_hid_reg(w: &Walk, d: &Dev) -> Result<u16, Why> {
+    let Some(body) = d.dsm.as_deref() else { return Err(Why::NoReturn) };
+    let mut scope = d.path.clone();
+    scope.push(*b"_DSM");
+    let mut no_hw = |_: usize, u: &Unit| Err(Why::NoController(u.name));
+    let mut ev = Eval {
+        w,
+        scope: &scope,
+        t: body,
+        read: &mut no_hw,
+        reads: 0,
+        locals: Default::default(),
+        args: [
+            Some(Val::Buf(HID_I2C_UUID.to_vec())),
+            Some(Val::Int(1)),
+            Some(Val::Int(1)),
+            Some(Val::Pkg(Vec::new())),
+            None,
+            None,
+            None,
+        ],
+        calls: 0,
+        named: Vec::new(),
+        loops: 0,
+        whiles: 0,
+        flow: Flow::Go,
+    };
+    match ev.list(0, body.len(), 0)?.ok_or(Why::NoReturn)? {
+        Val::Int(v) if v <= u16::MAX as u64 => Ok(v as u16),
+        _ => Err(Why::Pkg),
+    }
+}
+
+/// Extract `I2cCrs` from a device's constant `_CRS` buffer or read-only `_CRS` method (forbidding all hardware reads/writes).
+pub fn eval_i2c_crs(w: &Walk, d: &Dev) -> Option<I2cCrs> {
+    if let Some(buf) = &d.crs_buf {
+        return parse_i2c_crs(buf);
+    }
+    let body = d.crs_body.as_deref()?;
+    let mut scope = d.path.clone();
+    scope.push(*b"_CRS");
+    let mut no_hw = |_: usize, u: &Unit| Err(Why::NoController(u.name));
+    match eval_method(w, &scope, body, &mut no_hw) {
+        Ok(Val::Buf(buf)) => parse_i2c_crs(&buf),
+        _ => None,
     }
 }
 

@@ -2,9 +2,9 @@
 //!
 //! Most laptops (and many desktops) have an SD card slot. When it sits on PCI as a standard
 //! SD Host Controller (class 08:05, "SDHCI": Intel, O2 Micro/BayHub, Ricoh and many others),
-//! this driver reads and writes the card in it. Realtek's own PCIe card readers (rtsx,
-//! 10ec:52xx) are NOT SDHCI and are only named by `lssd`; USB card readers are already USB
-//! storage (xhci.rs).
+//! this driver reads and writes the card in it. Realtek RTS522A (`10ec:522a`) uses its own PCIe
+//! interface in `rtsx.rs`, while other unverified Realtek `10ec:52xx` models are named by `lssd`;
+//! USB card readers are already USB storage (xhci.rs).
 //!
 //! The SD Host Controller Simplified Specification (v3.00): software reset, the card powered
 //! at the highest voltage the slot offers, SD clock at <= 400 kHz for identification, then the
@@ -47,7 +47,6 @@
 //! and the owner types `claimdisk sd`. A card with a file system (a camera's or phone's card)
 //! is listed but never written; nor is a card whose write-protect switch is on.
 
-use crate::mmu;
 use core::arch::asm;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
@@ -123,6 +122,9 @@ const R_48_NOCHK: u16 = 0x02; // R3 (OCR): no CRC, no index
 const DATA_PRESENT: u16 = 1 << 5;
 
 static mut BASE: u64 = 0;
+/// The register BAR's physical address, for the listing (BASE holds the mmio::map pointer, which C2 step 2 moves
+/// to the MMIO slot; as the NIC step's review A).
+static mut BASE_PA: u64 = 0;
 static mut PCI_AT: (u8, u8, u8) = (0, 0, 0);
 static mut PCI_ID: u32 = 0;
 static mut SPEC: u16 = 0;
@@ -175,7 +177,8 @@ static mut WSTATS: (u64, u64, u64, u64) = (0, 0, 0, 0);
 static mut DMA: u8 = 0;
 /// DMA commands, blocks moved by them.
 static mut DSTATS: (u64, u64) = (0, 0);
-// --- DMA structures: 1:1-mapped kernel memory, so their addresses are physical (as ahci.rs) ---
+// --- DMA structures: statics in the kernel image; the controller is given their device addresses through
+// mem::dma_of and mem::dma_of_val (C2: identity until step 2, checked by phys_of), never their kernel addresses ---
 #[repr(C, align(4096))]
 struct DmaBuf([u8; RA_MAX * 512]);
 static mut DBUF: DmaBuf = DmaBuf([0; RA_MAX * 512]);
@@ -186,27 +189,27 @@ static mut DESC: Desc = Desc([0; 2]);
 
 fn r32(off: u64) -> u32 {
     // SAFETY: BASE is mapped uncached by init before any caller runs.
-    unsafe { read_volatile((BASE + off) as *const u32) }
+    unsafe { read_volatile((BASE + off) as *const u32) } // c2: an mmio::map address (virtual)
 }
 fn w32(off: u64, v: u32) {
     // SAFETY: as r32.
-    unsafe { write_volatile((BASE + off) as *mut u32, v) }
+    unsafe { write_volatile((BASE + off) as *mut u32, v) } // c2: an mmio::map address (virtual)
 }
 fn r16(off: u64) -> u16 {
     // SAFETY: as r32.
-    unsafe { read_volatile((BASE + off) as *const u16) }
+    unsafe { read_volatile((BASE + off) as *const u16) } // c2: an mmio::map address (virtual)
 }
 fn w16(off: u64, v: u16) {
     // SAFETY: as r32.
-    unsafe { write_volatile((BASE + off) as *mut u16, v) }
+    unsafe { write_volatile((BASE + off) as *mut u16, v) } // c2: an mmio::map address (virtual)
 }
 fn r8(off: u64) -> u8 {
     // SAFETY: as r32.
-    unsafe { read_volatile((BASE + off) as *const u8) }
+    unsafe { read_volatile((BASE + off) as *const u8) } // c2: an mmio::map address (virtual)
 }
 fn w8(off: u64, v: u8) {
     // SAFETY: as r32.
-    unsafe { write_volatile((BASE + off) as *mut u8, v) }
+    unsafe { write_volatile((BASE + off) as *mut u8, v) } // c2: an mmio::map address (virtual)
 }
 
 /// Poll `done` for up to `ms` milliseconds.
@@ -348,14 +351,17 @@ fn init_ctl(b: u8, d: u8, f: u8, id: u32) -> bool {
     if lo >> 1 & 3 == 2 && off < 0x24 {
         bar |= (cfg32(b, d, f, off + 4) as u64) << 32;
     }
-    if bar == 0 || !mmu::map_mmio(bar, 0x100, "sd-card") {
+    // the registers through the one door (C2): uncached, refused by name if the BAR overlaps RAM
+    let regs = if bar == 0 { None } else { crate::mmio::map(bar, 0x100, crate::mmio::Kind::Uncached, "sd-card") };
+    if regs.is_none() {
         crate::kprintln!("[sdhci] controller at {:02x}:{:02x}.{} has no usable register BAR", b, d, f);
         return false;
     }
     cfg_write32(b, d, f, 4, cfg32(b, d, f, 4) | 0x406); // memory decoding + bus mastering, INTx off (polled)
     // SAFETY: init runs once at boot, single core, before any reader.
     unsafe {
-        BASE = bar;
+        BASE = regs.map_or(0, |p| p as u64);
+        BASE_PA = bar;
         PCI_AT = (b, d, f);
         PCI_ID = id;
         SPEC = r16(VERSION) & 0xFF;
@@ -752,7 +758,7 @@ fn finish(sectors: u64, high: bool, rca: u32, wp_off: bool, name: [u8; 6]) {
     let read = block(0, &mut s0, false);
     let kind = if !read {
         0
-    } else if &s0[..8] == b"AFRIVFS1" {
+    } else if crate::vfs::is_ours(&s0) {
         1
     } else if s0.iter().all(|&x| x == 0) {
         2
@@ -771,7 +777,7 @@ fn finish(sectors: u64, high: bool, rca: u32, wp_off: bool, name: [u8; 6]) {
     if mmc.is_some() && kind == 3 {
         if let Some((a, l)) = crate::gpt::ours_emmc() {
             let mut p0 = [0u8; 512];
-            let ok = block(a, &mut p0, false) && &p0[..8] == b"AFRIVFS1";
+            let ok = block(a, &mut p0, false) && crate::vfs::is_ours(&p0);
             if ok {
                 // SAFETY: init, single core.
                 unsafe {
@@ -966,11 +972,13 @@ fn adma(index: u8, arg: u32, k: usize) -> bool {
     unsafe {
         let d = &mut (*addr_of_mut!(DESC)).0;
         d[0] = 0x0023 | ((k * 512) as u32) << 16; // valid (0), end (1), act = transfer (5:4 = 10)
-        d[1] = addr_of!(DBUF) as u64 as u32;
+        let data = crate::mem::dma_of(addr_of!(DBUF), k * 512); // the run's bytes (k * 512 <= 8 KiB)
+        d[1] = data as u32; // a 32-bit descriptor: dma_check kept DMA off unless DBUF ends below 4 GiB
     }
     // the descriptor and the data are in memory before the controller is told to fetch them
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    w32(ADMA_ADDR, addr_of!(DESC) as u64 as u32);
+    let table = crate::mem::dma_of_val(addr_of!(DESC));
+    w32(ADMA_ADDR, table as u32); // 32-bit: dma_check kept DMA off unless DESC ends below 4 GiB
     w32(ADMA_ADDR + 4, 0);
     w16(BLKSIZE, 512);
     w16(BLKCNT, k as u16);
@@ -1003,7 +1011,12 @@ fn dma_off(why: &str) {
 /// descriptors only, so DESC and DBUF must lie below 4 GiB. One boot line says which.
 fn dma_check(k: usize) {
     let (caps, spec) = (r32(CAPS), unsafe { SPEC });
-    let high = [addr_of!(DESC) as u64, addr_of!(DBUF) as u64 + (RA_MAX * 512) as u64 - 1].iter().any(|&a| a >> 32 != 0);
+    // the LAST byte each structure's device range reaches; a refusal reads as never reachable (DMA stays off)
+    fn last<T>(p: *const T) -> u64 {
+        let n = core::mem::size_of::<T>();
+        crate::mem::dma_check_of(p, n).map_or(u64::MAX, |a| a + n as u64 - 1)
+    }
+    let high = [last(addr_of!(DESC)), last(addr_of!(DBUF))].iter().any(|&a| a >> 32 != 0);
     let why = if spec < 1 || caps & 1 << 19 == 0 {
         "the slot has no ADMA2"
     } else if high {
@@ -1383,8 +1396,12 @@ pub fn release_part() -> bool {
 pub fn list() {
     // SAFETY: scalar reads of boot-time state.
     let (base, (b, d, f), id, spec, mhz, card, kind, used, rtsx) =
-        unsafe { (BASE, PCI_AT, PCI_ID, SPEC, BASE_MHZ, CARD, KIND, USED, RTSX) };
+        unsafe { (BASE_PA, PCI_AT, PCI_ID, SPEC, BASE_MHZ, CARD, KIND, USED, RTSX) };
     if base == 0 {
+        if crate::rtsx::has_controller() {
+            crate::rtsx::list();
+            return;
+        }
         match rtsx {
             Some((b, d, f, dev)) => crate::kprintln!(
                 "sd: no SDHCI card reader; the Realtek card reader at {:02x}:{:02x}.{} (10ec:{:04x}, RTS{:04x}) uses its own interface: not driven (a USB card reader works)",
@@ -1392,6 +1409,10 @@ pub fn list() {
             ),
             None => crate::kprintln!("sd: no SDHCI card reader on PCI (a USB card reader shows up as USB storage: lsusb)"),
         }
+        return;
+    }
+    if card.is_none() && crate::rtsx::card_present() {
+        crate::rtsx::list();
         return;
     }
     crate::kprintln!(

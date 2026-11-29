@@ -60,15 +60,14 @@ An older kernel (before `490de519`) on a disk with big files shows each big file
 `sync` writes the superblock without the flag, so the big files are then cut to 512 bytes on disk. Nothing past a
 slot is ever read.
 
-## Known limits (architect's notes, 11 Nov 2026; not fixed yet)
+## Known limits (architect's notes, 11 Nov 2026, with what has changed since)
 
 - **A cut-off save can mix old and new.** If a big file is rewritten and the save is cut off part way (power,
-  crash), the old metadata can be paired with part-new extension data. The VFS already has the same kind of torn
-  write inside one slot, so this is not new. The real fix (two copies of the metadata, or a checksum) belongs
-  with the future file system, not this format.
-- **Failed sector writes are not reported.** `sync` does not check the result of each sector write or read,
-  neither for the extension nor for sectors 0-48, so a failed write goes unnoticed. To do when the VFS gets error
-  reporting.
+  crash), the old metadata can be paired with part-new extension data. Since version 2 (A2, above) the checksum
+  makes such a file visible as damaged; it is still not undone. "Old or new, never in between" is format 3's
+  (`AFRIVFS2`, AFR-0011, `docs/spec/0011-afrifs.md`), which the kernel mounts since V3.
+- **Failed sector writes.** Since AFR-0011 V2 every disk driver keeps a write error until the next save ends, and
+  `sync` ends with `blk_flush`, which answers failed after any failed write, so a save that did not land says so.
 
 ## Tools
 

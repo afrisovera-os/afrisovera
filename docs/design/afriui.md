@@ -1306,6 +1306,50 @@ work (minimise, maximise, resize, snap) stays in logical pixels and needs no u()
 - **Still logical blocks at S above 1:** the bitmap cells (the Terminal, cell windows: item 3, Noto Sans Mono, next),
   the icons' 1-pixel steps, the woven rows and the wallpaper's gradient rows. Shots in the OS notes, `native_res/`.
 
+**Slice 2 plan (15 Nov, designer): the PC starts at its own pixels, the scale chosen from the panel.** Slice 1 is on
+master with blocks still the default. This slice makes native the default, with your EDID conditions.
+1. **Reading EDID, before the firmware is gone.** Next to the GOP in `pc/uefi.rs`, LocateProtocol for the firmware's
+   EDID: EFI_EDID_ACTIVE first (bd8c1056-9f36-44ec-92a8-a6337f817986), then EFI_EDID_DISCOVERED
+   (1c0c34f6-d380-41fa-a049-8ad06c1a66aa). Each is { SizeOfEdid: u32, Edid: *u8 }. The first 128 bytes (the base
+   block) are copied into a static before exit_boot_services; nothing past them is read, and a size under 128 means
+   none.
+2. **Parsing, untrusted** (a new `pc/edid.rs`, pure functions, no unsafe):
+   - the base block only counts when its 8-byte header is 00 FF FF FF FF FF FF 00 and its 128 bytes sum to 0
+     (mod 256);
+   - the physical size comes from the first detailed timing descriptor (bytes 66 to 68, in millimetres), else from
+     bytes 21 and 22 (centimetres); 0 means unknown;
+   - pixels an inch = the GOP's width in pixels over the width in inches; under 60 or over 400 means unknown;
+   - nothing else in the block is used (no names, no timings beyond the size).
+3. **Choosing S** (quarters, 1 to 2, then lowered by `set_native` until the desk keeps 640x480 logical pixels):
+   - with a size: S = pixels an inch over 96, to the nearest quarter (a 15.6 inch 1920x1080 panel is 141 ppi, so
+     1.5; a 14 inch one 157 ppi, 1.75);
+   - without one, the pixel rule: min(width / 960, height / 540) rounded down to a quarter (1920x1080 gives 2,
+     1366x768 and 1280x800 give 1.25).
+   - `screen ui auto` and the boot both use it; `screen ui 1|1.25|1.5|1.75|2` still override it, and `Nx-blocks`
+     still gives the old copy.
+4. **`screen info`** prints what was read and why S was chosen: "EDID from the active protocol, checksum good,
+   344x194 mm, 141 pixels an inch: scale 1.50", or the reason it fell back ("no EDID", "bad checksum", "size 0",
+   "300 pixels an inch is outside 60 to 400").
+5. **A host test** (fuzz-host, the edid target, and a fixed table): a good block; a bad checksum; a bad header; a
+   size of 0; sizes giving 59 and 401 pixels an inch; the block cut short; every byte flipped once. None reads past
+   128 bytes or panics, and each gives the S the rules say.
+6. **The suites:** every PC desk suite that reads "UI scale Nx" or a logical size moves in this commit, deliberately:
+   pc-desk, pc-desk1080, pc-desk768, pc-deskbig, pc-deskportrait, pc-deskmotion and the PC halves of the desk
+   suites. QEMU's std VGA may or may not hand OVMF an EDID; the first job prints `screen info` on each, so the suites
+   grade the path that is really taken, and a suite with `-device VGA,edid=on,xres=...` covers the EDID path.
+7. **Release numbers** (the performance engineer's release build, pc-perf-release): a full frame at 1920x1080 and
+   S = 2 under 16 ms; a partial frame (a title, a toast) at most 15% slower than the 2x-blocks one; the cold first
+   frame under 100 ms. If a budget is missed, auto stays on blocks for that size and the numbers come to you first.
+
+**Costs:** one 128-byte static, a small parser, two GUIDs. The ARM image does not move (PC files only), so no md5
+pair is needed beyond showing it.
+
+**Questions for the architect:**
+1. Native as the PC's default, S from EDID by 96 pixels an inch per S, else the pixel rule, as above.
+2. The pixel rule min(width / 960, height / 540), rounded down to a quarter, when there is no usable size.
+3. If the release numbers miss the 16 ms full frame at 1920x1080 and S = 2: auto keeps blocks at that size until
+   they are met, rather than shipping a slower default.
+
 **What it costs, measured before it ships:**
 - At 1920x1080 and S = 2 the desk draws four times the pixels it does today. Two things pay for it.
   - The copy to the screen becomes a plain 1:1 copy, where today every pixel is written four times. In QEMU that

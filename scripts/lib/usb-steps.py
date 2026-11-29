@@ -25,7 +25,7 @@ import socket
 import sys
 import time
 
-QCODE = {" ": "spc", "-": "minus", ".": "dot", ",": "comma", "/": "slash", "_": "minus"}
+QCODE = {" ": "spc", "-": "minus", ".": "dot", ",": "comma", "/": "slash", "_": "minus", ";": "semicolon"}
 
 
 def connect(port, deadline):
@@ -82,6 +82,7 @@ def main():
     for st in steps:
         kind, _, arg = st.partition(":")
         if kind == "type":
+            before_len = len(cap)
             for ch in arg + "\n":
                 code = "ret" if ch == "\n" else QCODE.get(ch, ch)
                 keys = [{"type": "qcode", "data": code}]
@@ -92,6 +93,10 @@ def main():
                 qmp("send-key", {"keys": keys, "hold-time": 40})
                 drain(0.15)
             drain(4)
+            if (arg == "gui" or arg.startswith("desk ")) and b"afrisovera> " not in cap[before_len:]:
+                end_sync = time.time() + 45
+                while time.time() < end_sync and b"afrisovera> " not in cap[before_len:]:
+                    drain(0.25)
         elif kind == "move":
             rx, ry = (int(v) for v in arg.split(","))
             while rx or ry:

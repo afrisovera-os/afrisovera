@@ -48,6 +48,50 @@ if [ -z "$FILES" ]; then
   exit 0
 fi
 
+# ---- Linux (22 Nov 2026, QEMU_ORPHAN_SPREAD_PLAN.md): the shim and pc-arch mint `linux-<pid>` files holding the
+# guest's own pid. An outstanding one after a suite is a guest that outlived its wrapper (a SIGKILL cannot be
+# forwarded). Same rules as Windows: the file's name and content must agree, the pid must still be a qemu-system-*
+# (a recycled pid is refused and dropped), TERM first and KILL only after 5 s. Windows' winpid files keep the path below.
+if ! command -v taskkill > /dev/null 2>&1 && [ -r /proc/self/cmdline ] && [ ! -e "/proc/$$/winpid" ]; then
+  KILLED=0; REFUSED=0; DROPPED=0; LEFT=0; KILLEDPIDS=""
+  for f in $FILES; do
+    base="$(basename "$f")"; body="$(tr -d '\r\n' < "$f" 2> /dev/null)"
+    case "$base" in
+      linux-*) pid="${base#linux-}" ;;
+      *) echo "REAPPIDS dropped '$base' (not a linux-<pid> file on a Linux host)"; rm -f "$f"; DROPPED=$((DROPPED + 1)); continue ;;
+    esac
+    if ! printf '%s' "$pid" | grep -q '^[0-9][0-9]*$' || [ "$pid" != "$body" ]; then
+      echo "REAPPIDS dropped malformed file '$base' (content='$body')"; rm -f "$f"; DROPPED=$((DROPPED + 1)); continue
+    fi
+    if [ ! -d "/proc/$pid" ]; then
+      echo "REAPPIDS pid $pid already gone"; rm -f "$f"; DROPPED=$((DROPPED + 1)); continue
+    fi
+    exe="$(readlink "/proc/$pid/exe" 2> /dev/null)"
+    case "${exe##*/}" in
+      qemu-system-*) ;;
+      *) echo "REAPPIDS REFUSED pid $pid: '${exe##*/}' is not a qemu-system-* (recycled pid); file dropped"
+         rm -f "$f"; REFUSED=$((REFUSED + 1)); continue ;;
+    esac
+    kill -TERM "$pid" 2> /dev/null && { echo "REAPPIDS killed pid $pid (${exe##*/}, TERM)"; KILLED=$((KILLED + 1)); KILLEDPIDS="$KILLEDPIDS $pid"; }
+    rm -f "$f"
+  done
+  i=0
+  while [ -n "$KILLEDPIDS" ] && [ $i -lt 50 ]; do
+    n=0; for pid in $KILLEDPIDS; do [ -d "/proc/$pid" ] && n=$((n + 1)); done
+    [ "$n" = 0 ] && break
+    sleep 0.1; i=$((i + 1))
+  done
+  for pid in $KILLEDPIDS; do   # lint-qemu-kill: ok (KILL only after TERM and a 5 s wait)
+    if [ -d "/proc/$pid" ]; then
+      kill -KILL "$pid" 2> /dev/null; sleep 0.2
+      [ -d "/proc/$pid" ] && { echo "REAPPIDS SURVIVOR pid $pid"; LEFT=$((LEFT + 1)); }
+    fi
+  done
+  echo "REAPPIDS dir=$DIR killed=$KILLED refused=$REFUSED dropped=$DROPPED survived=$LEFT (linux)"
+  [ "$LEFT" = 0 ] || exit 4
+  exit 0
+fi
+
 command -v taskkill >/dev/null 2>&1 || { echo "REAPPIDS: no taskkill on this host"; exit 3; }
 command -v tasklist >/dev/null 2>&1 || { echo "REAPPIDS: no tasklist on this host"; exit 3; }
 

@@ -44,8 +44,8 @@ pub trait Radio {
 pub const AUTH_TIMEOUT_MS: u64 = 300;
 pub const ASSOC_TIMEOUT_MS: u64 = 300;
 pub const TRIES: u8 = 3;
-/// No beacon from our AP for this long: the connection is lost.
-pub const BEACON_LOSS_MS: u64 = 4000;
+/// No beacon or authenticated AP data from our AP for this long: the connection is lost.
+pub const BEACON_LOSS_MS: u64 = 15_000;
 pub const SCAN_AGE_MS: u64 = 30_000;
 const RXQ: usize = 8;
 const ETH_MAX: usize = 1600;
@@ -492,6 +492,9 @@ impl Station {
         if r.is_err() {
             self.counters.rx_bad += 1;
             return None;
+        }
+        if self.phase == Phase::Connected && n_stack > 0 {
+            self.last_beacon_ms = now_ms;
         }
         for i in 0..n_stack {
             self.push_rx(&to_stack[i][..to_stack_len[i]]);

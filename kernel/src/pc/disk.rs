@@ -17,6 +17,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static READ_ONLY: AtomicBool = AtomicBool::new(false);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the disks are read only now (a U4 trial boot, from trial::at_boot).
+pub fn disk_read_only() -> bool {
+    READ_ONLY.load(Ordering::Relaxed)
+}
+
 pub fn set_read_only(on: bool) {
     READ_ONLY.store(on, Ordering::Relaxed);
 }
@@ -32,7 +37,13 @@ pub fn blk_present() -> bool {
         crate::kprintln!("[pc] trial: the data partition is read only until this version is kept; nothing is saved");
         return false;
     }
-    crate::virtio_core::blk_present() || crate::nvme::present() || crate::ahci::present() || crate::ide::present() || crate::xhci::msc_present() || crate::sdhci::present()
+    crate::virtio_core::blk_present()
+        || crate::nvme::present()
+        || crate::ahci::present()
+        || crate::ide::present()
+        || crate::xhci::msc_present()
+        || crate::sdhci::present()
+        || crate::rtsx::present()
 }
 
 pub fn blk_capacity() -> u64 {
@@ -48,8 +59,10 @@ pub fn blk_capacity() -> u64 {
         crate::sdhci::capacity()
     } else if crate::xhci::msc_present() {
         crate::xhci::msc_capacity()
-    } else {
+    } else if crate::sdhci::present() {
         crate::sdhci::capacity()
+    } else {
+        crate::rtsx::capacity()
     }
 }
 
@@ -66,8 +79,10 @@ pub fn read_sector(n: u64, out: &mut [u8; 512]) -> bool {
         crate::sdhci::read_sector(n, out)
     } else if crate::xhci::msc_present() {
         crate::xhci::msc_read(n, out)
-    } else {
+    } else if crate::sdhci::present() {
         crate::sdhci::read_sector(n, out)
+    } else {
+        crate::rtsx::read_sector(n, out)
     }
 }
 
@@ -88,8 +103,10 @@ pub fn write_sector(n: u64, data: &[u8; 512]) -> bool {
         crate::sdhci::write_sector(n, data)
     } else if crate::xhci::msc_present() {
         crate::xhci::msc_write(n, data)
-    } else {
+    } else if crate::sdhci::present() {
         crate::sdhci::write_sector(n, data)
+    } else {
+        crate::rtsx::write_sector(n, data)
     }
 }
 
@@ -120,9 +137,23 @@ pub fn blk_flush() -> bool {
         // SAFETY: scalar write, kernel context.
         unsafe { MSC_LAST = Some(r) };
         r != crate::xhci::MscSync::Failed
-    } else {
+    } else if crate::sdhci::present() {
         crate::sdhci::blk_flush()
+    } else {
+        crate::rtsx::blk_flush()
     }
+}
+
+/// The test rig's `vfs1-trial` (fw_cfg `opt/afrisovera/vfs1-trial`): mount the new file system read-only, as a U4
+/// trial boot will (AFR-0011 V3, the architect's point 3). A real PC has no fw_cfg: always false.
+pub fn vfs1_trial_test() -> bool {
+    crate::qemu::fw_cfg_file(b"opt/afrisovera/vfs1-trial")
+}
+
+/// The test rig's `vfs1-heapshort` (fw_cfg `opt/afrisovera/vfs1-heapshort`): the new file system's memory check sees
+/// only 1 MiB free, so its refusals can be tested. A real PC has no fw_cfg: always false.
+pub fn vfs1_heapshort_test() -> bool {
+    crate::qemu::fw_cfg_file(b"opt/afrisovera/vfs1-heapshort")
 }
 
 /// The test rig's `blkflush-hang` (fw_cfg `opt/afrisovera/blkflush-hang`): the next device flush gets no answer, so
@@ -164,7 +195,7 @@ pub fn blk_name() -> &'static str {
         "emmc"
     } else if crate::xhci::msc_present() {
         "usb"
-    } else if crate::sdhci::present() {
+    } else if crate::sdhci::present() || crate::rtsx::present() {
         "sd"
     } else {
         "none"
@@ -176,7 +207,7 @@ pub fn blk_selftest() -> bool {
     if crate::virtio_core::blk_present() {
         return crate::virtio_core::blk_selftest();
     }
-    if !crate::nvme::present() && !crate::ahci::present() && !crate::ide::present() && !crate::xhci::msc_present() && !crate::sdhci::present() {
+    if !crate::nvme::present() && !crate::ahci::present() && !crate::ide::present() && !crate::xhci::msc_present() && !crate::sdhci::present() && !crate::rtsx::present() {
         return false;
     }
     let (rd, wr, name): (fn(u64, &mut [u8; 512]) -> bool, fn(u64, &[u8; 512]) -> bool, &str) =
@@ -190,8 +221,10 @@ pub fn blk_selftest() -> bool {
             (crate::sdhci::read_sector, crate::sdhci::write_sector, "sdhci")
         } else if crate::xhci::msc_present() {
             (crate::xhci::msc_read, crate::xhci::msc_write, "usb-storage")
-        } else {
+        } else if crate::sdhci::present() {
             (crate::sdhci::read_sector, crate::sdhci::write_sector, "sdhci")
+        } else {
+            (crate::rtsx::read_sector, crate::rtsx::write_sector, "rtsx")
         };
     let sector = 100u64;
     let mut pat = [0u8; 512];

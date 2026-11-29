@@ -8,6 +8,8 @@ Usage: cell-keys.py <serial_port> <qmp_port> <shot dir> STEP ...
   ~SECS    wait SECS seconds, still reading the console
   :HEX     send these bytes raw, all at once (hex, e.g. :61 or :1c1c)
   @TEXT    wait (up to 60 s) until TEXT is in what the guest said since the last &CMD
+  +TEXT    wait (up to 60 s) until TEXT is in what the guest said since the last key sent (:HEX or %KEYS): for
+           a line the app prints again later, such as a page loaded a second time
   !NAME    save a screenshot of the screen as <shot dir>/NAME.png (QMP screendump)
   =        wait for the prompt that ends the last &CMD
   %KEYS    press keys on the machine's own keyboard through QMP send-key (e.g. %shift-pgup, %ret): PS/2 on the PC
@@ -144,6 +146,7 @@ def main():
     read()
 
     bg = None  # (cmd, start offset, time typed) of the last &CMD
+    keyed = 0  # the log's length when the last key was sent
     for step in sys.argv[4:]:
         if step.startswith("&"):
             cmd = step[1:]
@@ -155,7 +158,17 @@ def main():
             while time.time() < stop:
                 read()
         elif step.startswith(":"):
+            read()
+            keyed = len(log)
             ser.sendall(bytes.fromhex(step[1:]))
+        elif step.startswith("+"):
+            want = step[1:].encode()
+            t0 = time.time()
+            stop = t0 + 60
+            while time.time() < stop and want not in bytes(log[keyed:]):
+                read()
+            seen = want in bytes(log[keyed:])
+            notes.append("cell-keys: waited %.2f s for '%s' after the last key: %s" % (time.time() - t0, step[1:], "seen" if seen else "NOT SEEN"))
         elif step.startswith("@"):
             want = step[1:].encode()
             t0 = time.time()
@@ -172,6 +185,8 @@ def main():
                 notes.append("cell-keys: screenshot %s skipped (%s: %s)" % (step[1:], type(e).__name__, e))
         elif step.startswith("%"):
             keys = [{"type": "qcode", "data": k} for k in step[1:].split("-")]
+            read()
+            keyed = len(log)
             try:
                 notes.append("cell-keys: keys %s: %s" % (step[1:], qmp(qmp_port, {"execute": "send-key", "arguments": {"keys": keys}})))
             except Exception as e:

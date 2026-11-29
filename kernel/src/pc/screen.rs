@@ -99,6 +99,13 @@ pub fn attach(base: u64, w: usize, h: usize, stride: usize, bgr: bool) {
     place(MODE.load(Ordering::Relaxed));
     crate::canvas::setup(w.min(LINE_MAX), h, 0);
     ON.store(true, Ordering::Relaxed);
+    // native by default once the release budgets are met (afriui.md section 29, slice 2; the architect's Q3):
+    // until then auto keeps the blocks, and `screen info` says what native would choose
+    if AUTO_NATIVE {
+        if let Some(q) = auto_q() {
+            crate::canvas::set_native(q);
+        }
+    }
     let s = scale(w, h);
     crate::kprintln!("[pc] screen: the {}x{} console shown on the {}x{} GOP screen at {}x", W, H, w, h, s);
     crate::kprintln!(
@@ -115,6 +122,154 @@ pub fn pointer_area() -> (i32, i32) {
     } else {
         (W as i32, H as i32)
     }
+}
+
+/// Auto picks the native scale (true) or keeps the blocks (false). False until the release budgets are met (the
+/// architect's Q3, 15 Nov: a full frame at 1920x1080 and S = 2 under 16 ms, a partial frame at most 15% slower than
+/// the blocks); slice 2's first release run gave 60 ms and 8.0 ms against 2x-blocks' 19 + 24 ms and 3.2 ms in QEMU.
+const AUTO_NATIVE: bool = false;
+
+/// The EDID base block the firmware gave (main.rs, before exit_boot_services), and where from: 0 none, 1 the active
+/// protocol, 2 the discovered one.
+static mut EDID: [u8; 128] = [0; 128];
+static EDID_SRC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Keep the panel's EDID for `auto_q` and `screen info` (boot, single core, before the screen attaches).
+pub fn set_edid(b: &[u8; 128], src: u8) {
+    // SAFETY: boot, single core, before anything reads it.
+    unsafe { *core::ptr::addr_of_mut!(EDID) = *b };
+    EDID_SRC.store(src, Ordering::Relaxed);
+}
+
+/// What the panel's EDID says (none when the firmware gave none).
+fn edid_now() -> crate::edid::Edid {
+    if EDID_SRC.load(Ordering::Relaxed) == 0 {
+        return crate::edid::Edid::None;
+    }
+    // SAFETY: written once at boot, read only afterwards.
+    crate::edid::parse(unsafe { &*core::ptr::addr_of!(EDID) })
+}
+
+/// The scale auto chooses (quarters), or None to keep the blocks: a screen bigger than the canvas holds (2560x1440
+/// waits for the canvas to grow, the performance engineer's item) stays on blocks.
+fn auto_q() -> Option<usize> {
+    // SAFETY: GOP is set at attach; scalar reads.
+    let g = unsafe { GOP };
+    let (w, h) = (g.w.min(LINE_MAX), g.h);
+    if w > crate::canvas::MAX_W || h > crate::canvas::MAX_H {
+        return None;
+    }
+    Some(crate::edid::choose(w as u32, h as u32, edid_now()).0 as usize)
+}
+
+/// `screen info`'s scale line: what the panel said and why the scale is what auto chooses.
+fn info_scale() {
+    use crate::edid::{Edid, Why};
+    // SAFETY: GOP is set at attach; scalar reads.
+    let g = unsafe { GOP };
+    let (w, h) = (g.w.min(LINE_MAX) as u32, g.h as u32);
+    let e = edid_now();
+    let from = match EDID_SRC.load(Ordering::Relaxed) {
+        1 => "the active protocol",
+        2 => "the discovered protocol",
+        _ => "none",
+    };
+    let said = match e {
+        Edid::None => "no EDID",
+        Edid::BadHeader => "a bad header",
+        Edid::BadSum => "a bad checksum",
+        Edid::NoSize => "checksum good, no size",
+        Edid::Size(_, _) => "checksum good",
+    };
+    let (q, why) = crate::edid::choose(w, h, e);
+    let mut size = [0u8; 24];
+    let size = match e {
+        Edid::Size(mw, mh) => crate::fmtbuf::render_lossy(&mut size, format_args!(", {}x{} mm", mw, mh)).0,
+        _ => "",
+    };
+    let mut because = [0u8; 80];
+    let because = match why {
+        Why::Ppi(p) => crate::fmtbuf::render_lossy(&mut because, format_args!("{} pixels an inch", p)).0,
+        Why::Rule(0) => "the pixel rule (no size)",
+        Why::Rule(p) => crate::fmtbuf::render_lossy(&mut because, format_args!("the pixel rule ({} pixels an inch is outside 60 to 400)", p)).0,
+    };
+    let blocks = auto_q().is_none();
+    crate::kprintln!(
+        "screen: EDID from {}: {}{}; auto: {}",
+        from,
+        said,
+        size,
+        if blocks {
+            "blocks (the screen is bigger than the canvas)"
+        } else if AUTO_NATIVE {
+            "native"
+        } else {
+            "blocks until the release budgets are met (screen ui 1 to 2 chooses native)"
+        }
+    );
+    crate::kprintln!("screen: native would be scale {}.{:02}, from {}", q / 4, q % 4 * 25, because);
+}
+
+/// Apply a `screen ui` choice ("auto", "1" to "2" in quarters, "Nx-blocks"); false for anything else.
+fn apply_ui(arg: &str) -> bool {
+    let native = match arg {
+        "1" => Some(4),
+        "1.25" => Some(5),
+        "1.5" => Some(6),
+        "1.75" => Some(7),
+        "2" => Some(8),
+        "auto" => match auto_q() {
+            Some(q) if AUTO_NATIVE => Some(q),
+            _ => {
+                crate::canvas::set_scale(0);
+                return true;
+            }
+        },
+        _ => None,
+    };
+    if let Some(q) = native {
+        crate::canvas::set_native(q);
+        return true;
+    }
+    match arg {
+        "2x-blocks" | "3x-blocks" | "4x-blocks" => {
+            crate::canvas::set_scale((arg.as_bytes()[0] - b'0') as usize);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// At boot, once afrisovera.conf is read: the person's own `screen ui` choice wins over auto (the architect).
+pub fn apply_saved_ui() {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(v) = crate::config::ui() {
+        if apply_ui(v) {
+            crate::kprintln!("[pc] screen: the saved choice, screen ui {}", v);
+        }
+    } else if let Some(v) = crate::config::ui_damaged() {
+        crate::kprintln!("[pc] screen: the saved ui={} is not a scale, so auto", v);
+    }
+}
+
+/// `screen ui`, `screen ui 1|1.25|1.5|1.75|2|Nx-blocks|auto`: the desktop's scale (sections 13 and 29 of afriui.md).
+/// A choice is kept in afrisovera.conf (`auto` removes it).
+
+/// The desk's input profile changed (desk.rs `set_touch`): an upright screen gets, or leaves, its narrow floor.
+pub fn touch_changed(on: bool) {
+    if !ON.load(Ordering::Relaxed) || !crate::canvas::set_narrow(on) {
+        return;
+    }
+    crate::desk::relayout();
+    clear(FRAME);
+    FULL.store(true, Ordering::Relaxed);
+    mark();
+    crate::kprintln!(
+        "[pc] screen: the desktop at {}x{} logical pixels, UI scale {}x ({} profile)",
+        crate::canvas::logical_w(), crate::canvas::logical_h(), crate::canvas::scale(), if on { "touch" } else { "pointer" }
+    );
 }
 
 /// `screen ui`, `screen ui 1..4|auto`: the desktop's UI scale (section 13 of afriui.md).
@@ -152,8 +307,12 @@ fn ui_command(arg: &str) {
             return;
         }
     };
-    if let Some(q) = native {
-        crate::canvas::set_native(q);
+    let _ = s;
+    apply_ui(arg);
+    if let Err(why) = crate::config::set_ui(if arg == "auto" { None } else { Some(arg) }) {
+        crate::kprintln!("screen: the choice is used but not kept: {}", why);
+    }
+    if crate::canvas::q() != 4 || native.is_some() {
         crate::desk::relayout();
         clear(FRAME);
         FULL.store(true, Ordering::Relaxed);
@@ -161,7 +320,6 @@ fn ui_command(arg: &str) {
         ui_native_line("now ");
         return;
     }
-    crate::canvas::set_scale(s);
     crate::desk::relayout();
     clear(FRAME);
     FULL.store(true, Ordering::Relaxed); // the whole desktop, at its new size
@@ -232,6 +390,10 @@ pub fn command(arg: &str) {
         "" => {
             info();
             crate::kprintln!("screen: modes: whole (sharp, whole-number scale), fit (full height, 4:3 kept), fill (whole screen, stretched); type: screen fit");
+            return;
+        }
+        "info" => {
+            info();
             return;
         }
         "whole" => WHOLE,
@@ -549,6 +711,9 @@ unsafe fn present_canvas(g: Gop) {
 /// SAFETY: as `present_canvas`; (ox, oy, vw, s, cw) as it worked them out.
 unsafe fn copy_rows(g: Gop, (ox, oy, vw, s, cw): (usize, usize, usize, usize, usize), y0: usize, y1: usize) {
     let src = crate::canvas::pixels();
+    if !crate::canvas::ready() {
+        return;
+    }
     let dst = g.base as *mut u32;
     for y in y0..y1 {
         let row = src.add(y * cw);
@@ -620,6 +785,9 @@ pub fn info() {
         );
     }
     wc_line();
+    if ON.load(Ordering::Relaxed) {
+        info_scale(); // afriui.md section 29, slice 2: what the panel said, and the scale auto chooses
+    }
 }
 
 /// `screen` and `screen wc on|off`: how the screen's pages are cached (PAT write-combining).

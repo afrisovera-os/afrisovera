@@ -1,0 +1,9 @@
+# userland/afri-mail-proto: #![no_std] #![forbid(unsafe_code)] SMTP, IMAP4rev1, RFC 5322 + RFC 8463 DKIM,
+# and BIND/afri-dns zone snippet generator (0 external crates, AfriHost SC-8c / AFR-0001 7.9).
+[package]
+name = "afri-mail-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]

@@ -1,0 +1,9 @@
+# AfriDrive SC-8b bounded WebDAV/REST and expiring capability share-token protocol crate.
+# Zero external dependencies; #![no_std] and #![forbid(unsafe_code)].
+[package]
+name = "afri-drive-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]

@@ -1,0 +1,13 @@
+# afri-dns-proto: allocation-free, #![forbid(unsafe_code)] authoritative-only RFC 1035 DNS parser,
+# zone parser, and packet responder for ring-3 userland/afri-dns (AfriHost SC-8a, AFR-0001 7.9).
+# Standalone [workspace] with zero crates.io dependencies.
+[package]
+name = "afri-dns-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Strict #![no_std] #![forbid(unsafe_code)] authoritative-only RFC 1035 DNS parser and responder."
+
+[dependencies]
+
+[workspace]

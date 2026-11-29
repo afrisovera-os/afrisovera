@@ -22,13 +22,14 @@ pub const AT_EGID: u64 = 14;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
 
-/// What the program's own image says (from afri-elf's Image).
+/// What the program's own image says (from afri-elf's Image, plus AT_BASE when an interpreter is loaded).
 #[derive(Clone, Copy, Debug)]
 pub struct Aux {
     pub phdr: u64,
     pub phent: u64,
     pub phnum: u64,
     pub entry: u64,
+    pub base: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub fn build(buf: &mut [u8], top: u64, args: &[&[u8]], env: &[&[u8]], aux: &Aux,
         (AT_PHENT, aux.phent),
         (AT_PHNUM, aux.phnum),
         (AT_PAGESZ, 4096),
-        (AT_BASE, 0), // no interpreter
+        (AT_BASE, aux.base),
         (AT_FLAGS, 0),
         (AT_ENTRY, aux.entry),
         (AT_UID, 0),
@@ -117,7 +118,7 @@ mod tests {
     use super::*;
 
     const TOP: u64 = 0x100_8000_0000;
-    const AUX: Aux = Aux { phdr: 0x100_0040_0040, phent: 56, phnum: 6, entry: 0x100_0040_1010 };
+    const AUX: Aux = Aux { phdr: 0x100_0040_0040, phent: 56, phnum: 6, entry: 0x100_0040_1010, base: 0 };
 
     fn rd(buf: &[u8], addr: u64) -> u64 {
         let i = (addr - (TOP - buf.len() as u64)) as usize;
@@ -155,11 +156,28 @@ mod tests {
         assert!(seen.contains(&(AT_PHDR, AUX.phdr)));
         assert!(seen.contains(&(AT_PHNUM, 6)));
         assert!(seen.contains(&(AT_PAGESZ, 4096)));
+        assert!(seen.contains(&(AT_BASE, 0)));
         assert!(seen.contains(&(AT_ENTRY, AUX.entry)));
         let r = seen.iter().find(|p| p.0 == AT_RANDOM).unwrap().1;
         let i = (r - (TOP - buf.len() as u64)) as usize;
         assert_eq!(&buf[i..i + 16], &rnd);
         assert!(v <= r, "the block lies below the random bytes and the strings");
+
+        let dyn_aux = Aux { base: 0x100_2000_0000, ..AUX };
+        let sp2 = build(&mut buf, TOP, &[&b"dyn"[..]], &[], &dyn_aux, &rnd).unwrap();
+        let mut v2 = sp2 + 32;
+        let mut base_seen = None;
+        loop {
+            let (t, val) = (rd(&buf, v2), rd(&buf, v2 + 8));
+            if t == AT_BASE {
+                base_seen = Some(val);
+            }
+            v2 += 16;
+            if t == AT_NULL {
+                break;
+            }
+        }
+        assert_eq!(base_seen, Some(0x100_2000_0000));
     }
 
     #[test]

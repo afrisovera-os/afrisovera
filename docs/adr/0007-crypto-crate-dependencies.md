@@ -56,6 +56,61 @@ Point 1 gains a second place: the PC kernel's Wi-Fi.
   `wifi selftest` runs them in the kernel; Wi-Fi makes no key in a boot where they have not passed.
 - **Not in this row:** `p256` for WPA3-SAE comes with its own plan (W9).
 
+## Amendment: Ring-3 TLS 1.3 in AfriHost (28 Nov 2026, Wave 13 W13-3 SC-8b)
+
+Ring-3 server TLS 1.3 termination in `userland/afri-httpd` (`src/tls_srv.rs`) reuses ONLY crates already vendored in
+`vendor/` from `userland/dira/Cargo.lock` (`0` new crates added to `vendor/`):
+- **Crates (exact pins, `default-features = false`):** `rustls` `=0.23.46`, `rustls-pki-types` `=1.16.0`, `aes-gcm`
+  `=0.10.3`, `chacha20poly1305` `=0.10.1`, `hmac` `=0.12.1`, `sha2` `=0.10.9`, `x25519-dalek` `=2.0.1` (`zeroize`),
+  `ed25519-dalek` `=2.1.1`, `p256` `=0.13.2` (`ecdsa`, `sha256`), `aead` `=0.5.2`, `rand_core` `=0.6.4`, and
+  `zeroize` `=1.9.1`.
+- **No `rsa` crate:** `userland/afri-httpd` omits `rsa` completely so `RUSTSEC-2023-0071` is unreachable; server TLS 1.3
+  signing uses `Ed25519` and `ECDSA P-256` only, with private key bytes wiped via `zeroize` on reload or exit.
+- **TLS 1.3 only, kernel entropy and clock only:** no TLS 1.2 support; randomness exclusively from `SYS_RANDOM_FILL`
+  (`77`, fail-closed) and time exclusively from `SYS_TIME_NOW` (`78`, fail-closed if unset).
+- **Confinement & build hygiene:** `scripts/mesh-crypto-test.sh` confines raw crypto crates strictly to
+  `userland/dira/src/tls.rs` and `userland/afri-httpd/src/tls_srv.rs` (keeping `afri-httpd-proto`, `afri-drive-proto`,
+  and all other userland crates crate-free). `scripts/build-afrihost.sh` builds with `--cfg aes_force_soft`,
+  `--cfg polyval_force_soft`, `--cfg poly1305_force_soft`, `--cfg chacha20_force_soft`, and
+  `--cfg curve25519_dalek_backend="serial"`, and `.github/workflows/audit.yml` runs `cargo audit` and
+  `cargo vendor --locked` over `userland/afri-httpd/Cargo.lock`.
+
+## Amendment: Ring-3 AfriRelay Mesh Confinement (28 Nov 2026, Wave 13D W13-4 AFR-0012)
+
+Point 1 is extended from `kernel/src/mesh/` to ring-3 `userland/afri-relay` for `AFR-0012` `Noise KK` CGNAT-proof
+domain tunnel termination and outbound connector mode:
+- **Reuses existing path crates only (`0` new `vendor/` crates):** `userland/afri-relay` depends on `mesh-noise`,
+  `mesh-crypto`, `afri-sni-proto` (`#![forbid(unsafe_code)]`, `0` external crates), and `zeroize = "=1.9.1"`, sharing the
+  exact `=2.0.1` / `=0.10.1` / `=1.9.1` pins already in the root `Cargo.lock`.
+- **Kernel DRBG only & key hygiene:** `userland/afri-relay` uses zero crate RNG, sourcing static/ephemeral X25519 keys
+  exclusively from `SYS_RANDOM_FILL` (`77`, failing closed on `E_NOSOURCE`), zeroing session and ephemeral secrets on
+  tunnel close or exit, and holding zero TLS leaf private keys.
+- **Confinement & audit:** `scripts/mesh-crypto-test.sh` confines `mesh-noise` and `mesh-crypto` imports strictly to
+  `kernel/src/mesh/` and `userland/afri-relay/` (plus `fuzz-host/`). `scripts/build-afrihost.sh` builds `afri-relay`
+  with the same soft-crypto `RUSTFLAGS` inside `/tmp/afrihost-canon`, and `.github/workflows/audit.yml` checks
+  `userland/afri-relay/Cargo.lock` with `cargo audit` and `cargo vendor --locked`.
+
+## Amendment: Ring-3 AfriMail Sovereign Mail TLS 1.3 & Ed25519 DKIM (28 Nov 2026, Wave 14B W14-1 SC-8c)
+
+Ring-3 SMTP/STARTTLS/SMTPS/IMAPS TLS 1.3 termination, RFC 8463 `ed25519-sha256` DKIM signing and verification, and
+constant-time salted HMAC-SHA256 mailbox password verification in `userland/afri-mail` reuse ONLY crates already
+vendored in `vendor/` from `userland/dira/Cargo.lock` and `userland/afri-httpd/Cargo.lock` (`0` new `vendor/` crates):
+- **Crates (exact pins, `default-features = false`):** `rustls` `=0.23.46`, `rustls-pki-types` `=1.16.0`, `aes-gcm`
+  `=0.10.3`, `chacha20poly1305` `=0.10.1`, `hmac` `=0.12.1`, `sha2` `=0.10.9`, `x25519-dalek` `=2.0.1` (`zeroize`),
+  `ed25519-dalek` `=2.1.1`, `p256` `=0.13.2` (`ecdsa`, `sha256`), `aead` `=0.5.2`, `rand_core` `=0.6.4`, and
+  `zeroize` `=1.9.1`.
+- **Zero `rsa` crate:** `userland/afri-mail` omits `rsa` completely so `RUSTSEC-2023-0071` remains unreachable. TLS 1.3
+  leaf signing uses `Ed25519` or `ECDSA P-256` only, and DKIM exclusively supports RFC 8463 `ed25519-sha256` with
+  `VerifyingKey::verify_strict`.
+- **Confinement, entropy, & audit:** `scripts/mesh-crypto-test.sh` and `scripts/wifi-crypto-test.sh` confine raw crypto
+  crate imports in `userland/afri-mail` strictly to `userland/afri-mail/src/tls_srv.rs`, `userland/afri-mail/src/dkim.rs`,
+  and `userland/afri-mail/src/auth.rs`, keeping `userland/afri-mail-proto` 100% external-crate-free. Randomness comes
+  exclusively from `SYS_RANDOM_FILL` (`77`, fail-closed) and UTC time from `SYS_TIME_NOW` (`78`, fail-closed when unset).
+  `scripts/build-afrihost.sh` builds `afri-mail` inside `/tmp/afrihost-canon` with all five soft-crypto cfgs, and
+  `.github/workflows/audit.yml` runs `cargo audit` and `cargo vendor --locked` over `userland/afri-mail/Cargo.lock`.
+  Local path-only `afri-mail-proto` `0.0.1` entries in the host fuzz lockfiles add zero
+  external crates (`0` crates.io sources).
+
 ## Consequences
 
 - The kernel's crypto rests on reviewed code, and the parts that are ours stay small enough to read.

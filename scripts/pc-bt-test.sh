@@ -17,7 +17,7 @@
 #      ROM; a scan still works afterwards.
 #   D. build 4: the file's sha256 is wrong: refused before anything is sent, ROM.
 # No full BD_ADDR anywhere. The controller's Manufacturer Mode exits are read from QEMU's stderr.
-#   scripts/pc-bt-test.sh              # grader selftest, then the four boots
+#   scripts/pc-bt-test.sh              # grader selftest, then the boots (A to F)
 #   scripts/pc-bt-test.sh --selftest   # grader selftest only
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -126,12 +126,26 @@ gradeE() { # gradeE <serial> <qemu stderr>: noint=on, so bt's table matches E0/0
     _f() { echo "  FAIL: $*"; fail=1; }
     S="$(clean "$1")"
     has() { grep -aqE "$1" <<< "$S"; }
-    has '^  usb 46f4:af02 wireless \(Bluetooth\): class: bt covers it \(Bluetooth HCI\), not in use: .+$' ||
+    has '^  usb 46f4:af02 wireless \(Bluetooth\): class: covered by bt.s table \(Bluetooth HCI\), but no driver took it: .+$' ||
         _f "E: hwscan did not give the refused controller a class verdict for bt (USB match tables slice 1)"
     has '^  usb 46f4:af02 .*: missing' && _f "E: the refused controller reads missing, not class"
     has '^\[xhci\] bound: 46f4:af02 ' && _f "E: a driver took the controller that has no event endpoint"
     has '^\[xhci\] port [0-9]+: Bluetooth controller' && _f "E: the Bluetooth driver took a controller with no event endpoint"
     grep -aqE 'KERNEL PANIC|^\[pc\] (EXCEPTION|PANIC)' <<< "$S" && _f "E: the kernel panicked"
+    return "$fail"
+}
+
+gradeF() { # gradeF <serial> <qemu stderr>: lead=hid, a plain HID interface before the refused controller's (slice 2)
+    local fail=0 S
+    _f() { echo "  FAIL: $*"; fail=1; }
+    S="$(clean "$1")"
+    has() { grep -aqE "$1" <<< "$S"; }
+    has '^  usb 46f4:af02 .*: class: covered by bt.s table \(Bluetooth HCI\), but no driver took it: .+$' ||
+        _f "F: the class verdict did not come from the second interface (bt), as slice 2's every-interface verdict wants"
+    has '^  usb 46f4:af02 .*: class: covered by usb-tablet.s table' && _f "F: the verdict took the HID fallback although bt's table covers an interface"
+    has '^  usb 46f4:af02 .*: missing' && _f "F: the device reads missing, not class"
+    has '^\[xhci\] bound: 46f4:af02 ' && _f "F: a driver took the device (neither the tablet nor bt may)"
+    grep -aqE 'KERNEL PANIC|^\[pc\] (EXCEPTION|PANIC)' <<< "$S" && _f "F: the kernel panicked"
     return "$fail"
 }
 
@@ -185,7 +199,10 @@ bt: firmware: ROM (the patch was not applied)"
 
 GE="[xhci] port 5: device 46f4:af02 (wireless (Bluetooth)) is not one this driver uses
 afrisovera> hwscan
-  usb 46f4:af02 wireless (Bluetooth): class: bt covers it (Bluetooth HCI), not in use: the driver's own check refused it (the boot log says why)"
+  usb 46f4:af02 wireless (Bluetooth): class: covered by bt's table (Bluetooth HCI), but no driver took it: the driver's own check refused it (the boot log says why)"
+GF="[xhci] port 5: device 46f4:af02 (wireless (Bluetooth)) is not one this driver uses
+afrisovera> hwscan
+  usb 46f4:af02 wireless (Bluetooth): class: covered by bt's table (Bluetooth HCI), but no driver took it: the driver's own check refused it (the boot log says why)"
 
 selftest() {
     local D pass=0 bad=0
@@ -220,12 +237,16 @@ selftest() {
     arm panic red gradeD "$(printf '%s\n[pc] PANIC: x' "$GD")" ""
     arm D-no-bound red gradeD "$(printf '%s\n' "$GD" | grep -v 'bound:')" ""
     arm E-green green gradeE "$GE" ""
-    arm E-missing red gradeE "$(printf '%s\n' "$GE" | sed 's/: class: bt covers it (Bluetooth HCI), not in use: .*/: missing: no driver in AfriSovera yet/')" ""
+    arm E-missing red gradeE "$(printf '%s\n' "$GE" | sed 's/: class: covered by bt.s table (Bluetooth HCI), but no driver took it: .*/: missing: no driver in AfriSovera yet/')" ""
     arm E-taken red gradeE "$(printf '%s\n[xhci] bound: 46f4:af02 bt' "$GE")" ""
+    arm F-green green gradeF "$GF" ""
+    arm F-first-interface red gradeF "$(printf '%s\n' "$GF" | sed 's/class: covered by bt.s table (Bluetooth HCI)/class: covered by usb-tablet.s table (HID absolute pointer (touchscreen, tablet))/')" ""
+    arm F-taken red gradeF "$(printf '%s\n[xhci] bound: 46f4:af02 usb-tablet' "$GF")" ""
+    arm F-missing red gradeF "$(printf '%s\n' "$GF" | sed 's/: class: covered by bt.s table (Bluetooth HCI), but no driver took it: .*/: missing: no driver in AfriSovera yet/')" ""
     arm empty red gradeA ""
     rm -rf "$D"
     echo "  grader selftest: $pass ok / $bad FAIL"
-    [ "$bad" -eq 0 ] && [ "$pass" -eq 24 ]
+    [ "$bad" -eq 0 ] && [ "$pass" -eq 28 ]
 }
 
 echo "== PC Bluetooth slice 1 (HCI over USB, Intel legacy, scan) =="
@@ -276,6 +297,7 @@ boot B "fw=1" gradeB -- "bt" "bt scan 2"
 boot C "fw=2,mute=on" gradeC -- "bt" "bt scan 2"
 boot D "fw=4" gradeD -- "bt"
 boot E "noint=on" gradeE -- "hwscan"
+boot F "lead=hid" gradeF -- "hwscan"
 
 if [ "$fail" -eq 0 ]; then
     rm -rf "$W"

@@ -37,9 +37,11 @@ const KSTACK_SIZE: usize = heap::STACK_SIZE;
 const FRAME_SLOTS: usize = 12; // callee-saved slots forged for cpu_switch
 
 /// Why a spawn was refused. A heap refusal arrives already named by `heap::alloc_stack`;
-/// this is the other ceiling `spawn` can hit — the frame allocator, out of physical
-/// frames for the process's private L1/L2 tables. Both used to be panics.
+/// this is the other ceiling `spawn` can hit: the frame allocator out of physical frames
+/// for the process's private L1/L2 tables, or insufficient Normal DRAM at boot for `USER_MEM`.
 const BOUND_FRAMES: &str = "no free frame for the process page tables (see `frame`)";
+const BOUND_USER_MEM: &str =
+    "not enough Normal DRAM to reserve the 24 MiB EL0 user memory regions";
 
 // --- Syscall numbers (passed in x8) ------------------------------------------
 const SYS_DEBUG: u64 = 0;
@@ -100,9 +102,13 @@ const SYS_TCP_SEND: u64 = 73; // (conn h, ptr, len <= 512) -> bytes sent
 const SYS_TCP_RECV: u64 = 74; // (conn h, ptr, cap, timeout_ms) -> bytes received; 0 = the peer closed
 const SYS_TCP_CLOSE: u64 = 75; // (conn h, how: bit 0 = reset at once) -> 0
 const SYS_DNS_A: u64 = 76; // (net h, name ptr, name len, timeout_ms) -> the IPv4 address, big-endian
+const SYS_RANDOM_FILL: u64 = 77; // (random h, ptr, len 1..=256) -> 0; the DRBG's secret output, or E_NOSOURCE
+const SYS_TIME_NOW: u64 = 78; // (time h, ptr to 16 bytes) -> 0; UTC seconds, nanoseconds, flags (bit 0: unset)
 const E_TOOBIG: i64 = -9;
 const E_CANCELED: i64 = -10;
 const E_NOROUTE: i64 = -11;
+/// No healthy strong entropy source (call 77 fails closed).
+const E_NOSOURCE: i64 = -12;
 fn err(e: i64) -> u64 {
     e as u64
 }
@@ -117,6 +123,11 @@ pub const MAP_HI: u64 = MAP_LO + (64 << 20); // 64 MiB, as on the PC
 const VMO_PROC_PAGES: u32 = (32 << 20) / 4096;
 const VMO_ALL_PAGES: usize = (128 << 20) / 4096;
 static VMO_RESERVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Pages every process's memory objects have reserved (AFR-0011 V3: the file system's heap check counts them as
+/// spoken for).
+pub fn vmo_reserved_pages() -> usize {
+    VMO_RESERVED.load(core::sync::atomic::Ordering::Relaxed)
+}
 /// Frames the map area holds now (object pages and their L2/L3 tables), for the frames check: 0 when no process
 /// has an object mapped.
 static VMO_FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -205,24 +216,73 @@ fn user_device_page(pa: u64) -> u64 {
     (pa & !0xFFF) | paging::AF | AP_EL0_RW | PXN | UXN | 0b11
 }
 
-// --- Physical backing for user code/stack (2 MiB-aligned, in .bss) -----------
+// --- Physical backing for user code/stack (2 MiB-aligned, carved at boot outside .bss) ---
 // One slot per process index (slot 0 = idle, unused). Indexing by process id
-// keeps each process's memory distinct — sizing to N_PROC (not N_USER) is what
-// makes that indexing in-bounds.
-#[derive(Clone, Copy)]
-#[repr(C, align(0x200000))]
-struct Region2M([u8; TWO_MIB]);
-const ZERO_REGION: Region2M = Region2M([0; TWO_MIB]);
-/// Both arrays in ONE 2 MiB-aligned static, code then stack, back to back (each is a whole number of 2 MiB
-/// regions, so `repr(C)` puts no padding between them). As two statics, the linker could place a small static
-/// between them, and the second array then moved up to the next 2 MiB: +2 MiB of .bss and of RAM for padding
-/// (S5c's WAIT_CANCELED did that, 22 Nov 2026; architect's ARM .bss verdict).
-#[repr(C)]
-struct UserMem {
-    code: [Region2M; N_PROC],
-    stack: [Region2M; N_PROC],
+// keeps each process's memory distinct: sizing to N_PROC (not N_USER) is what
+// makes that indexing in-bounds. Total: 6 * 2 MiB code + 6 * 2 MiB stack = 24 MiB.
+const USER_REGION_BYTES: usize = N_PROC * TWO_MIB;
+static USER_CODE_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static USER_STACK_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Carve `2 * N_PROC * 2 MiB` (24 MiB) of `2 MiB`-aligned physical DRAM outside the
+/// kernel image at boot for EL0 process code and stack blocks, returning the first
+/// physical address after the reservation for `frame::init`.
+///
+/// Both `code` and `stack` start on exact `2 MiB` (`0x20_0000`) boundaries within Normal
+/// identity-mapped RAM (`<= ram_end.min(paging::NORMAL_MAP_END)`) and are zeroed before
+/// EL0 ever runs, preserving `.bss` zero-fill isolation without bloating the ELF `.bss`.
+/// If a tiny synthetic FDT offers less than 24 MiB, boot continues cleanly and `spawn`
+/// refuses by name (`BOUND_USER_MEM`).
+pub fn reserve_user_mem(kend: usize, ram_end: usize) -> usize {
+    use core::sync::atomic::Ordering;
+    let ceiling = ram_end.min(crate::paging::NORMAL_MAP_END);
+    let Some(aligned) = kend.checked_add(TWO_MIB - 1) else {
+        USER_CODE_BASE.store(0, Ordering::Release);
+        USER_STACK_BASE.store(0, Ordering::Release);
+        return kend;
+    };
+    let base = aligned & !(TWO_MIB - 1);
+    let total = 2 * USER_REGION_BYTES;
+    if let Some(end) = base.checked_add(total) {
+        if end <= ceiling {
+            let code_base = base;
+            let stack_base = base + USER_REGION_BYTES;
+            assert!(code_base % TWO_MIB == 0, "USER_MEM code must be 2 MiB-aligned");
+            assert!(stack_base % TWO_MIB == 0, "USER_MEM stack must be 2 MiB-aligned");
+            // Zero the entire 24 MiB reservation before EL0 ever runs, preserving .bss zero-fill
+            // security so no stale physical DRAM leaks into EL0.
+            // SAFETY: single-threaded boot before frame::init or process::init; [base, end)
+            // lies strictly inside Normal identity-mapped DRAM above __kernel_end.
+            unsafe {
+                core::ptr::write_bytes(base as *mut u8, 0, total); // uaccess: zero-fill boot-reserved EL0 physical regions before EL0 runs
+            }
+            USER_CODE_BASE.store(code_base, Ordering::Release);
+            USER_STACK_BASE.store(stack_base, Ordering::Release);
+            return end;
+        }
+    }
+    USER_CODE_BASE.store(0, Ordering::Release);
+    USER_STACK_BASE.store(0, Ordering::Release);
+    kend
 }
-static mut USER_MEM: UserMem = UserMem { code: [ZERO_REGION; N_PROC], stack: [ZERO_REGION; N_PROC] };
+
+/// Return the `(code_pa, stack_pa)` 2 MiB-aligned physical bases for process slot `idx`.
+fn user_slot_pas(idx: usize) -> Option<(usize, usize)> {
+    use core::sync::atomic::Ordering;
+    if idx >= N_PROC {
+        return None;
+    }
+    let code_base = USER_CODE_BASE.load(Ordering::Acquire);
+    let stack_base = USER_STACK_BASE.load(Ordering::Acquire);
+    if code_base == 0 || stack_base == 0 {
+        return None;
+    }
+    let code_pa = code_base + idx * TWO_MIB;
+    let stack_pa = stack_base + idx * TWO_MIB;
+    assert!(code_pa % TWO_MIB == 0, "USER_MEM slot code_pa must be 2 MiB-aligned");
+    assert!(stack_pa % TWO_MIB == 0, "USER_MEM slot stack_pa must be 2 MiB-aligned");
+    Some((code_pa, stack_pa))
+}
 
 // --- Editor persistence (2.86) ----------------------------------------------
 // The `edit` EL0 app draws typed keys into its window; during an edit session
@@ -254,6 +314,10 @@ enum CapKind {
     Net { classes: u8 },
     /// one TCP connection (S5c); a reset leaves the handle, dead
     Conn { id: u32 },
+    /// the DRBG's secret output (call 77, random_fill)
+    Random,
+    /// the real-time clock (call 78, time_now)
+    Time,
 }
 
 /// A cell call waiting for idle to serve it (S5b).
@@ -295,6 +359,9 @@ enum State {
     BlockedCell,
     /// waiting for idle to serve its network call (S5c)
     BlockedNet,
+    /// asleep in SYS_SLEEP until `wake_at` (the architect's (A), SLEEP_IRQ_PLAN.md): it waits off the CPU, never in
+    /// its SVC with IRQs masked; `wake_sleepers` makes it Runnable once the counter passes `wake_at`
+    BlockedSleep,
     Dead,
 }
 
@@ -312,6 +379,7 @@ struct Process {
     cell_op: CellOp,  // the cell call idle serves while the process is BlockedCell (S5b)
     kstack: usize,    // the kernel stack heap::alloc_stack gave it (0: none), given back once it has ended
     net_op: NetOp,    // the network call idle serves while the process is BlockedNet (S5c)
+    wake_at: u64,     // BlockedSleep: the counter (timer::cycles) value it wakes at; 0 otherwise
 }
 
 #[derive(Clone, Copy)]
@@ -332,6 +400,7 @@ const IDLE: Process = Process {
     cell_op: NO_OP,
     kstack: 0,
     net_op: NO_NET,
+    wake_at: 0,
     syscall_ret: 0,
     preempt: false,
 };
@@ -357,6 +426,8 @@ extern "C" {
     static user_sgi_end: u8;
     static user_sleep_start: u8;
     static user_sleep_end: u8;
+    static user_sleep1s_start: u8;
+    static user_sleep1s_end: u8;
     static user_fault_start: u8;
     static user_fault_end: u8;
     static user_ptr_start: u8;
@@ -373,6 +444,8 @@ extern "C" {
     static user_busy_end: u8;
     static user_net3_start: u8;
     static user_net3_end: u8;
+    static user_rt3_start: u8;
+    static user_rt3_end: u8;
     static user_net3b_start: u8;
     static user_net3b_end: u8;
     static user_gui_start: u8;
@@ -400,6 +473,7 @@ fn state_name(s: State) -> &'static str {
         State::BlockedRecv => "blk-recv",
         State::BlockedCell => "cell",
         State::BlockedNet => "net",
+        State::BlockedSleep => "sleep",
         State::Dead => "dead",
     }
 }
@@ -418,7 +492,9 @@ pub fn dump_table() {
             let st = (*p).state;
             match st {
                 State::Runnable => runnable += 1,
-                State::BlockedSend | State::BlockedRecv | State::BlockedCell | State::BlockedNet => blocked += 1,
+                State::BlockedSend | State::BlockedRecv | State::BlockedCell | State::BlockedNet | State::BlockedSleep => {
+                    blocked += 1
+                }
                 State::Dead => dead += 1,
             }
             let kind = if i == 0 {
@@ -479,6 +555,7 @@ pub fn init() {
 /// failing the spawn. Both frames are taken up front so a half-built address space is
 /// never left behind: if the second one is not there, the first is released.
 unsafe fn build_address_space(idx: usize, mmio: Option<u64>) -> Option<u64> {
+    let (code_pa, stack_pa) = user_slot_pas(idx)?;
     let l1 = frame::alloc()? as *mut u64;
     let l2 = match frame::alloc() {
         Some(f) => f as *mut u64,
@@ -492,9 +569,6 @@ unsafe fn build_address_space(idx: usize, mmio: Option<u64>) -> Option<u64> {
         l1.add(i).write(0); // uaccess: a page-table entry
         l2.add(i).write(0); // uaccess: a page-table entry
     }
-
-    let code_pa = addr_of_mut!(USER_MEM.code) as usize + idx * core::mem::size_of::<Region2M>();
-    let stack_pa = addr_of_mut!(USER_MEM.stack) as usize + idx * core::mem::size_of::<Region2M>();
 
     // L1: [0] devices (EL1), [1] DRAM (EL1) — so the kernel stays mapped; [2] → L2.
     l1.add(0).write(paging::device_block(0x0000_0000)); // uaccess: a page-table entry
@@ -545,12 +619,17 @@ unsafe fn spawn(
     // Kernel stack + forged initial frame so the first cpu_switch lands in
     // user_entry_trampoline with x19 = idx (see sched.rs for the slot layout).
     reap(idx); // a slot whose last process ended: its tables and stack go back first
+    let Some((code_pa, _stack_pa)) = user_slot_pas(idx) else {
+        return Err(BOUND_USER_MEM);
+    };
+    let len = src_end as usize - src_start as usize;
+    if len > TWO_MIB {
+        return Err(BOUND_USER_MEM);
+    }
     let kstack = heap::alloc_stack()?;
 
     // Copy the (position-independent) program into its physical code region.
-    let len = src_end as usize - src_start as usize;
-    let code_dst = addr_of_mut!(USER_MEM.code) as *mut u8;
-    let dst = code_dst.add(idx * core::mem::size_of::<Region2M>());
+    let dst = code_pa as *mut u8;
     core::ptr::copy_nonoverlapping(src_start, dst, len); // uaccess: the program image into its code region by physical address, before it runs
     cpu::sync_icache_range(dst as usize, len);
 
@@ -576,6 +655,7 @@ unsafe fn spawn(
     (*p).is_user = true;
     (*p).state = State::Runnable;
     (*p).syscall_ret = 0;
+    (*p).wake_at = 0; // a slot reused after a process ended asleep starts with no wake left over
     (*p).preempt = preemptible;
     Ok(())
 }
@@ -703,6 +783,67 @@ pub fn run_sleep_demo() {
         if spawn_or_refuse(3, &user_sleep_start as *const u8, &user_sleep_end as *const u8, false, None) {
             schedule_switch();
         }
+    }
+}
+
+/// Sleepers woken by `wake_sleepers` (`sleepgap kill` reads it).
+static mut SLEEP_WAKES: u32 = 0;
+
+/// `sleepgap` (suite sleep-masked): an EL0 process sleeps 1000 ms by SYS_SLEEP; the line gives the run's length and
+/// the longest gap between core 0's timer ticks meanwhile, the longest stretch with IRQs masked (rule: 20 ms).
+/// `sleepgap kill` (the architect's case): the sleeper is ended about 200 ms in, as Close anyway ends a process, and
+/// the slot runs the 300 ms sleep app next; the run waits past the ended sleeper's wake time and prints how many
+/// sleepers were woken in all. Only the new program's one wake may count, and the ended one never prints "slept".
+pub fn run_sleep_gap(kill: bool) {
+    // SAFETY: single-core, shell (idle) context; the sole driver here.
+    unsafe {
+        reap_all();
+        let hz = crate::timer::hz().max(1);
+        let t0 = crate::timer::cycles();
+        crate::timer::tick_gap_reset();
+        if !spawn_or_refuse(3, &user_sleep1s_start as *const u8, &user_sleep1s_end as *const u8, false, None) {
+            return;
+        }
+        if !kill {
+            schedule_switch(); // P3 runs; idle waits on wfi while it sleeps, then it exits
+            let gap = crate::timer::tick_gap_max_us();
+            let ms = crate::timer::cycles().wrapping_sub(t0) * 1000 / hz;
+            crate::kprintln!(
+                "[sleep] P3 slept by SYS_SLEEP(1000); the run took {} ms; the longest gap between ticks {} us",
+                ms,
+                gap
+            );
+            return;
+        }
+        SLEEP_WAKES = 0;
+        IDLE_PUMPS = true; // back here as soon as P3 sleeps
+        schedule_switch();
+        IDLE_PUMPS = false;
+        let asleep = (*proc_ptr(3)).state == State::BlockedSleep;
+        while crate::timer::cycles().wrapping_sub(t0) < hz / 5 {
+            idle_wait();
+        }
+        // end it as Close anyway does (cell_pump): Dead, and its memory objects back
+        (*proc_ptr(3)).state = State::Dead;
+        vmo_release(3);
+        crate::kprintln!(
+            "[sleep] P3 ended while asleep ({}), {} ms in",
+            if asleep { "it was asleep" } else { "it was NOT asleep" },
+            crate::timer::cycles().wrapping_sub(t0) * 1000 / hz
+        );
+        if spawn_or_refuse(3, &user_sleep_start as *const u8, &user_sleep_end as *const u8, false, None) {
+            schedule_switch(); // the slot's new program sleeps 300 ms and exits
+        }
+        while crate::timer::cycles().wrapping_sub(t0) < hz + hz / 5 {
+            wake_sleepers();
+            idle_wait();
+        }
+        crate::kprintln!(
+            "[sleep] {} ms in, past the ended sleeper's wake time: {} sleeper(s) woken in all; P3 is {}",
+            crate::timer::cycles().wrapping_sub(t0) * 1000 / hz,
+            SLEEP_WAKES,
+            state_name((*proc_ptr(3)).state)
+        );
     }
 }
 
@@ -995,8 +1136,43 @@ pub fn run_rtc_demo() {
     }
 }
 
-/// Pick the next runnable process, preferring user processes over idle.
+/// Sleepers whose wake time has passed become Runnable. Only BlockedSleep is ever woken: a process ended while asleep
+/// (Close anyway, a fault: state Dead) stays Dead, and a slot spawned again starts with `wake_at` 0 (spawn).
+unsafe fn wake_sleepers() {
+    let now = crate::timer::cycles();
+    for i in 1..N_PROC {
+        let p = proc_ptr(i);
+        if (*p).state == State::BlockedSleep && now.wrapping_sub((*p).wake_at) < 1 << 62 {
+            (*p).state = State::Runnable;
+            (*p).wake_at = 0;
+            SLEEP_WAKES = SLEEP_WAKES.wrapping_add(1);
+        }
+    }
+}
+
+/// Idle's wait for the next interrupt with IRQs OPEN around the `wfi` only. cpu_switch does not carry DAIF, so idle
+/// may be running masked after a process gave the CPU back from its SVC; a plain `wfi` would then wake on the pending
+/// tick without serving it and spin masked (the stretch SYS_SLEEP's fix removes). The mask is put back as it was, so
+/// what a process resumes into is unchanged.
+unsafe fn idle_wait() {
+    let daif = cpu::irq_save();
+    cpu::irq_enable();
+    cpu::wfi(); // the pending or next interrupt is taken here, served, and the wait ends
+    cpu::irq_restore(daif);
+}
+
+/// A process is asleep (BlockedSleep): idle must wait for it rather than treat "nothing runnable" as "all done".
+unsafe fn any_sleeper() -> bool {
+    (1..N_PROC).any(|i| (*proc_ptr(i)).state == State::BlockedSleep)
+}
+
+/// Set while `run_with_cell` drives the processes: it pumps idle's work between slices and waits itself, so
+/// `schedule_switch` must hand control back to it instead of waiting for sleepers inside.
+static mut IDLE_PUMPS: bool = false;
+
+/// Pick the next runnable process, preferring user processes over idle. Due sleepers are woken first.
 unsafe fn pick_next(cur: usize) -> usize {
+    wake_sleepers();
     for k in 1..N_PROC {
         let i = (cur + k) % N_PROC;
         if i != 0 && (*proc_ptr(i)).state == State::Runnable {
@@ -1007,19 +1183,34 @@ unsafe fn pick_next(cur: usize) -> usize {
 }
 
 /// Switch from the current process to the next runnable one (or idle).
+///
+/// Called by idle (the runners), it returns once nothing can run, as before; but while a process sleeps, idle waits
+/// for it here on `wfi` (idle is the shell's context, IRQs on, so the tick and the drivers go on) and switches to it
+/// when it wakes. So every runner that calls this once still runs its processes to the end, sleepers included.
+/// `run_with_cell` (IDLE_PUMPS) does its own waiting between its pumps.
 unsafe fn schedule_switch() {
-    let cur = CURRENT;
-    let next = pick_next(cur);
-    if next == cur {
-        return;
+    loop {
+        let cur = CURRENT;
+        let next = pick_next(cur);
+        if next == cur {
+            if cur == 0 && !IDLE_PUMPS && any_sleeper() {
+                idle_wait(); // the next tick ends it; pick_next then wakes a due sleeper
+                continue;
+            }
+            return;
+        }
+        CURRENT = next;
+        let np = proc_ptr(next);
+        cpu::set_ttbr0(if (*np).is_user { (*np).ttbr0 } else { paging::kernel_ttbr0() });
+        let prev_sp = addr_of_mut!((*proc_ptr(cur)).sp);
+        let next_sp = (*np).sp;
+        cpu_switch(prev_sp, next_sp);
+        // Control returns here only when `cur` is scheduled again. A process resumes its own call; idle looks again
+        // (a process may now sleep, or one may have woken).
+        if cur != 0 || IDLE_PUMPS {
+            return;
+        }
     }
-    CURRENT = next;
-    let np = proc_ptr(next);
-    cpu::set_ttbr0(if (*np).is_user { (*np).ttbr0 } else { paging::kernel_ttbr0() });
-    let prev_sp = addr_of_mut!((*proc_ptr(cur)).sp);
-    let next_sp = (*np).sp;
-    cpu_switch(prev_sp, next_sp);
-    // Control returns here only when `cur` is scheduled again.
 }
 
 /// Preemptive round-robin among runnable **user** processes (never idle).
@@ -1027,6 +1218,7 @@ unsafe fn schedule_switch() {
 /// the current one keeps the CPU (no pointless switch to idle mid-task).
 unsafe fn preempt() {
     let cur = CURRENT;
+    wake_sleepers(); // a sleeper whose time came gets the CPU at this slice, even while another process is busy
     // while a cell window is owned, its desk pass is due every 10 ms whichever process the tick interrupted (a busy
     // second process must not freeze the window: architect's S5b point 1). It runs in idle's mainline, never here
     // (S5b); the tick only hands the CPU over, and its masked stretch is measured.
@@ -1228,6 +1420,8 @@ extern "C" fn rust_svc_dispatch(frame: *mut u64) {
                 cell_call(pid, num, a0, a1, a2, a3, a4)
             }
             SYS_TCP_DIAL | SYS_TCP_SEND | SYS_TCP_RECV | SYS_TCP_CLOSE | SYS_DNS_A => net_call(pid, num, a0, a1, a2, a3),
+            SYS_RANDOM_FILL => random_fill(pid, a0, a1, a2),
+            SYS_TIME_NOW => time_now(pid, a0, a1),
             SYS_WIN_TEXT => {
                 crate::tonga::win_text(a0 as usize, a1 as usize, a2 as usize, a3 as u8, a4 as u32);
                 0
@@ -1326,12 +1520,20 @@ extern "C" fn rust_svc_dispatch(frame: *mut u64) {
                 0
             }
             SYS_SLEEP => {
-                // Block the calling EL0 process for a bounded duration. We are at
-                // EL1 with IRQs masked, so we wait on the always-running physical
-                // counter (not the tick-driven sleep, which needs the timer IRQ).
-                // Clamp so a userspace process can't wedge the CPU for too long.
+                // Block the calling EL0 process for a bounded duration (clamped to 5 s), OFF the CPU: it becomes
+                // BlockedSleep until the counter passes its wake time, and other processes or idle run meanwhile
+                // (idle waits on wfi with IRQs open). It used to spin here at EL1 with IRQs masked, holding off the
+                // tick and the drivers for up to 5 s (the architect's finding of 22 Nov; his choice (A), the shape
+                // of S5c's BlockedNet). Returns the measured elapsed ms, with the same line the graders read.
                 let ms = a0.min(5000);
-                let got = crate::timer::busywait_ms(ms);
+                let hz = crate::timer::hz().max(1);
+                let t0 = crate::timer::cycles();
+                let p = proc_ptr(pid);
+                (*p).wake_at = t0.wrapping_add((ms * hz / 1000).max(1));
+                (*p).state = State::BlockedSleep;
+                schedule_switch();
+                // back in this process's own call: woken (pick_next or preempt), never after it ended
+                let got = crate::timer::cycles().wrapping_sub(t0) * 1000 / hz;
                 crate::kprintln!("    [P{} @EL0] slept {}ms (asked {}ms)", pid, got, ms);
                 got
             }
@@ -1541,6 +1743,7 @@ unsafe fn run_with_cell() {
     PASS_GAP_MAX_US = 0;
     PASS_LEN_MAX_US = 0;
     TICK_MASKED_MAX_US = 0;
+    IDLE_PUMPS = true; // schedule_switch hands control back here between slices; this loop waits for sleepers itself
     loop {
         schedule_switch();
         let t_idle = crate::timer::cycles();
@@ -1560,7 +1763,7 @@ unsafe fn run_with_cell() {
                     live = true;
                     runnable = true;
                 }
-                State::BlockedCell | State::BlockedNet => live = true,
+                State::BlockedCell | State::BlockedNet | State::BlockedSleep => live = true,
                 _ => {}
             }
         }
@@ -1579,10 +1782,11 @@ unsafe fn run_with_cell() {
             break;
         }
         if !runnable && !(1..N_PROC).any(|i| (*proc_ptr(i)).state == State::Runnable) {
-            cpu::wfi(); // nothing due: a tick or a key wakes it (point 3)
+            idle_wait(); // nothing due: a tick or a key wakes it (point 3), IRQs open around the wfi
         }
         IDLE_CYCLES = IDLE_CYCLES.wrapping_add(crate::timer::cycles().wrapping_sub(t_idle));
     }
+    IDLE_PUMPS = false;
     let total = crate::timer::cycles().wrapping_sub(start).max(1);
     // copies first: the format macro would take references to the mutable statics
     let (idle, gap, len, masked) = (IDLE_CYCLES, PASS_GAP_MAX_US, PASS_LEN_MAX_US, TICK_MASKED_MAX_US);
@@ -2054,6 +2258,102 @@ pub fn run_net_test() {
         f1,
         if f0 == f1 { "ok" } else { "WRONG" },
         crate::virtio::conn_open()
+    );
+}
+
+/// Handle `h` of process `pid` is a valid capability of the kind `want` picks out: E_BADHANDLE for an empty slot,
+/// E_PERM for another kind (as the PC's read_handle).
+unsafe fn kind_handle(pid: usize, h: u64, want: fn(&CapKind) -> bool) -> Result<(), i64> {
+    let c = (*proc_ptr(pid)).caps.get(h as usize).copied().filter(|c| c.valid).ok_or(E_BADHANDLE)?;
+    if want(&c.kind) {
+        Ok(())
+    } else {
+        Err(E_PERM)
+    }
+}
+
+/// `random_fill(random h, ptr, len)` (call 77): `len` (1 to 256) bytes of the DRBG's secret output, through the
+/// uaccess door into the caller's writable memory. Fails closed: with no healthy strong source (no virtio-rng on QEMU)
+/// the call is E_NOSOURCE and the buffer is not touched. The range is checked first, so a buffer the caller cannot
+/// write (its code block) is E_FAULT before the source is asked.
+unsafe fn random_fill(pid: usize, h: u64, ptr: u64, len: u64) -> u64 {
+    if let Err(e) = kind_handle(pid, h, |k| matches!(k, CapKind::Random)) {
+        return err(e);
+    }
+    if len == 0 || len > 256 {
+        return err(E_INVAL);
+    }
+    if !user_range(ptr, len, true) {
+        return err(E_FAULT);
+    }
+    let mut buf = [0u8; 256];
+    let n = len as usize;
+    if crate::rng::fill_secret(&mut buf[..n]).is_err() {
+        // a fill that failed part way may have left secret bytes: wiped before the refusal (the architect, 22 Nov)
+        crate::drbg::wipe(&mut buf);
+        return err(E_NOSOURCE);
+    }
+    let r = crate::uaccess::to_user(ptr, &buf[..n]);
+    // the bytes are the process's now; the kernel keeps no copy. drbg::wipe (volatile writes and a fence), not fill:
+    // a fill of a buffer about to die may be removed by the compiler
+    crate::drbg::wipe(&mut buf);
+    if r.is_err() {
+        return err(E_FAULT);
+    }
+    0
+}
+
+/// The real-time clock before this date is taken as never set (flag bit 0 of `time_now`): 2026-01-01 00:00:00 UTC.
+const CLOCK_SET_AFTER: u64 = 1_767_225_600;
+
+/// `time_now(time h, ptr)` (call 78): 16 bytes, little-endian: seconds since 1970-01-01 UTC (u64, the PL031 RTC),
+/// nanoseconds (u32, 0: the PL031 counts seconds), flags (u32; bit 0: the clock reads before 2026, not to be trusted
+/// for dates such as a certificate's).
+unsafe fn time_now(pid: usize, h: u64, ptr: u64) -> u64 {
+    if let Err(e) = kind_handle(pid, h, |k| matches!(k, CapKind::Time)) {
+        return err(e);
+    }
+    if !user_range(ptr, 16, true) {
+        return err(E_FAULT);
+    }
+    let secs = core::ptr::read_volatile(0x0901_0000 as *const u32) as u64; // uaccess: the PL031 RTC register
+    let flags: u32 = if secs < CLOCK_SET_AFTER { 1 } else { 0 };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&secs.to_le_bytes());
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
+    if crate::uaccess::to_user(ptr, &out).is_err() {
+        return err(E_FAULT);
+    }
+    0
+}
+
+/// `rt3test` (suite arm-rt3, the test rig only): the EL0 program `rt3` with a RANDOM handle (0), a TIME handle (1) and
+/// a NET handle (2, the wrong kind for both calls). Prints the frames check after.
+pub fn run_rt_test() {
+    if crate::fwcfg::find_file("opt/afrisovera/test-grants").is_none() {
+        crate::kprintln!("[rt3] refused: only the test rig (fw_cfg opt/afrisovera/test-grants) may grant RANDOM and TIME");
+        return;
+    }
+    // SAFETY: single-core, shell (idle) context.
+    unsafe { reap_all() };
+    let f0 = frame::used_frames();
+    // SAFETY: single-core, shell (idle) context; the sole driver here.
+    unsafe {
+        if spawn_or_refuse(3, &user_rt3_start as *const u8, &user_rt3_end as *const u8, false, None) {
+            let pr = proc_ptr(3);
+            (*pr).caps[0] = Cap { valid: true, obj: 0, rights: 0, kind: CapKind::Random };
+            (*pr).caps[1] = Cap { valid: true, obj: 0, rights: 0, kind: CapKind::Time };
+            (*pr).caps[2] = Cap { valid: true, obj: 0, rights: 0, kind: CapKind::Net { classes: 0b0010 } };
+            schedule_switch();
+        }
+        reap_all();
+    }
+    let f1 = frame::used_frames();
+    crate::kprintln!(
+        "[rt3] 1 ended; frames in use {} before and {} after ({})",
+        f0,
+        f1,
+        if f0 == f1 { "ok" } else { "WRONG" }
     );
 }
 
@@ -2644,6 +2944,19 @@ user_sleep_start:
 0:  b 0b
 user_sleep_end:
 
+// ---- Sleep-1s app (`sleepgap`, suite sleep-masked): SYS_SLEEP for 1000 ms, then exit. The kernel prints what it
+// slept; the runner prints the longest gap between timer ticks meanwhile. Position-independent.
+.global user_sleep1s_start
+.global user_sleep1s_end
+user_sleep1s_start:
+    mov  x8, #15           // SYS_SLEEP
+    movz x0, #1000         // ask for 1000 ms
+    svc  #0
+    mov  x8, #3            // SYS_EXIT
+    svc  #0
+0:  b 0b
+user_sleep1s_end:
+
 // ---- Fault app: deliberately violate memory safety by writing to the unmapped
 // VA 0. The store raises an EL0 translation fault (data abort); the kernel's
 // synchronous-exception path kills this process and the OS keeps running. Proves
@@ -2803,6 +3116,108 @@ user_busy_start:
     mov  x8, #3
     svc  #0
 user_busy_end:
+
+// ---- calls 77 random_fill and 78 time_now for EL0 (AFR-0001 7.6; `rt3test`, suite arm-rt3, the ARM side of pc-rt3).
+// rt3: handle 0 a RANDOM, 1 a TIME, 2 a NET (the wrong kind). Prints: random_fill of 32 bytes (0) and the buffer's first
+// 8 bytes (first filled with 0xAA, so an untouched buffer shows), the same again; random_fill with len 0 and 257
+// (E_INVAL), on the NET handle (E_PERM), on an empty slot 5 (E_BADHANDLE), into its own code block (E_FAULT: not
+// writable, refused before the source is asked); time_now (0), its seconds and its flags; time_now into the code block
+// (E_FAULT) and on the NET handle (E_PERM). Exits 0. With no strong source each fill reaching the source is
+// E_NOSOURCE (-12) and the buffer stays 0xAA. The buffer is on its stack.
+.global user_rt3_start
+.global user_rt3_end
+user_rt3_start:
+    sub  sp, sp, #4096
+    mov  x9, #0xaaaaaaaaaaaaaaaa
+    stp  x9, x9, [sp]
+    stp  x9, x9, [sp, #16]
+    mov  x0, #0
+    mov  x1, sp
+    mov  x2, #32
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    ldr  x0, [sp]
+    mov  x8, #0
+    svc  #0
+    mov  x9, #0xaaaaaaaaaaaaaaaa
+    stp  x9, x9, [sp]
+    stp  x9, x9, [sp, #16]
+    mov  x0, #0
+    mov  x1, sp
+    mov  x2, #32
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    ldr  x0, [sp]
+    mov  x8, #0
+    svc  #0
+    mov  x0, #0
+    mov  x1, sp
+    mov  x2, #0
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #0
+    mov  x1, sp
+    mov  x2, #257
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #2
+    mov  x1, sp
+    mov  x2, #32
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #5
+    mov  x1, sp
+    mov  x2, #32
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #0
+    movz x1, #0x8000, lsl #16
+    mov  x2, #16
+    mov  x8, #77
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #1
+    mov  x1, sp
+    mov  x8, #78
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    ldr  x0, [sp]
+    mov  x8, #0
+    svc  #0
+    ldr  w0, [sp, #12]
+    mov  x8, #0
+    svc  #0
+    mov  x0, #1
+    movz x1, #0x8000, lsl #16
+    mov  x8, #78
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #2
+    mov  x1, sp
+    mov  x8, #78
+    svc  #0
+    mov  x8, #0
+    svc  #0
+    mov  x0, #0
+    mov  x8, #3
+    svc  #0
+    .balign 4
+user_rt3_end:
 
 // ---- the network for EL0 (AFR-0001 7.6, calls 72 to 76; Dira M3 S5c; `nettest3`, suite arm-net3, the ARM side of
 // pc-net3; the page server on the host at 18087, pc-net3 keeps 18086). net3: handle 0 a CELL, handle 1 a NET (classes 0, 1, 2). Prints, in order: cell_open (0); dials to

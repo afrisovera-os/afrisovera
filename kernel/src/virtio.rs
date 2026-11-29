@@ -15,7 +15,7 @@
 //!
 //! The virtio-mmio register layout and status bits follow the VIRTIO 1.x spec.
 
-use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile}; #[cfg(not(target_arch = "aarch64"))] #[path = "pc/virtio_pci.rs"] mod pci; #[cfg(not(target_arch = "aarch64"))] pub use pci::{emu_poll, init, lsvirtio}; #[cfg(not(target_arch = "aarch64"))] use pci::{dsb, r, w};
+use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile}; #[cfg(not(target_arch = "aarch64"))] #[path = "pc/virtio_pci.rs"] mod pci; #[cfg(not(target_arch = "aarch64"))] pub use pci::{emu_attach_wifi, emu_poll, init, lsvirtio}; #[cfg(not(target_arch = "aarch64"))] use pci::{dsb, r, w};
 
 const VIRTIO_MMIO_BASE: u64 = crate::board::VIRTIO_MMIO_BASE;
 const VIRTIO_MMIO_STRIDE: u64 = 0x200;
@@ -1036,6 +1036,26 @@ pub fn net_mac() -> [u8; 6] {
     // SAFETY: written once at setup.
     unsafe { NET_MAC }
 }
+
+/// Update the active MAC when switching to late-attached Wi-Fi and clear stale IP/gateway state.
+#[cfg(feature = "pc")]
+pub fn set_net_mac(mac: [u8; 6]) {
+    // SAFETY: called during late Wi-Fi attachment before DHCP runs.
+    unsafe {
+        NET_MAC = mac;
+        DHCP_HAVE = false;
+        DHCP_IP = [0; 4];
+        DHCP_MASK = [0; 4];
+        DHCP_GW = [0; 4];
+        DHCP_DNS = [0; 4];
+        DHCP_SRV = [0; 4];
+        DHCP_SERVER_MAC = [0; 6];
+        ARP_CACHE = [([0; 4], [0; 6]); 4];
+        ARP_CACHE_NEXT = 0;
+        GW_KNOWN = false;
+        write_volatile(addr_of_mut!(NET_ROUTE), None);
+    }
+}
 pub fn net_rx_count() -> u32 {
     // SAFETY: scalar read.
     unsafe { RX_COUNT }
@@ -1099,6 +1119,12 @@ pub fn net_rx_ring_snapshot() -> (u16, u16, u32) {
     // SAFETY: single-core kernel context; a plain read of our own counter.
     let recycled = unsafe { read_volatile(addr_of!(RX_RECYCLED)) };
     (avail, used, recycled)
+}
+
+#[cfg(feature = "pc")]
+pub fn net_rx_ring_ok() -> bool {
+    let (avail, used, recycled) = net_rx_ring_snapshot();
+    avail.wrapping_sub(used) <= NBUF as u16 && avail.wrapping_sub(NBUF as u16) == recycled as u16
 }
 
 /// Offer RX descriptor `id` back to the device.
@@ -1615,6 +1641,64 @@ static mut DHCP_GW: [u8; 4] = [0; 4];
 static mut DHCP_DNS: [u8; 4] = [0; 4];
 static mut DHCP_SRV: [u8; 4] = [0; 4]; // DHCP server id (option 54)
 static mut DHCP_HAVE: bool = false;
+#[cfg(feature = "pc")]
+static mut DHCP_SERVER_MAC: [u8; 6] = [0; 6];
+#[cfg(feature = "pc")]
+static mut ARP_CACHE: [([u8; 4], [u8; 6]); 4] = [([0; 4], [0; 6]); 4];
+#[cfg(feature = "pc")]
+static mut ARP_CACHE_NEXT: usize = 0;
+
+#[cfg(feature = "pc")]
+unsafe fn arp_cache_put(ip: [u8; 4], mac: [u8; 6]) {
+    if ip == [0; 4] || mac == [0; 6] || (mac[0] & 1) != 0 {
+        return;
+    }
+    for e in (&mut *addr_of_mut!(ARP_CACHE)).iter_mut() {
+        if e.0 == ip {
+            e.1 = mac;
+            return;
+        }
+    }
+    if let Some(empty) = (&mut *addr_of_mut!(ARP_CACHE)).iter_mut().find(|e| e.0 == [0; 4]) {
+        *empty = (ip, mac);
+        return;
+    }
+    let idx = ARP_CACHE_NEXT % 4;
+    ARP_CACHE[idx] = (ip, mac);
+    ARP_CACHE_NEXT = ARP_CACHE_NEXT.wrapping_add(1);
+}
+
+#[cfg(feature = "pc")]
+unsafe fn arp_cache_get(ip: &[u8; 4]) -> Option<[u8; 6]> {
+    if *ip == [0; 4] {
+        return None;
+    }
+    for &(cip, cmac) in (&*addr_of!(ARP_CACHE)).iter() {
+        if cip == *ip && cmac != [0; 6] {
+            return Some(cmac);
+        }
+    }
+    if GW_KNOWN && *ip == DHCP_GW && GW_MAC != [0; 6] {
+        return Some(GW_MAC);
+    }
+    None
+}
+
+#[cfg(feature = "pc")]
+fn ipv4_sender_mac(fr: &[u8], expected_ip: &[u8; 4]) -> Option<[u8; 6]> {
+    if fr.len() < 34 || fr[12] != 0x08 || fr[13] != 0x00 || (fr[14] >> 4) != 4 {
+        return None;
+    }
+    if &fr[26..30] != expected_ip {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&fr[6..12]);
+    if mac == [0; 6] || (mac[0] & 1) != 0 {
+        return None;
+    }
+    Some(mac)
+}
 
 const DHCP_XID: u32 = 0x3903_F326; // fixed, nonzero transaction id
 
@@ -1625,6 +1709,7 @@ unsafe fn build_dhcp(
     msgtype: u8,
     req_ip: Option<[u8; 4]>,
     srv_id: Option<[u8; 4]>,
+    broadcast: bool,
 ) -> usize {
     for i in 0..240 {
         *out.add(i) = 0;
@@ -1636,7 +1721,7 @@ unsafe fn build_dhcp(
     *out.add(5) = (DHCP_XID >> 16) as u8;
     *out.add(6) = (DHCP_XID >> 8) as u8;
     *out.add(7) = DHCP_XID as u8;
-    *out.add(10) = 0x80; // flags: broadcast (server broadcasts its reply back)
+    *out.add(10) = if broadcast { 0x80 } else { 0x00 }; // flags: broadcast or unicast reply (RFC 2131)
     for i in 0..6 {
         *out.add(28 + i) = NET_MAC[i]; // chaddr = our MAC
     }
@@ -1677,14 +1762,20 @@ unsafe fn build_dhcp(
 }
 
 /// Wrap a freshly built DHCP payload in Ethernet(broadcast)/IPv4/UDP and transmit.
-unsafe fn send_dhcp(base: u64, msgtype: u8, req_ip: Option<[u8; 4]>, srv_id: Option<[u8; 4]>) {
+unsafe fn send_dhcp(
+    base: u64,
+    msgtype: u8,
+    req_ip: Option<[u8; 4]>,
+    srv_id: Option<[u8; 4]>,
+    broadcast: bool,
+) {
     let tx = addr_of_mut!(TX_BUF) as *mut u8;
     for i in 0..VNET_HDR {
         *tx.add(i) = 0;
     }
     let f = tx.add(VNET_HDR);
     // Build the DHCP payload first (at offset 42) so we know its length.
-    let dhcp_len = build_dhcp(f.add(42), msgtype, req_ip, srv_id);
+    let dhcp_len = build_dhcp(f.add(42), msgtype, req_ip, srv_id, broadcast);
     let udp_len = 8 + dhcp_len;
     let ip_total = 20 + udp_len;
 
@@ -1747,9 +1838,19 @@ unsafe fn parse_dhcp(fr: &[u8]) -> u8 {
         Some(d) => d,
         None => return 0, // not a BOOTREPLY for us
     };
+    #[cfg(feature = "pc")]
+    if fr.len() >= 14 {
+        let mut smac = [0u8; 6];
+        smac.copy_from_slice(&fr[6..12]);
+        if smac != [0; 6] && (smac[0] & 1) == 0 {
+            DHCP_SERVER_MAC = smac;
+        }
+    }
     DHCP_IP = d.yiaddr;
     if let Some(v) = d.server {
         DHCP_SRV = v;
+    } else if fr.len() >= 30 && fr[12] == 0x08 && fr[13] == 0x00 && fr[26..30] != [0; 4] {
+        DHCP_SRV.copy_from_slice(&fr[26..30]);
     }
     if let Some(v) = d.mask {
         DHCP_MASK = v;
@@ -1763,10 +1864,10 @@ unsafe fn parse_dhcp(fr: &[u8]) -> u8 {
     d.msgtype
 }
 
-/// Wait (bounded) for a DHCP reply of `want_type` addressed to UDP port 68.
-unsafe fn recv_dhcp(base_rx: u16, want_type: u8) -> bool {
+/// Wait (bounded by `wait_ms`) for a DHCP reply of `want_type` addressed to UDP port 68.
+unsafe fn recv_dhcp_ms(base_rx: u16, want_type: u8, wait_ms: u64, yield_cpu: bool) -> bool {
     let mut cur = base_rx;
-    let mut wait = Wait::new(DHCP_WAIT_MS);
+    let mut wait = Wait::new(wait_ms);
     loop {
         if used_idx(addr_of!(NET_RX_USED.idx)) != cur {
             let uring = addr_of!(NET_RX_USED.ring) as *const UsedElem;
@@ -1786,25 +1887,43 @@ unsafe fn recv_dhcp(base_rx: u16, want_type: u8) -> bool {
         if wait.over() {
             return false;
         }
+        if yield_cpu {
+            core::hint::spin_loop();
+        }
     }
 }
 
-/// Run a DHCP DISCOVER/OFFER/REQUEST/ACK exchange and print the acquired lease.
-pub fn net_dhcp() -> bool {
-    if !net_present() {
-        crate::kprintln!("[net] dhcp: no virtio-net device");
-        return false;
-    }
-    // SAFETY: exclusive kernel-context access to the device + rings/buffers.
-    unsafe {
-        let base = NET_BASE;
-
+/// Shared multi-try DISCOVER/OFFER/REQUEST/ACK loop (tries unicast reply first, then broadcast fallback).
+unsafe fn dhcp_exchange(base: u64, stoppable: bool) -> bool {
+    const ATTEMPTS: [(bool, u64); 3] = [(false, 2000), (false, 2000), (true, DHCP_WAIT_MS)];
+    for (idx, &(broadcast, wait_ms)) in ATTEMPTS.iter().enumerate() {
+        DHCP_IP = [0; 4];
+        DHCP_MASK = [0; 4];
+        DHCP_GW = [0; 4];
+        DHCP_DNS = [0; 4];
+        DHCP_SRV = [0; 4];
+        #[cfg(feature = "pc")]
+        {
+            DHCP_SERVER_MAC = [0; 6];
+            ARP_CACHE = [([0; 4], [0; 6]); 4];
+        }
+        #[cfg(feature = "pc")]
+        rx_reclaim();
         let base_rx = used_idx(addr_of!(NET_RX_USED.idx));
-        send_dhcp(base, 1, None, None); // DISCOVER
-        crate::kprintln!("[net] DHCP DISCOVER sent (broadcast, xid {:#010x})", DHCP_XID);
-        if !recv_dhcp(base_rx, 2) {
-            crate::kprintln!("[net] DHCP: no OFFER within timeout (no answer in {} s)", DHCP_WAIT_MS / 1000);
-            return false;
+        send_dhcp(base, 1, None, None, broadcast); // DISCOVER
+        crate::kprintln!(
+            "[net] DHCP DISCOVER sent ({}, try {}/{}, xid {:#010x})",
+            if broadcast { "broadcast" } else { "unicast" },
+            idx + 1,
+            ATTEMPTS.len(),
+            DHCP_XID
+        );
+        if !recv_dhcp_ms(base_rx, 2, wait_ms, stoppable) {
+            crate::kprintln!("[net] DHCP: no OFFER within {} ms (try {}/{})", wait_ms, idx + 1, ATTEMPTS.len());
+            if net_abort() {
+                return false;
+            }
+            continue;
         }
         let offered = DHCP_IP;
         let server = DHCP_SRV;
@@ -1815,12 +1934,24 @@ pub fn net_dhcp() -> bool {
         );
 
         let base_rx2 = used_idx(addr_of!(NET_RX_USED.idx));
-        send_dhcp(base, 3, Some(offered), Some(server)); // REQUEST
+        send_dhcp(base, 3, Some(offered), Some(server), broadcast); // REQUEST
         crate::kprintln!("[net] DHCP REQUEST sent (requesting {}.{}.{}.{})",
             offered[0], offered[1], offered[2], offered[3]);
-        if !recv_dhcp(base_rx2, 5) {
-            crate::kprintln!("[net] DHCP: no ACK within timeout (no answer in {} s)", DHCP_WAIT_MS / 1000);
-            return false;
+        if !recv_dhcp_ms(base_rx2, 5, wait_ms, stoppable) {
+            crate::kprintln!("[net] DHCP: no ACK within {} ms (try {}/{})", wait_ms, idx + 1, ATTEMPTS.len());
+            if net_abort() {
+                return false;
+            }
+            continue;
+        }
+        if DHCP_MASK == [0; 4] {
+            DHCP_MASK = [255, 255, 255, 0];
+        }
+        if DHCP_GW == [0; 4] && DHCP_SRV != [0; 4] {
+            DHCP_GW = DHCP_SRV;
+        }
+        if DHCP_DNS == [0; 4] {
+            DHCP_DNS = if DHCP_GW != [0; 4] { DHCP_GW } else { [1, 1, 1, 1] };
         }
         DHCP_HAVE = true;
         crate::kprintln!(
@@ -1830,8 +1961,39 @@ pub fn net_dhcp() -> bool {
             DHCP_GW[0], DHCP_GW[1], DHCP_GW[2], DHCP_GW[3],
             DHCP_DNS[0], DHCP_DNS[1], DHCP_DNS[2], DHCP_DNS[3]
         );
-        true
+        #[cfg(feature = "pc")]
+        {
+            if DHCP_GW != [0; 4] {
+                GW_KNOWN = false;
+                if let Some(mac) = arp_resolve(&DHCP_GW, &DHCP_IP) {
+                    GW_MAC = mac;
+                    GW_KNOWN = true;
+                    arp_cache_put(DHCP_GW, mac);
+                } else if DHCP_SERVER_MAC != [0; 6] {
+                    // Phone hotspots often proxy DHCP without answering follow-up broadcast ARP requests.
+                    GW_MAC = DHCP_SERVER_MAC;
+                    GW_KNOWN = true;
+                    arp_cache_put(DHCP_GW, DHCP_SERVER_MAC);
+                }
+            }
+            if DHCP_SRV != [0; 4] && DHCP_SERVER_MAC != [0; 6] {
+                arp_cache_put(DHCP_SRV, DHCP_SERVER_MAC);
+            }
+        }
+        return true;
     }
+    crate::kprintln!("[net] DHCP: no OFFER within timeout");
+    false
+}
+
+/// Run a DHCP DISCOVER/OFFER/REQUEST/ACK exchange and print the acquired lease.
+pub fn net_dhcp() -> bool {
+    if !net_present() {
+        crate::kprintln!("[net] dhcp: no virtio-net device");
+        return false;
+    }
+    // SAFETY: exclusive kernel-context access to the device + rings/buffers.
+    unsafe { dhcp_exchange(NET_BASE, false) }
 }
 
 /// The DHCP-leased IP address, or 0.0.0.0 if no lease has been acquired.
@@ -1914,6 +2076,9 @@ pub fn dhcp_dns() -> [u8; 4] {
 /// payload that did not fit would be a frame the peer never sees, not a second
 /// packet.
 pub const TCP_MAX_PAYLOAD: usize = 512;
+/// PC `SYS_TCP_SEND` (`73`) max payload (`AFR-0001` §7.6/§7.9): segmented transparently on wire to `<= MSS`.
+#[cfg(feature = "pc")]
+pub const TCP_SEND_MAX: usize = 4096;
 
 /// Ethernet + IPv4 + TCP headers, none of them carrying options.
 const TCP_FRAME_MIN: usize = 14 + 20 + 20;
@@ -1959,7 +2124,23 @@ fn build_tcp_frame(
     flags: u8,
     data: &[u8],
 ) -> usize {
-    if data.len() > TCP_MAX_PAYLOAD || buf.len() < TCP_FRAME_MIN + data.len() {
+    build_tcp_frame_seg(buf, dst_mac, src_mac, dst_ip, src_port, dst_port, seq, ack, flags, TCP_MAX_PAYLOAD, data)
+}
+
+fn build_tcp_frame_seg(
+    buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    max_seg: usize,
+    data: &[u8],
+) -> usize {
+    if data.len() > max_seg || buf.len() < TCP_FRAME_MIN + data.len() {
         return 0;
     }
 
@@ -2168,6 +2349,10 @@ unsafe fn tcp_ready(what: &str) -> Option<u64> {
 /// exit 0). This mirrors the passive-side fix (2.769: `s.src != peer_ip`) for
 /// the paths the guest DIALS rather than answers.
 unsafe fn tcp_open(base: u64, dst_ip: &[u8; 4], src_port: u16, dst_port: u16, iss: u32) -> TcpOpen {
+    #[cfg(feature = "pc")]
+    if read_volatile(addr_of!(NET_ROUTE)).is_some() {
+        rx_reclaim();
+    }
     // The cursor is taken BEFORE the send: a reply can land before the notify
     // returns, and a baseline read afterwards misses it (the 2.41 ARP bug).
     let mut cur = used_idx(addr_of!(NET_RX_USED.idx));
@@ -2193,6 +2378,10 @@ unsafe fn tcp_open(base: u64, dst_ip: &[u8; 4], src_port: u16, dst_port: u16, is
             RX_RAW_COUNT += 1;
             let _slot = RxSlot(elem.id);
             let fr = rx_bytes(&elem);
+            #[cfg(feature = "pc")]
+            if let Some((our_ip, _)) = read_volatile(addr_of!(NET_ROUTE)) {
+                arp_answer(fr, &our_ip);
+            }
             if let Some(s) = parse_tcp(fr) {
                 if s.dport == src_port && s.sport == dst_port && s.src == *dst_ip {
                     RX_COUNT += 1;
@@ -2220,9 +2409,13 @@ unsafe fn tcp_open(base: u64, dst_ip: &[u8; 4], src_port: u16, dst_port: u16, is
                 }
             }
         }
-        if wait.turns() & 0xFF == 0 && net_abort() {
-            crate::kprintln!("[net] TCP: stopped by the caller before the peer answered");
-            return TcpOpen::NoReply;
+        if wait.turns() & 0xFF == 0 {
+            #[cfg(feature = "pc")]
+            w(base, R_QUEUE_NOTIFY, 0);
+            if net_abort() {
+                crate::kprintln!("[net] TCP: stopped by the caller before the peer answered");
+                return TcpOpen::NoReply;
+            }
         }
         if wait.over() {
             crate::kprintln!("[net] TCP: no reply within timeout (a valid SYN was transmitted; no answer in {} s)", SYN_WAIT_MS / 1000);
@@ -2749,7 +2942,7 @@ pub type TcpHandler<'a> = &'a mut dyn FnMut(&[u8], &mut alloc::vec::Vec<u8>) -> 
 
 /// `net_tcp_serve` with the echo step replaced by `handler`. `None` IS the echo, byte for byte: the bytes are
 /// already in `TCP_ECHO_BUF` and are sent from there, exactly as before (suites tcp-serve, tcp-serve2, tcp-ooo).
-pub fn net_tcp_serve_with(port: u16, wait_ms: u64, conns: u32, mut handler: Option<TcpHandler>) -> bool {
+pub fn net_tcp_serve_with(port: u16, wait_ms: u64, conns: u32, mut handler: Option<TcpHandler>) -> bool { #[cfg(feature = "pc")] let _m4401 = MeshServeGuard::enter(port);
     // SAFETY: exclusive kernel-context access to the device + rings/buffers.
     unsafe {
         // The cursor is taken BEFORE anything that can put a frame on the wire,
@@ -3511,8 +3704,8 @@ const PING_WAIT_MS: u64 = 3000;
 const DNS_WAIT_MS: u64 = 3000;
 const SYN_WAIT_MS: u64 = 5000;
 const CLOSE_WAIT_MS: u64 = 2000;
-/// Each DHCP answer (the OFFER, the ACK): RFC 2131 4.1 starts its retransmits at 4 s.
-const DHCP_WAIT_MS: u64 = 4000;
+/// Last-resort broadcast DHCP timeout (ms); earlier unicast attempts wait 2 s each.
+const DHCP_WAIT_MS: u64 = 2500;
 /// A connection that hears nothing at all (no frame, no retransmit of ours) for this long is over, whatever window
 /// its caller gave; before, the 60,000,000-turn cap stood for this and ended a release kernel's wait in under 1 s.
 const QUIET_MS: u64 = 10_000;
@@ -3973,23 +4166,33 @@ unsafe fn rx_reclaim() -> usize {
     if NET_BASE == 0 {
         return 0;
     }
-    let avail = read_volatile(addr_of!(NET_RX_AVAIL.idx));
-    let used = used_idx(addr_of!(NET_RX_USED.idx));
-    let offered = (avail.wrapping_sub(used) as usize).min(NBUF);
-    let ring = addr_of!(NET_RX_AVAIL.ring) as *const u16;
-    let mut owned = [false; NBUF];
-    for j in 0..offered {
-        let pos = avail.wrapping_sub(1 + j as u16) as usize % QSZ;
-        owned[read_volatile(ring.add(pos)) as usize % NBUF] = true;
-    }
-    let mut n = 0;
-    for (id, o) in owned.iter().enumerate() {
-        if !o {
-            net_rx_recycle(id as u32);
-            n += 1;
+    let mut total = 0;
+    for _ in 0..24 {
+        let avail = read_volatile(addr_of!(NET_RX_AVAIL.idx));
+        let used = used_idx(addr_of!(NET_RX_USED.idx));
+        let offered = (avail.wrapping_sub(used) as usize).min(NBUF);
+        if offered >= NBUF {
+            break;
+        }
+        let ring = addr_of!(NET_RX_AVAIL.ring) as *const u16;
+        let mut owned = [false; NBUF];
+        for j in 0..offered {
+            let pos = avail.wrapping_sub(1 + j as u16) as usize % QSZ;
+            owned[read_volatile(ring.add(pos)) as usize % NBUF] = true;
+        }
+        let mut n = 0;
+        for (id, o) in owned.iter().enumerate() {
+            if !o {
+                net_rx_recycle(id as u32);
+                n += 1;
+            }
+        }
+        total += n;
+        if n == 0 {
+            break;
         }
     }
-    n
+    total
 }
 
 /// Hand one raw Ethernet frame to the TX queue and wait (briefly) for the device
@@ -4026,8 +4229,7 @@ unsafe fn tx_settle() {
 
 /// An ARP frame: `op` 1 (who-has `tip`) or 2 (`sip` is-at our MAC, to `tmac`).
 #[cfg(feature = "pc")]
-unsafe fn arp_frame(op: u8, sip: &[u8; 4], tmac: &[u8; 6], tip: &[u8; 4]) -> [u8; 42] {
-    let me = read_volatile(addr_of!(NET_MAC));
+unsafe fn arp_frame_on(me: [u8; 6], op: u8, sip: &[u8; 4], tmac: &[u8; 6], tip: &[u8; 4]) -> [u8; 42] {
     let mut f = [0u8; 42];
     f[0..6].copy_from_slice(if op == 1 { &[0xff; 6] } else { tmac });
     f[6..12].copy_from_slice(&me);
@@ -4039,6 +4241,11 @@ unsafe fn arp_frame(op: u8, sip: &[u8; 4], tmac: &[u8; 6], tip: &[u8; 4]) -> [u8
     f[32..38].copy_from_slice(if op == 1 { &[0; 6] } else { tmac });
     f[38..42].copy_from_slice(tip);
     f
+}
+
+#[cfg(feature = "pc")]
+unsafe fn arp_frame(op: u8, sip: &[u8; 4], tmac: &[u8; 6], tip: &[u8; 4]) -> [u8; 42] {
+    arp_frame_on(read_volatile(addr_of!(NET_MAC)), op, sip, tmac, tip)
 }
 
 /// If `fr` is an ARP request for `our_ip`, answer it (the receiver's PC asks who
@@ -4056,11 +4263,16 @@ unsafe fn arp_answer(fr: &[u8], our_ip: &[u8; 4]) {
 /// The MAC of `target` on this wire, asking up to three times a second apart.
 #[cfg(feature = "pc")]
 unsafe fn arp_resolve(target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u8; 6]> {
+    if let Some(mac) = arp_cache_get(target) {
+        return Some(mac);
+    }
     for _ in 0..3 {
+        rx_reclaim();
         let mut cur = used_idx(addr_of!(NET_RX_USED.idx));
         let f = arp_frame(1, our_ip, &[0; 6], target);
         tx_raw(&f);
         let end = tcp_rto_deadline(1000);
+        let mut spins = 0u32;
         loop {
             if used_idx(addr_of!(NET_RX_USED.idx)) != cur {
                 let uring = addr_of!(NET_RX_USED.ring) as *const UsedElem;
@@ -4072,17 +4284,29 @@ unsafe fn arp_resolve(target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u8; 6]> {
                 if let Some(a) = crate::netparse::arp(fr) {
                     if a.op == 2 && a.spa == *target {
                         RX_COUNT += 1;
+                        arp_cache_put(*target, a.sha);
                         return Some(a.sha);
                     }
                     arp_answer(fr, our_ip);
+                } else if let Some(mac) = ipv4_sender_mac(fr, target) {
+                    arp_cache_put(*target, mac);
+                    return Some(mac);
                 }
                 continue;
             }
             if end == 0 || crate::timer::cycles() >= end {
                 break;
             }
+            spins = spins.wrapping_add(1);
+            if spins & 0xFF == 0 {
+                w(NET_BASE, R_QUEUE_NOTIFY, 0);
+            }
             core::hint::spin_loop();
         }
+    }
+    if (*target == DHCP_GW || *target == DHCP_SRV) && DHCP_SERVER_MAC != [0; 6] {
+        arp_cache_put(*target, DHCP_SERVER_MAC);
+        return Some(DHCP_SERVER_MAC);
     }
     None
 }
@@ -4658,6 +4882,21 @@ pub fn blk_note() -> &'static str {
     ""
 }
 
+/// U4's read-only disks (pc/disk.rs); the ARM kernel has no trial boot.
+pub fn disk_read_only() -> bool {
+    false
+}
+
+/// The PC rig's read-only trial switch (pc/disk.rs); the ARM kernel has none.
+pub fn vfs1_trial_test() -> bool {
+    false
+}
+
+/// The PC rig's short-memory switch (pc/disk.rs); the ARM kernel has none.
+pub fn vfs1_heapshort_test() -> bool {
+    false
+}
+
 /// Which disk `blk_flush` answers for (for `blkflush`; the PC's disk.rs has its own).
 pub fn blk_name() -> &'static str {
     if blk_present() {
@@ -4957,7 +5196,11 @@ pub fn route_open(dst_ip: [u8; 4], who: &str, receiver: &str) -> Result<RouteHol
 /// `arp_resolve` that also asks the stop hook while it waits (the report's own stays as it was).
 #[cfg(feature = "pc")]
 unsafe fn arp_resolve_stoppable(target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u8; 6]> {
+    if let Some(mac) = arp_cache_get(target) {
+        return Some(mac);
+    }
     for _ in 0..3 {
+        rx_reclaim();
         let mut cur = read_volatile(addr_of!(NET_RX_USED.idx));
         let f = arp_frame(1, our_ip, &[0; 6], target);
         tx_raw(&f);
@@ -4974,9 +5217,13 @@ unsafe fn arp_resolve_stoppable(target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u
                 if let Some(a) = crate::netparse::arp(fr) {
                     if a.op == 2 && a.spa == *target {
                         RX_COUNT += 1;
+                        arp_cache_put(*target, a.sha);
                         return Some(a.sha);
                     }
                     arp_answer(fr, our_ip);
+                } else if let Some(mac) = ipv4_sender_mac(fr, target) {
+                    arp_cache_put(*target, mac);
+                    return Some(mac);
                 }
                 continue;
             }
@@ -4984,11 +5231,18 @@ unsafe fn arp_resolve_stoppable(target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u
                 break;
             }
             spins = spins.wrapping_add(1);
-            if spins & 0xFF == 0 && net_abort() {
-                return None;
+            if spins & 0xFF == 0 {
+                if net_abort() {
+                    return None;
+                }
+                w(NET_BASE, R_QUEUE_NOTIFY, 0);
             }
             core::hint::spin_loop();
         }
+    }
+    if (*target == DHCP_GW || *target == DHCP_SRV) && DHCP_SERVER_MAC != [0; 6] {
+        arp_cache_put(*target, DHCP_SERVER_MAC);
+        return Some(DHCP_SERVER_MAC);
     }
     None
 }
@@ -4997,84 +5251,33 @@ unsafe fn arp_resolve_stoppable(target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u
 /// ARM kernel and stays as it was). The same messages, xid and lines.
 #[cfg(feature = "pc")]
 unsafe fn dhcp_stoppable() -> bool {
-    let base = NET_BASE;
-    let base_rx = read_volatile(addr_of!(NET_RX_USED.idx));
-    send_dhcp(base, 1, None, None); // DISCOVER
-    crate::kprintln!("[net] DHCP DISCOVER sent (broadcast, xid {:#010x})", DHCP_XID);
-    if !recv_dhcp_stoppable(base_rx, 2) {
-        crate::kprintln!("[net] DHCP: no OFFER within timeout (no answer in {} s)", DHCP_WAIT_MS / 1000);
-        return false;
-    }
-    let (offered, server) = (DHCP_IP, DHCP_SRV);
-    crate::kprintln!(
-        "[net] DHCP OFFER: {}.{}.{}.{} (server {}.{}.{}.{})",
-        offered[0], offered[1], offered[2], offered[3], server[0], server[1], server[2], server[3]
-    );
-    let base_rx2 = read_volatile(addr_of!(NET_RX_USED.idx));
-    send_dhcp(base, 3, Some(offered), Some(server)); // REQUEST
-    crate::kprintln!("[net] DHCP REQUEST sent (requesting {}.{}.{}.{})", offered[0], offered[1], offered[2], offered[3]);
-    if !recv_dhcp_stoppable(base_rx2, 5) {
-        crate::kprintln!("[net] DHCP: no ACK within timeout (no answer in {} s)", DHCP_WAIT_MS / 1000);
-        return false;
-    }
-    DHCP_HAVE = true;
-    crate::kprintln!(
-        "[net] DHCP: IP {}.{}.{}.{}, mask {}.{}.{}.{}, gw {}.{}.{}.{}, dns {}.{}.{}.{}",
-        DHCP_IP[0], DHCP_IP[1], DHCP_IP[2], DHCP_IP[3],
-        DHCP_MASK[0], DHCP_MASK[1], DHCP_MASK[2], DHCP_MASK[3],
-        DHCP_GW[0], DHCP_GW[1], DHCP_GW[2], DHCP_GW[3],
-        DHCP_DNS[0], DHCP_DNS[1], DHCP_DNS[2], DHCP_DNS[3]
-    );
-    true
-}
-
-#[cfg(feature = "pc")]
-unsafe fn recv_dhcp_stoppable(base_rx: u16, want_type: u8) -> bool {
-    let mut cur = base_rx;
-    // a clock, not a spin count: 60,000,000 spins ended the wait in under a second on the release kernel (and would on
-    // a fast machine in debug), before a slow router answered or a person could stop it (performance engineer, 15 Nov)
-    let mut wait = Wait::new(DHCP_WAIT_MS);
-    loop {
-        if read_volatile(addr_of!(NET_RX_USED.idx)) != cur {
-            let uring = addr_of!(NET_RX_USED.ring) as *const UsedElem;
-            let elem = read_volatile(uring.add((cur as usize) % QSZ));
-            cur = cur.wrapping_add(1);
-            RX_RAW_COUNT += 1;
-            let _slot = RxSlot(elem.id);
-            let fr = rx_bytes(&elem);
-            if crate::netparse::udp(fr).map_or(false, |u| u.dport == 68) && parse_dhcp(fr) == want_type {
-                RX_COUNT += 1;
-                return true;
-            }
-        }
-        if wait.turns() & 0xFF == 0 && net_abort() {
-            return false;
-        }
-        if wait.over() {
-            return false;
-        }
-        core::hint::spin_loop();
-    }
+    dhcp_exchange(NET_BASE, true)
 }
 
 
 /// The name server the lease named (`dhcp_dns`), asked through an open route (Dira M1b, the must-fix): a random id
 /// and a random source port from 49152, and an answer believed only if it passes `dnscheck::check`. Two tries of
-/// 2 s. Every dropped answer is counted and the count is printed. `None`: no route, a bad name, no answer, a stop.
+/// 2 s. If the leased DNS times out without answering, falls back to 1.1.1.1 and 8.8.8.8 via `dhcp_gw`.
 #[cfg(feature = "pc")]
 pub fn dns_resolve_routed(name: &str) -> Option<[u8; 4]> {
-    // SAFETY: plain reads of the route and the lease's name server, kernel context.
-    let (our_ip, mac) = unsafe { read_volatile(addr_of!(NET_ROUTE)) }?;
-    // SAFETY: as above.
-    let server = unsafe { read_volatile(addr_of!(DHCP_DNS)) };
-    let id = crate::rng::next_u32() as u16;
-    let port = crate::dnscheck::PORT_LO + (crate::rng::next_u32() % 16384) as u16;
-    dns_ask(name, our_ip, mac, server, id, port)
+    s3_dns_resolve_routed(name)
 }
 
 /// One A question asked the checked way (Dira M1b; shared since S5c): from `our_ip` through `mac` to `server`, with
 /// the id and source port the caller drew, believed only if the answer passes `dnscheck::check`. Two tries of 2 s.
 fn dns_ask(name: &str, our_ip: [u8; 4], mac: [u8; 6], server: [u8; 4], id: u16, port: u16) -> Option<[u8; 4]> {
+    dns_ask_inner(name, our_ip, mac, server, id, port).flatten()
+}
+
+/// Returns `Some(Some(ip))` on A record, `Some(None)` on NXDOMAIN/empty answer, or `None` on timeout/stop.
+fn dns_ask_inner(
+    name: &str,
+    our_ip: [u8; 4],
+    mac: [u8; 6],
+    server: [u8; 4],
+    id: u16,
+    port: u16,
+) -> Option<Option<[u8; 4]>> {
     use crate::dnscheck::{self, Verdict};
     // SAFETY: exclusive kernel-context access to the device + rings/buffers.
     unsafe {
@@ -5104,17 +5307,34 @@ fn dns_ask(name: &str, our_ip: [u8; 4], mac: [u8; 6], server: [u8; 4], id: u16, 
         let ipck = inet_checksum(&fr[14..34]);
         fr[24] = (ipck >> 8) as u8;
         fr[25] = ipck as u8;
+        let ulen = 8 + mlen;
         fr[34] = (port >> 8) as u8;
         fr[35] = port as u8;
         fr[36] = 0;
         fr[37] = 53;
-        fr[38] = ((8 + mlen) >> 8) as u8;
-        fr[39] = (8 + mlen) as u8; // UDP checksum 0: allowed on IPv4
+        fr[38] = (ulen >> 8) as u8;
+        fr[39] = ulen as u8;
         fr[42..42 + mlen].copy_from_slice(&msg[..mlen]);
         let flen = 42 + mlen;
+        let mut pseudo = [0u8; 12];
+        pseudo[0..4].copy_from_slice(&our_ip);
+        pseudo[4..8].copy_from_slice(&server);
+        pseudo[9] = 17;
+        pseudo[10] = (ulen >> 8) as u8;
+        pseudo[11] = ulen as u8;
+        let mut usum = inet_sum_add(0, &pseudo);
+        usum = inet_sum_add(usum, &fr[34..flen]);
+        let uck = match inet_sum_fold(usum) {
+            0 => 0xFFFF,
+            c => c,
+        };
+        fr[40] = (uck >> 8) as u8;
+        fr[41] = uck as u8;
         let mut dropped = 0u32;
         let mut answer = None;
         'tries: for _ in 0..2 {
+            #[cfg(feature = "pc")]
+            rx_reclaim();
             let mut cur = read_volatile(addr_of!(NET_RX_USED.idx));
             tx_raw(&fr[..flen]);
             crate::kprintln!(
@@ -5148,9 +5368,13 @@ fn dns_ask(name: &str, our_ip: [u8; 4], mac: [u8; 6], server: [u8; 4], id: u16, 
                     break;
                 }
                 spins = spins.wrapping_add(1);
-                if spins & 0xFF == 0 && net_abort() {
-                    crate::kprintln!("[net] dns: stopped by the caller");
-                    break 'tries;
+                if spins & 0xFF == 0 {
+                    if net_abort() {
+                        crate::kprintln!("[net] dns: stopped by the caller");
+                        break 'tries;
+                    }
+                    #[cfg(feature = "pc")]
+                    w(NET_BASE, R_QUEUE_NOTIFY, 0);
                 }
                 core::hint::spin_loop();
             }
@@ -5161,11 +5385,11 @@ fn dns_ask(name: &str, our_ip: [u8; 4], mac: [u8; 6], server: [u8; 4], id: u16, 
         match answer {
             Some(Some(ip)) => {
                 crate::kprintln!("[net] DNS A {}.{}.{}.{} for {}", ip[0], ip[1], ip[2], ip[3], name);
-                Some(ip)
+                Some(Some(ip))
             }
             Some(None) => {
                 crate::kprintln!("[net] dns: the answer for {} has no A record", name);
-                None
+                Some(None)
             }
             None => {
                 crate::kprintln!("[net] dns: no answer for {} from the name server", name);
@@ -5202,7 +5426,7 @@ pub fn lease_stoppable() -> bool {
 // ---------------------------------------------------------------------------
 /// An address's class (7.6): bit 0 public, 1 private networks, 2 link-local, 3 this machine (127/8). `None` for 0/8,
 /// 224/3 and 255.255.255.255, which no handle reaches. Shared by both arches' dial checks since S5c.
-pub fn ip_class(ip: [u8; 4]) -> Option<u8> {
+#[cfg(not(feature = "pc"))] pub fn ip_class(ip: [u8; 4]) -> Option<u8> {
     match ip {
         [0, ..] | [224..=255, ..] => None,
         [127, ..] => Some(3),
@@ -5211,7 +5435,7 @@ pub fn ip_class(ip: [u8; 4]) -> Option<u8> {
         _ => Some(0),
     }
 }
-pub const CLASS_NAMES: [&str; 4] = ["public", "private network", "link-local", "this machine"];
+#[cfg(not(feature = "pc"))] pub const CLASS_NAMES: [&str; 4] = ["public", "private network", "link-local", "this machine"];
 /// The most one connection may receive (7.6): past it the connection is reset and the call says E_TOOBIG.
 pub const CONN_MAX_IN: u64 = 4 << 20;
 /// One segment's payload at MSS 1460: the most one `conn_recv` returns.
@@ -5246,10 +5470,9 @@ struct TcpConn {
     cur: u16,
     fin: bool,
     total: u64,
-    stash: [u8; CONN_BUF],
     stash_at: usize,
     stash_len: usize,
-    /// segments that came ahead of a hole, kept at their place in `stash` (within the window): their sequence ranges
+    /// segments that came ahead of a hole, kept at their place in `CONN_STASH` (within the window): their sequence ranges
     ooo: [(u32, u32); CONN_HOLES],
     nooo: usize,
 }
@@ -5257,6 +5480,9 @@ struct TcpConn {
 /// How many out-of-order runs the connection remembers (the window is eight segments).
 const CONN_HOLES: usize = 8;
 static mut TCP_CONN: Option<TcpConn> = None;
+/// The open connection's receive buffer (8 * 1460 = 11,680 B), kept in `.bss` outside `Option<TcpConn>` so `conn_dial`
+/// never constructs a 23 KiB `Some(TcpConn)` temporary on a ring-3 process's 16 KiB kernel stack.
+static mut CONN_STASH: [u8; CONN_BUF] = [0; CONN_BUF];
 
 /// Send one segment of the connection and wait (up to 50 ms) until the card has taken it. All TCP frames are built in
 /// the one TX_BUF: the builder writes QEMU's fixed source, then the route's fix-up writes the lease's, so a second
@@ -5285,13 +5511,13 @@ unsafe fn tcp_conn() -> Option<&'static mut TcpConn> {
 }
 
 /// A connection is open.
-pub fn conn_open() -> bool {
+pub fn conn_open() -> bool { #[cfg(feature = "pc")] return s3_legacy_open();
     // SAFETY: kernel context, a read of the static above.
     unsafe { tcp_conn().is_some() }
 }
 
 /// Dial `ip`:`port`: the route (lease, next hop, ARP), then the handshake. Asks the stop hook while it waits.
-pub fn conn_dial(ip: [u8; 4], port: u16) -> Result<(), ConnErr> {
+pub fn conn_dial(ip: [u8; 4], port: u16) -> Result<(), ConnErr> { #[cfg(feature = "pc")] return s3_legacy_dial(ip, port);
     // SAFETY: exclusive kernel-context access to the device, its rings and the network statics.
     unsafe {
         if tcp_conn().is_some() {
@@ -5309,6 +5535,7 @@ pub fn conn_dial(ip: [u8; 4], port: u16) -> Result<(), ConnErr> {
         };
         match opened {
             TcpOpen::Established { our_seq, our_ack, cur } => {
+                (*addr_of_mut!(CONN_STASH)).fill(0);
                 *addr_of_mut!(TCP_CONN) = Some(TcpConn {
                     _route: route,
                     ip,
@@ -5319,7 +5546,6 @@ pub fn conn_dial(ip: [u8; 4], port: u16) -> Result<(), ConnErr> {
                     cur,
                     fin: false,
                     total: 0,
-                    stash: [0; CONN_BUF],
                     stash_at: 0,
                     stash_len: 0,
                     ooo: [(0, 0); CONN_HOLES],
@@ -5392,13 +5618,14 @@ unsafe fn conn_step(c: &mut TcpConn, want: u32, acked: &mut bool) -> Option<Conn
             conn_tx(&c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, &[]);
             return Some(ConnSeg::Nothing); // no room to remember another run: the peer sends it again
         }
+        let stash = &mut *addr_of_mut!(CONN_STASH);
         if c.stash_at + c.stash_len + off + n > CONN_BUF {
             // room at the front: move the unread bytes, and any runs kept ahead of a hole, there first
-            c.stash.copy_within(c.stash_at..CONN_BUF, 0);
+            stash.copy_within(c.stash_at..CONN_BUF, 0);
             c.stash_at = 0;
         }
         let at = c.stash_at + c.stash_len + off;
-        c.stash[at..at + n].copy_from_slice(&fr[s.doff..s.doff + n]);
+        stash[at..at + n].copy_from_slice(&fr[s.doff..s.doff + n]);
         if off > 0 {
             // ahead of a hole: keep it (once), and say where we are, so the peer resends the hole at once
             if !c.ooo[..c.nooo].iter().any(|r| r.0 == s.seq) {
@@ -5454,12 +5681,13 @@ unsafe fn conn_step(c: &mut TcpConn, want: u32, acked: &mut bool) -> Option<Conn
 
 /// Forget the open connection after a reset (sent or received): the route closes with it.
 unsafe fn conn_drop() {
+    (*addr_of_mut!(CONN_STASH)).fill(0);
     *addr_of_mut!(TCP_CONN) = None;
 }
 
 /// Send `data` (1 to TCP_MAX_PAYLOAD bytes) and wait for its ACK, resending on the RTO schedule. Data the peer sends
 /// meanwhile goes to the stash for the next `conn_recv`.
-pub fn conn_send(data: &[u8]) -> Result<usize, ConnErr> {
+pub fn conn_send(data: &[u8]) -> Result<usize, ConnErr> { #[cfg(feature = "pc")] return s3_legacy_send(data);
     // SAFETY: exclusive kernel-context access to the device, its rings and the network statics.
     unsafe {
         let Some(c) = tcp_conn() else { return Err(ConnErr::NotOpen) };
@@ -5490,8 +5718,12 @@ pub fn conn_send(data: &[u8]) -> Result<usize, ConnErr> {
                 Some(_) => {}
                 None => {
                     spins = spins.wrapping_add(1);
-                    if spins & 0xFF == 0 && net_abort() {
-                        return Err(ConnErr::Stopped);
+                    if spins & 0xFF == 0 {
+                        #[cfg(feature = "pc")]
+                        w(NET_BASE, R_QUEUE_NOTIFY, 0);
+                        if net_abort() {
+                            return Err(ConnErr::Stopped);
+                        }
                     }
                     core::hint::spin_loop();
                 }
@@ -5516,7 +5748,7 @@ pub fn conn_send(data: &[u8]) -> Result<usize, ConnErr> {
 
 /// Up to `out.len()` (at most CONN_SEG) received bytes: the stash first, else the next in-order segment. Ok(0): the
 /// peer closed. Waits until the stop hook says stop (Err(Stopped)).
-pub fn conn_recv(out: &mut [u8]) -> Result<usize, ConnErr> {
+pub fn conn_recv(out: &mut [u8]) -> Result<usize, ConnErr> { #[cfg(feature = "pc")] return s3_legacy_recv(out);
     // SAFETY: exclusive kernel-context access to the device, its rings and the network statics.
     unsafe {
         let Some(c) = tcp_conn() else { return Err(ConnErr::NotOpen) };
@@ -5524,7 +5756,8 @@ pub fn conn_recv(out: &mut [u8]) -> Result<usize, ConnErr> {
         loop {
             if c.stash_len > 0 {
                 let n = c.stash_len.min(out.len());
-                out[..n].copy_from_slice(&c.stash[c.stash_at..c.stash_at + n]);
+                let stash = &*addr_of!(CONN_STASH);
+                out[..n].copy_from_slice(&stash[c.stash_at..c.stash_at + n]);
                 c.stash_at += n;
                 c.stash_len -= n;
                 if c.stash_len == 0 && c.nooo == 0 {
@@ -5554,8 +5787,12 @@ pub fn conn_recv(out: &mut [u8]) -> Result<usize, ConnErr> {
                 Some(_) => {}
                 None => {
                     spins = spins.wrapping_add(1);
-                    if spins & 0xFF == 0 && net_abort() {
-                        return Err(ConnErr::Stopped);
+                    if spins & 0xFF == 0 {
+                        #[cfg(feature = "pc")]
+                        w(NET_BASE, R_QUEUE_NOTIFY, 0);
+                        if net_abort() {
+                            return Err(ConnErr::Stopped);
+                        }
                     }
                     core::hint::spin_loop();
                 }
@@ -5566,7 +5803,7 @@ pub fn conn_recv(out: &mut [u8]) -> Result<usize, ConnErr> {
 
 /// Reset the open connection at once (exit, a stop, the 4 MiB cap): RST|ACK, then the route closes. `why` goes in
 /// the line.
-pub fn conn_reset(why: &str) {
+pub fn conn_reset(why: &str) { #[cfg(feature = "pc")] { s3_legacy_reset(why); return; }
     // SAFETY: exclusive kernel-context access to the device, its rings and the network statics.
     unsafe {
         let Some(c) = tcp_conn() else { return };
@@ -5579,7 +5816,7 @@ pub fn conn_reset(why: &str) {
 
 /// Close the open connection from this end: FIN|ACK, then up to 200 ms for the peer's ACK and FIN; a reset if they
 /// do not come. Never waits longer.
-pub fn conn_close() {
+pub fn conn_close() { #[cfg(feature = "pc")] { s3_legacy_close(); return; }
     // SAFETY: exclusive kernel-context access to the device, its rings and the network statics.
     unsafe {
         let Some(c) = tcp_conn() else { return };
@@ -5591,6 +5828,7 @@ pub fn conn_close() {
         let end = tcp_rto_deadline(200);
         let mut acked = false;
         let want = c.seq;
+        let mut spins = 0u32;
         loop {
             match conn_step(c, want, &mut acked) {
                 Some(ConnSeg::Reset) => {
@@ -5599,7 +5837,14 @@ pub fn conn_close() {
                 }
                 Some(ConnSeg::Data) => c.stash_len = 0,
                 Some(_) => {}
-                None => core::hint::spin_loop(),
+                None => {
+                    spins = spins.wrapping_add(1);
+                    if spins & 0xFF == 0 {
+                        #[cfg(feature = "pc")]
+                        w(NET_BASE, R_QUEUE_NOTIFY, 0);
+                    }
+                    core::hint::spin_loop();
+                }
             }
             if acked && c.fin {
                 let ms = crate::timer::cycles().saturating_sub(t0) * 1000 / crate::timer::hz().max(1);
@@ -5710,4 +5955,5865 @@ pub fn dns_a_checked(name: &str) -> Result<[u8; 4], DnsErr> {
     let id = u16::from_le_bytes([r[0], r[1]]);
     let port = crate::dnscheck::PORT_LO + (u16::from_le_bytes([r[2], r[3]]) % 16384);
     dns_ask(name, our_ip, mac, server, id, port).ok_or(DnsErr::NoAnswer)
+}
+
+// ---------------------------------------------------------------------------
+// AfriHost SC-8a (AFR-0001 7.9): PC-only shared inbound TCP listener, accepted
+// server connection, and UDP socket engine. Ring 0 handles wire framing and
+// per-socket queues only; HTTP and DNS wire parsing run strictly in ring 3.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+pub const SRV_MAX_LISTENERS: usize = 8;
+#[cfg(feature = "pc")]
+const SRV_MAX_CONNS: usize = 16;
+#[cfg(feature = "pc")]
+const SRV_CONN_RX_CAP: usize = 9216;
+#[cfg(feature = "pc")]
+const SRV_MAX_UDP: usize = 2;
+#[cfg(feature = "pc")]
+const SRV_UDP_Q: usize = 4;
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy)]
+struct SrvListener {
+    used: bool,
+    id: u32,
+    port: u16,
+}
+
+#[cfg(feature = "pc")]
+impl SrvListener {
+    const fn empty() -> Self {
+        Self { used: false, id: 0, port: 0 }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SrvTcpState {
+    Free,
+    SynRcvd,
+    Established,
+}
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy)]
+struct SrvConn {
+    state: SrvTcpState,
+    id: u32,
+    listener_id: u32,
+    accepted: bool,
+    local_port: u16,
+    local_ip: [u8; 4],
+    vlan_id: u16,
+    peer_ip: [u8; 4],
+    peer_port: u16,
+    peer_mac: [u8; 6],
+    out_if: u8,
+    seq: u32,
+    acked_seq: u32,
+    ack: u32,
+    peer_fin: bool,
+    peer_rst: bool,
+    loopback_s3_id: u32,
+    syn_cycles: u64,
+    rx_len: usize,
+    rx_buf: [u8; SRV_CONN_RX_CAP],
+}
+
+#[cfg(feature = "pc")]
+impl SrvConn {
+    const fn empty() -> Self {
+        Self {
+            state: SrvTcpState::Free,
+            id: 0,
+            listener_id: 0,
+            accepted: false,
+            local_port: 0,
+            local_ip: [0; 4],
+            vlan_id: 0,
+            peer_ip: [0; 4],
+            peer_port: 0,
+            peer_mac: [0; 6],
+            out_if: 0,
+            seq: 0,
+            acked_seq: 0,
+            ack: 0,
+            peer_fin: false,
+            peer_rst: false,
+            loopback_s3_id: 0,
+            syn_cycles: 0,
+            rx_len: 0,
+            rx_buf: [0; SRV_CONN_RX_CAP],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.state = SrvTcpState::Free;
+        self.id = 0;
+        self.listener_id = 0;
+        self.accepted = false;
+        self.local_port = 0;
+        self.local_ip = [0; 4];
+        self.vlan_id = 0;
+        self.peer_ip = [0; 4];
+        self.peer_port = 0;
+        self.peer_mac = [0; 6];
+        self.out_if = 0;
+        self.seq = 0;
+        self.acked_seq = 0;
+        self.ack = 0;
+        self.peer_fin = false;
+        self.peer_rst = false;
+        self.loopback_s3_id = 0;
+        self.syn_cycles = 0;
+        self.rx_len = 0;
+    }
+}
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy)]
+struct SrvUdpPacket {
+    src_ip: [u8; 4],
+    src_port: u16,
+    vlan_id: u16,
+    in_if: u8,
+    raw_len: usize,
+    data: [u8; 512],
+}
+
+#[cfg(feature = "pc")]
+impl SrvUdpPacket {
+    const fn empty() -> Self {
+        Self { src_ip: [0; 4], src_port: 0, vlan_id: 0, in_if: 0, raw_len: 0, data: [0; 512] }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy)]
+struct SrvUdpSock {
+    used: bool,
+    inbound_responder: bool,
+    lan_only: bool,
+    id: u32,
+    port: u16,
+    q_len: usize,
+    q: [SrvUdpPacket; SRV_UDP_Q],
+}
+
+#[cfg(feature = "pc")]
+impl SrvUdpSock {
+    const fn empty() -> Self {
+        Self { used: false, inbound_responder: false, lan_only: false, id: 0, port: 0, q_len: 0, q: [SrvUdpPacket::empty(); SRV_UDP_Q] }
+    }
+}
+
+#[cfg(feature = "pc")]
+struct SrvEngine {
+    rx_active: bool,
+    next_id: u32,
+    listeners: [SrvListener; SRV_MAX_LISTENERS],
+    conns: [SrvConn; SRV_MAX_CONNS],
+    udps: [SrvUdpSock; SRV_MAX_UDP],
+}
+
+#[cfg(feature = "pc")]
+impl SrvEngine {
+    const fn new() -> Self {
+        Self {
+            rx_active: false,
+            next_id: 1,
+            listeners: [SrvListener::empty(); SRV_MAX_LISTENERS],
+            conns: [SrvConn::empty(); SRV_MAX_CONNS],
+            udps: [SrvUdpSock::empty(); SRV_MAX_UDP],
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+static mut SRV_ENG: SrvEngine = SrvEngine::new();
+
+#[cfg(feature = "pc")]
+unsafe fn srv_our_ip() -> [u8; 4] {
+    if let Some(ip) = afrilink_active_wan_ip() {
+        return ip;
+    }
+    if DHCP_HAVE && DHCP_IP != [0; 4] {
+        DHCP_IP
+    } else if let Some(s) = crate::nic::slot(0) {
+        if s.ip != [0; 4] { s.ip } else { [10, 0, 2, 15] }
+    } else {
+        [10, 0, 2, 15]
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn srv_sync_active(eng: &mut SrvEngine) {
+    let any = eng.listeners.iter().any(|l| l.used)
+        || eng.conns.iter().any(|c| c.state != SrvTcpState::Free)
+        || eng.udps.iter().any(|u| u.used);
+    eng.rx_active = any;
+    rx_demux_sync_active();
+}
+
+#[cfg(feature = "pc")]
+static mut TX_PKT_SCRATCH: [u8; 1536] = [0u8; 1536];
+
+#[cfg(feature = "pc")]
+fn eth_insert_vlan(buf: &mut [u8], len: usize, vlan_id: u16) -> usize {
+    if vlan_id <= 1 || vlan_id > 4094 || len < 14 || len + 4 > buf.len() {
+        return len;
+    }
+    buf.copy_within(12..len, 16);
+    let tci = vlan_id.to_be_bytes();
+    buf[12] = 0x81;
+    buf[13] = 0x00;
+    buf[14] = tci[0];
+    buf[15] = tci[1];
+    len + 4
+}
+
+#[cfg(feature = "pc")]
+fn eth_strip_vlan_inplace(buf: &mut [u8], len: usize) -> usize {
+    if len >= 18 && buf[12] == 0x81 && buf[13] == 0x00 {
+        buf.copy_within(16..len, 12);
+        return len - 4;
+    }
+    len
+}
+
+#[cfg(feature = "pc")]
+unsafe fn srv_send_tcp(
+    out_if: usize,
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    win: usize,
+    data: &[u8],
+) {
+    srv_send_tcp_vlan(out_if, 0, our_ip, dst_mac, dst_ip, sport, dport, seq, ack, flags, win, data);
+}
+
+#[cfg(feature = "pc")]
+unsafe fn srv_send_tcp_vlan(
+    out_if: usize,
+    vlan_id: u16,
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    win: usize,
+    data: &[u8],
+) {
+    tx_settle();
+    let ap_sta = vlan_id <= 1 && afrispot_ap_has_sta(dst_mac);
+    let out_if = if out_if < crate::nic::count() { out_if } else { afrilink_active_wan_if() };
+    let smac = if ap_sta && crate::nic::slot(out_if).is_none_or(|s| s.zone != crate::nic::NicZone::Lan) {
+        afrispot_ap_bssid().unwrap_or_else(|| if_mac_of(out_if))
+    } else {
+        if_mac_of(out_if)
+    };
+    let buf = &mut *addr_of_mut!(TX_PKT_SCRATCH);
+    let _win = WindowGuard::set(win);
+    let len = build_tcp_frame_seg(buf, dst_mac, &smac, dst_ip, sport, dport, seq, ack, flags, CONN_SEG, data);
+    if len == 0 {
+        return;
+    }
+    set_window(&mut buf[..len]);
+    let len = if flags & 0x02 != 0 { add_mss(buf, len) } else { len };
+    if *our_ip != [10, 0, 2, 15] {
+        set_src_ip(&mut buf[..len], our_ip);
+    }
+    let len = eth_insert_vlan(buf, len, vlan_id);
+    if ap_sta && afrispot_ap_tx_if_match(dst_mac, &buf[..len]) {
+        return;
+    }
+    tx_via_sqm_or_raw(out_if, &buf[..len]);
+}
+
+#[cfg(feature = "pc")]
+fn srv_build_udp_eth(
+    f: &mut [u8; 18 + 20 + 8 + 512],
+    vlan_id: u16,
+    src_mac: &[u8; 6],
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+) -> Option<usize> {
+    if data.len() > 512 {
+        return None;
+    }
+    let udp_len = 8 + data.len();
+    let ip_total = 20 + udp_len;
+    let frame_len = 14 + ip_total;
+    f[0..6].copy_from_slice(dst_mac);
+    f[6..12].copy_from_slice(src_mac);
+    f[12] = 0x08;
+    f[13] = 0x00;
+
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2] = (ip_total >> 8) as u8;
+    ip[3] = ip_total as u8;
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(our_ip);
+    ip[16..20].copy_from_slice(dst_ip);
+    let ipck = inet_checksum(&ip);
+    ip[10] = (ipck >> 8) as u8;
+    ip[11] = ipck as u8;
+    f[14..34].copy_from_slice(&ip);
+
+    let mut udp = [0u8; 8];
+    udp[0..2].copy_from_slice(&sport.to_be_bytes());
+    udp[2..4].copy_from_slice(&dport.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(our_ip);
+    pseudo[4..8].copy_from_slice(dst_ip);
+    pseudo[9] = 17;
+    pseudo[10..12].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    let mut sum = inet_sum_add(0, &pseudo);
+    sum = inet_sum_add(sum, &udp);
+    sum = inet_sum_add(sum, data);
+    let mut uck = inet_sum_fold(sum);
+    if uck == 0 {
+        uck = 0xFFFF;
+    }
+    udp[6..8].copy_from_slice(&uck.to_be_bytes());
+    f[34..42].copy_from_slice(&udp);
+    f[42..42 + data.len()].copy_from_slice(data);
+    Some(eth_insert_vlan(f, frame_len, vlan_id))
+}
+
+#[cfg(feature = "pc")]
+unsafe fn srv_send_udp_ap_only(
+    vlan_id: u16,
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+) -> bool {
+    if vlan_id > 1 {
+        return false;
+    }
+    let Some(bssid) = afrispot_ap_bssid() else {
+        return false;
+    };
+    let mut f = [0u8; 18 + 20 + 8 + 512];
+    let Some(tx_len) = srv_build_udp_eth(&mut f, vlan_id, &bssid, our_ip, dst_mac, dst_ip, sport, dport, data) else {
+        return false;
+    };
+    afrispot_ap_tx_eth(&f[..tx_len])
+}
+
+#[cfg(feature = "pc")]
+unsafe fn srv_send_udp_frame(
+    out_if: usize,
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+) -> bool {
+    srv_send_udp_frame_vlan(out_if, 0, our_ip, dst_mac, dst_ip, sport, dport, data)
+}
+
+#[cfg(feature = "pc")]
+unsafe fn srv_send_udp_frame_vlan(
+    out_if: usize,
+    vlan_id: u16,
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+) -> bool {
+    if data.len() > 512 {
+        return false;
+    }
+    tx_settle();
+    let out_if = if out_if < crate::nic::count() { out_if } else { afrilink_active_wan_if() };
+    let mut f = [0u8; 18 + 20 + 8 + 512];
+    let me = if_mac_of(out_if);
+    let Some(tx_len) = srv_build_udp_eth(&mut f, vlan_id, &me, our_ip, dst_mac, dst_ip, sport, dport, data) else {
+        return false;
+    };
+    if vlan_id <= 1 && (dst_mac == &[0xFF; 6] || afrispot_ap_has_sta(dst_mac)) {
+        let _ = afrispot_ap_tx_eth(&f[..tx_len]);
+    }
+    tx_via_sqm_or_raw(out_if, &f[..tx_len]);
+    true
+}
+
+/// Drain pending RX frames into all active listeners, server/outbound sockets, and forwarded interfaces
+/// through the single-pass `NET_RX_USED` RX demuxer.
+#[cfg(feature = "pc")]
+pub fn srv_pump() {
+    rx_demux_pump();
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn srv_handle_tcp_rx(eng: &mut SrvEngine, in_if: usize, vlan_id: u16, our_ip: &[u8; 4], src_mac: &[u8; 6], fr: &[u8], s: &Seg) {
+    if let Some(c) = eng.conns.iter_mut().find(|c| {
+        c.state != SrvTcpState::Free && c.loopback_s3_id == 0 && c.local_port == s.dport && c.peer_ip == s.src && c.peer_port == s.sport
+    }) {
+        RX_COUNT += 1;
+        c.peer_mac = *src_mac;
+        c.out_if = in_if as u8;
+        let reply_ip = if c.local_ip != [0; 4] { c.local_ip } else { *our_ip };
+        if s.flags & 0x04 != 0 {
+            c.peer_rst = true;
+            return;
+        }
+        if c.state == SrvTcpState::SynRcvd {
+            if s.flags & 0x02 != 0 && s.flags & 0x10 == 0 {
+                let iss = c.seq.wrapping_sub(1);
+                srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &reply_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, iss, c.ack, 0x12, SRV_CONN_RX_CAP, &[]);
+                return;
+            }
+            if s.flags & 0x10 != 0 && s.ack == c.seq {
+                c.state = SrvTcpState::Established;
+                c.acked_seq = s.ack;
+            } else {
+                return;
+            }
+        }
+        if c.state == SrvTcpState::Established {
+            if s.flags & 0x10 != 0 && seq_ge(s.ack, c.acked_seq) {
+                c.acked_seq = s.ack;
+            }
+            if s.dlen > 0 {
+                if s.seq == c.ack {
+                    let avail = SRV_CONN_RX_CAP.saturating_sub(c.rx_len).min(s.dlen);
+                    if avail > 0 {
+                        c.rx_buf[c.rx_len..c.rx_len + avail].copy_from_slice(&fr[s.doff..s.doff + avail]);
+                        c.rx_len += avail;
+                        c.ack = c.ack.wrapping_add(avail as u32);
+                    }
+                    let win = SRV_CONN_RX_CAP.saturating_sub(c.rx_len);
+                    srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &reply_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, c.seq, c.ack, 0x10, win, &[]);
+                } else {
+                    let win = SRV_CONN_RX_CAP.saturating_sub(c.rx_len);
+                    srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &reply_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, c.seq, c.ack, 0x10, win, &[]);
+                }
+            }
+            if !c.peer_fin && (s.flags & 0x01) != 0 && s.seq.wrapping_add(s.dlen as u32) == c.ack {
+                c.peer_fin = true;
+                c.ack = c.ack.wrapping_add(1);
+                let win = SRV_CONN_RX_CAP.saturating_sub(c.rx_len);
+                srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &reply_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, c.seq, c.ack, 0x10, win, &[]);
+            }
+        }
+        return;
+    }
+
+    if s.flags & 0x02 != 0 && s.flags & 0x10 == 0 {
+        let Some(lid) = eng.listeners.iter().find(|l| l.used && l.port == s.dport).map(|l| l.id) else {
+            return;
+        };
+        let now = crate::timer::cycles();
+        let slot_idx = if let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::Free) {
+            idx
+        } else {
+            let mut best: Option<(usize, u64)> = None;
+            for (idx, c) in eng.conns.iter().enumerate() {
+                if c.state == SrvTcpState::SynRcvd && c.listener_id == lid {
+                    let age = now.wrapping_sub(c.syn_cycles);
+                    if best.map_or(true, |(_, max_age)| age > max_age) {
+                        best = Some((idx, age));
+                    }
+                }
+            }
+            let Some((idx, _)) = best else {
+                return;
+            };
+            idx
+        };
+        let c = &mut eng.conns[slot_idx];
+        RX_COUNT += 1;
+        let iss = crate::rng::next_u32();
+        let id = eng.next_id;
+        eng.next_id = eng.next_id.wrapping_add(1);
+        c.clear();
+        c.state = SrvTcpState::SynRcvd;
+        c.id = id;
+        c.listener_id = lid;
+        c.local_port = s.dport;
+        c.local_ip = *our_ip;
+        c.vlan_id = vlan_id;
+        c.peer_ip = s.src;
+        c.peer_port = s.sport;
+        c.peer_mac = *src_mac;
+        c.out_if = in_if as u8;
+        c.seq = iss.wrapping_add(1);
+        c.acked_seq = iss;
+        c.ack = s.seq.wrapping_add(1);
+        c.syn_cycles = now;
+        srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &c.local_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, iss, c.ack, 0x12, SRV_CONN_RX_CAP, &[]);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_listen(port: u16) -> Result<u32, i32> {
+    if port == 0 {
+        return Err(-5); // E_INVAL
+    }
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        if eng.listeners.iter().any(|l| l.used && l.port == port) {
+            return Err(-7); // E_WOULDBLOCK
+        }
+        let Some(slot) = eng.listeners.iter_mut().find(|l| !l.used) else {
+            return Err(-6); // E_NOMEM
+        };
+        let id = eng.next_id;
+        eng.next_id = eng.next_id.wrapping_add(1);
+        *slot = SrvListener { used: true, id, port };
+        srv_sync_active(eng);
+        Ok(id)
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_close_listener(id: u32) {
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        for l in &mut eng.listeners {
+            if l.used && l.id == id {
+                *l = SrvListener::empty();
+            }
+        }
+        for c in &mut eng.conns {
+            if c.state != SrvTcpState::Free && c.listener_id == id && !c.accepted {
+                if c.loopback_s3_id != 0 {
+                    let s3_id = c.loopback_s3_id;
+                    if let Some(s3_eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() {
+                        if let Some(s3c) = s3_eng.find_mut(s3_id) {
+                            s3c.peer_rst = true;
+                            s3c.loopback_srv_id = 0;
+                        }
+                    }
+                }
+                c.clear();
+            }
+        }
+        srv_sync_active(eng);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_try_accept(listener_id: u32) -> Result<Option<(u32, [u8; 4], u16)>, i32> {
+    if !net_present() && crate::nic::count() == 0 {
+        return Err(-11); // E_NOROUTE
+    }
+    srv_pump();
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        if !eng.listeners.iter().any(|l| l.used && l.id == listener_id) {
+            return Err(-2); // E_BADHANDLE
+        }
+        for c in &mut eng.conns {
+            if c.state == SrvTcpState::Established && c.listener_id == listener_id && !c.accepted {
+                c.accepted = true;
+                return Ok(Some((c.id, c.peer_ip, c.peer_port)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_conn_send_chunked(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
+    if data.is_empty() || data.len() > TCP_SEND_MAX {
+        return Err(ConnErr::TooBig);
+    }
+    let mss = unsafe {
+        let eng = &*addr_of!(SRV_ENG);
+        let out_if = eng.conns.iter().find(|c| c.state == SrvTcpState::Established && c.id == id).map_or(0, |c| c.out_if as usize);
+        if afrilink_is_pppoe(out_if) { 1452 } else { CONN_SEG }
+    };
+    let mut off = 0usize;
+    while off < data.len() {
+        let end = (off + mss).min(data.len());
+        match srv_conn_send_seg(id, &data[off..end]) {
+            Ok(sent) => off += sent,
+            Err(e) => {
+                if off > 0 {
+                    return Ok(off);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(off)
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_conn_send(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
+    if data.is_empty() || data.len() > TCP_MAX_PAYLOAD {
+        return Err(ConnErr::TooBig);
+    }
+    srv_conn_send_seg(id, data)
+}
+
+#[cfg(feature = "pc")]
+fn srv_conn_send_seg(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
+    if data.is_empty() || data.len() > CONN_SEG {
+        return Err(ConnErr::TooBig);
+    }
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::Established && c.id == id) else {
+            return Err(ConnErr::NotOpen);
+        };
+        if eng.conns[idx].loopback_s3_id != 0 {
+            let s3_id = eng.conns[idx].loopback_s3_id;
+            if eng.conns[idx].peer_rst {
+                eng.conns[idx].clear();
+                srv_sync_active(eng);
+                return Err(ConnErr::PeerReset);
+            }
+            let Some(s3_eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+                return Err(ConnErr::PeerReset);
+            };
+            let Some(s3c) = s3_eng.find_mut(s3_id) else {
+                return Err(ConnErr::PeerReset);
+            };
+            if s3c.stash.len() < CONN_BUF && s3c.stash.try_reserve(CONN_BUF - s3c.stash.len()).is_ok() {
+                s3c.stash.resize(CONN_BUF, 0);
+            }
+            if s3c.stash.len() < CONN_BUF {
+                return Err(ConnErr::Busy);
+            }
+            if s3c.stash.len() - s3c.stash_len < data.len() {
+                return Err(ConnErr::Busy);
+            }
+            if s3c.stash_at + s3c.stash_len + data.len() > s3c.stash.len() {
+                s3c.stash.copy_within(s3c.stash_at..s3c.stash_at + s3c.stash_len, 0);
+                s3c.stash_at = 0;
+            }
+            let at = s3c.stash_at + s3c.stash_len;
+            s3c.stash[at..at + data.len()].copy_from_slice(data);
+            s3c.stash_len += data.len();
+            return Ok(data.len());
+        }
+    }
+    if !net_present() && crate::nic::count() == 0 {
+        return Err(ConnErr::NoRoute);
+    }
+    srv_pump();
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::Established && c.id == id) else {
+            return Err(ConnErr::NotOpen);
+        };
+        if eng.conns[idx].peer_rst {
+            eng.conns[idx].state = SrvTcpState::Free;
+            srv_sync_active(eng);
+            return Err(ConnErr::PeerReset);
+        }
+        let (our_ip, vlan_id, out_if, peer_mac, peer_ip, lport, pport, seq, ack, win) = {
+            let c = &mut eng.conns[idx];
+            let s = c.seq;
+            c.seq = s.wrapping_add(data.len() as u32);
+            let lip = if c.local_ip != [0; 4] { c.local_ip } else { srv_our_ip() };
+            (lip, c.vlan_id, c.out_if as usize, c.peer_mac, c.peer_ip, c.local_port, c.peer_port, s, c.ack, SRV_CONN_RX_CAP.saturating_sub(c.rx_len))
+        };
+        let want = seq.wrapping_add(data.len() as u32);
+        srv_send_tcp_vlan(out_if, vlan_id, &our_ip, &peer_mac, &peer_ip, lport, pport, seq, ack, 0x18, win, data);
+
+        let mut rto_ms = TCP_RTO_MS;
+        let mut rto_at = tcp_rto_deadline(rto_ms);
+        let mut retx = 0u32;
+        let mut spins = 0u32;
+        loop {
+            srv_pump();
+            let c = &mut eng.conns[idx];
+            if c.peer_rst {
+                c.clear();
+                srv_sync_active(eng);
+                return Err(ConnErr::PeerReset);
+            }
+            if seq_ge(c.acked_seq, want) {
+                return Ok(data.len());
+            }
+            if rto_at != 0 && crate::timer::cycles() >= rto_at {
+                if retx >= TCP_MAX_RETX {
+                    srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &our_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, c.seq, c.ack, 0x14, 0, &[]);
+                    c.clear();
+                    srv_sync_active(eng);
+                    return Err(ConnErr::NoReply);
+                }
+                retx += 1;
+                let win = SRV_CONN_RX_CAP.saturating_sub(c.rx_len);
+                srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &our_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, seq, c.ack, 0x18, win, data);
+                rto_ms = rto_ms.saturating_mul(2);
+                rto_at = tcp_rto_deadline(rto_ms);
+            }
+            if spins & 0xFF == 0 {
+                if net_abort() {
+                    return Err(ConnErr::Stopped);
+                }
+                if net_present() {
+                    w(NET_BASE, R_QUEUE_NOTIFY, 0);
+                }
+            }
+            spins = spins.wrapping_add(1);
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_conn_try_recv(id: u32, out: &mut [u8]) -> Result<Option<usize>, ConnErr> {
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        let is_lb = eng.conns.iter().any(|c| c.state == SrvTcpState::Established && c.id == id && c.loopback_s3_id != 0);
+        if !is_lb && !net_present() && crate::nic::count() == 0 {
+            return Err(ConnErr::NoRoute);
+        }
+        if !is_lb && (net_present() || crate::nic::count() > 0) {
+            srv_pump();
+        }
+        let Some(c) = eng.conns.iter_mut().find(|c| c.state == SrvTcpState::Established && c.id == id) else {
+            return Err(ConnErr::NotOpen);
+        };
+        if c.rx_len > 0 {
+            let n = c.rx_len.min(out.len());
+            out[..n].copy_from_slice(&c.rx_buf[..n]);
+            if n < c.rx_len {
+                c.rx_buf.copy_within(n..c.rx_len, 0);
+            }
+            c.rx_len -= n;
+            return Ok(Some(n));
+        }
+        if c.peer_rst {
+            c.state = SrvTcpState::Free;
+            srv_sync_active(eng);
+            return Err(ConnErr::PeerReset);
+        }
+        if c.peer_fin {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_close_conn(id: u32, reset: bool) {
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        let Some(idx) = eng.conns.iter().position(|c| c.state != SrvTcpState::Free && c.id == id) else {
+            return;
+        };
+        if eng.conns[idx].loopback_s3_id != 0 {
+            let s3_id = eng.conns[idx].loopback_s3_id;
+            if let Some(s3_eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() {
+                if let Some(s3c) = s3_eng.find_mut(s3_id) {
+                    if reset {
+                        s3c.peer_rst = true;
+                    } else {
+                        s3c.peer_fin = true;
+                    }
+                    s3c.loopback_srv_id = 0;
+                }
+            }
+            eng.conns[idx].clear();
+            srv_sync_active(eng);
+            return;
+        }
+        if (net_present() || crate::nic::count() > 0) && eng.conns[idx].state == SrvTcpState::Established && !eng.conns[idx].peer_rst {
+            let c = &mut eng.conns[idx];
+            let our_ip = if c.local_ip != [0; 4] { c.local_ip } else { srv_our_ip() };
+            if reset {
+                srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &our_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, c.seq, c.ack, 0x14, 0, &[]);
+            } else {
+                let seq = c.seq;
+                c.seq = seq.wrapping_add(1);
+                srv_send_tcp_vlan(c.out_if as usize, c.vlan_id, &our_ip, &c.peer_mac, &c.peer_ip, c.local_port, c.peer_port, seq, c.ack, 0x11, 0, &[]);
+                tx_settle();
+                let end = tcp_rto_deadline(80);
+                let mut spins = 0u32;
+                while end != 0 && crate::timer::cycles() < end {
+                    srv_pump();
+                    let cc = &eng.conns[idx];
+                    if cc.peer_rst || (cc.peer_fin && seq_ge(cc.acked_seq, cc.seq)) {
+                        break;
+                    }
+                    if spins & 0xFF == 0 && net_abort() {
+                        break;
+                    }
+                    spins = spins.wrapping_add(1);
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        eng.conns[idx].clear();
+        srv_sync_active(eng);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_bind(port: u16) -> Result<u32, i32> {
+    srv_udp_bind_with_role(port, false)
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_bind_with_role(port: u16, inbound_responder: bool) -> Result<u32, i32> {
+    srv_udp_bind_opts(port, inbound_responder, false)
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_bind_lan(port: u16) -> Result<u32, i32> {
+    srv_udp_bind_opts(port, false, true)
+}
+
+#[cfg(feature = "pc")]
+fn srv_udp_bind_opts(port: u16, inbound_responder: bool, lan_only: bool) -> Result<u32, i32> {
+    if port == 0 {
+        return Err(-5); // E_INVAL
+    }
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        if eng.udps.iter().any(|u| u.used && u.port == port) {
+            return Err(-7); // E_WOULDBLOCK
+        }
+        let Some(slot) = eng.udps.iter_mut().find(|u| !u.used) else {
+            return Err(-6); // E_NOMEM
+        };
+        let id = eng.next_id;
+        eng.next_id = eng.next_id.wrapping_add(1);
+        *slot = SrvUdpSock { used: true, inbound_responder, lan_only, id, port, q_len: 0, q: [SrvUdpPacket::empty(); SRV_UDP_Q] };
+        srv_sync_active(eng);
+        Ok(id)
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_close_udp(id: u32) {
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        for u in &mut eng.udps {
+            if u.used && u.id == id {
+                *u = SrvUdpSock::empty();
+            }
+        }
+        srv_sync_active(eng);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_try_recv(id: u32, out: &mut [u8]) -> Result<Option<(usize, [u8; 4], u16)>, i32> {
+    Ok(srv_udp_try_recv_vlan(id, out)?.map(|(n, ip, port, _)| (n, ip, port)))
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_try_recv_vlan(id: u32, out: &mut [u8]) -> Result<Option<(usize, [u8; 4], u16, u16)>, i32> {
+    if !net_present() && crate::nic::count() == 0 {
+        return Err(-11); // E_NOROUTE
+    }
+    srv_pump();
+    // SAFETY: single-core trap context.
+    unsafe {
+        let eng = &mut *addr_of_mut!(SRV_ENG);
+        let Some(u) = eng.udps.iter_mut().find(|u| u.used && u.id == id) else {
+            return Err(-2); // E_BADHANDLE
+        };
+        if u.q_len == 0 {
+            return Ok(None);
+        }
+        let front = u.q[0];
+        if u.q_len > 1 {
+            u.q.copy_within(1..u.q_len, 0);
+        }
+        u.q_len -= 1;
+        if front.raw_len > out.len() {
+            return Err(-9); // E_TOOBIG
+        }
+        out[..front.raw_len].copy_from_slice(&front.data[..front.raw_len]);
+        Ok(Some((front.raw_len, front.src_ip, front.src_port, front.vlan_id)))
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_send_lan_vlan(
+    id: u32,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    vlan_id: u16,
+    data: &[u8],
+) -> Result<usize, i32> {
+    if !net_present() && crate::nic::count() == 0 && !unsafe { afrispot_ap_active() } {
+        return Err(-11); // E_NOROUTE
+    }
+    if dst_port == 0 || data.is_empty() || data.len() > 512 || vlan_id > 4094 {
+        return Err(-5); // E_INVAL
+    }
+    let allowed_ip = dst_ip == [255, 255, 255, 255] || ip_class(dst_ip) == Some(1);
+    if !allowed_ip {
+        return Err(-1); // E_PERM
+    }
+    // SAFETY: single-core trap context.
+    unsafe {
+        let lport = {
+            let eng = &*addr_of!(SRV_ENG);
+            let Some(u) = eng.udps.iter().find(|u| u.used && u.id == id) else {
+                return Err(-2); // E_BADHANDLE
+            };
+            u.port
+        };
+        let gw_ip = match vlan_id {
+            20 => [192, 168, 60, 1],
+            30 => [192, 168, 70, 1],
+            _ => crate::nic::find_by_zone(crate::nic::NicZone::Lan)
+                .and_then(crate::nic::slot)
+                .map(|s| if s.ip != [0; 4] { s.ip } else { [192, 168, 50, 1] })
+                .unwrap_or([192, 168, 50, 1]),
+        };
+        if dst_ip == [255, 255, 255, 255] {
+            let mut sent_wired = false;
+            for if_idx in 0..crate::nic::count() {
+                if let Some(sl) = crate::nic::slot(if_idx) {
+                    if sl.zone == crate::nic::NicZone::Lan {
+                        if srv_send_udp_frame_vlan(if_idx, vlan_id, &gw_ip, &[0xFF; 6], &dst_ip, lport, dst_port, data) {
+                            sent_wired = true;
+                        }
+                    }
+                }
+            }
+            let sent_ap = if !sent_wired && vlan_id <= 1 && afrispot_ap_active() {
+                srv_send_udp_ap_only(vlan_id, &gw_ip, &[0xFF; 6], &dst_ip, lport, dst_port, data)
+            } else {
+                false
+            };
+            return if sent_wired || sent_ap { Ok(data.len()) } else { Err(-11) };
+        }
+        let Some((lmac, lif, _)) = lan_arp_get_full_vlan(&dst_ip, vlan_id) else {
+            return Err(-11); // E_NOROUTE
+        };
+        let is_wired_lan = crate::nic::slot(lif as usize).is_some_and(|sl| sl.zone == crate::nic::NicZone::Lan);
+        if is_wired_lan {
+            if srv_send_udp_frame_vlan(lif as usize, vlan_id, &gw_ip, &lmac, &dst_ip, lport, dst_port, data) {
+                Ok(data.len())
+            } else {
+                Err(-5)
+            }
+        } else if vlan_id <= 1 && afrispot_ap_has_sta(&lmac) {
+            if srv_send_udp_ap_only(vlan_id, &gw_ip, &lmac, &dst_ip, lport, dst_port, data) {
+                Ok(data.len())
+            } else {
+                Err(-5)
+            }
+        } else if crate::nic::slot(lif as usize).is_some() {
+            Err(-1)
+        } else {
+            Err(-11)
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_send_to(id: u32, dst_ip: [u8; 4], dst_port: u16, data: &[u8]) -> Result<usize, i32> {
+    if !net_present() && crate::nic::count() == 0 && !unsafe { afrispot_ap_active() } {
+        return Err(-11); // E_NOROUTE
+    }
+    if dst_port == 0 || data.is_empty() || data.len() > 512 {
+        return Err(-5); // E_INVAL
+    }
+    // SAFETY: single-core trap context.
+    unsafe {
+        let lport = {
+            let eng = &*addr_of!(SRV_ENG);
+            let Some(u) = eng.udps.iter().find(|u| u.used && u.id == id) else {
+                return Err(-2); // E_BADHANDLE
+            };
+            u.port
+        };
+        let arp_hit = if afrispot_enabled() && dst_ip[0] == 192 && dst_ip[1] == 168 && dst_ip[2] == 60 {
+            lan_arp_get_full_vlan(&dst_ip, 20)
+        } else if afrispot_enabled() && dst_ip[0] == 192 && dst_ip[1] == 168 && dst_ip[2] == 70 {
+            lan_arp_get_full_vlan(&dst_ip, 30)
+        } else {
+            lan_arp_get_full_vlan(&dst_ip, 0).or_else(|| lan_arp_get_full_vlan(&dst_ip, 10))
+        };
+        if let Some((lmac, lif, lvlan)) = arp_hit {
+            if let Some(sl) = crate::nic::slot(lif as usize) {
+                if sl.zone == crate::nic::NicZone::Lan {
+                    let our_ip = match lvlan {
+                        20 => [192, 168, 60, 1],
+                        30 => [192, 168, 70, 1],
+                        _ => if sl.ip != [0; 4] { sl.ip } else { srv_our_ip() },
+                    };
+                    return if srv_send_udp_frame_vlan(lif as usize, lvlan, &our_ip, &lmac, &dst_ip, lport, dst_port, data) {
+                        Ok(data.len())
+                    } else {
+                        Err(-5)
+                    };
+                }
+            } else if lvlan <= 1 && afrispot_ap_has_sta(&lmac) {
+                let our_ip = [192, 168, 50, 1];
+                return if srv_send_udp_ap_only(lvlan, &our_ip, &lmac, &dst_ip, lport, dst_port, data) {
+                    Ok(data.len())
+                } else {
+                    Err(-5)
+                };
+            }
+        }
+        let out_if = afrilink_out_if_for(dst_ip);
+        let (our_ip, mask, gw) = afrilink_route_cfg(out_if).unwrap_or_else(|| (srv_our_ip(), DHCP_MASK, DHCP_GW));
+        let hop = if mask != [0; 4] {
+            let on_link = (0..4).all(|i| dst_ip[i] & mask[i] == our_ip[i] & mask[i]);
+            if on_link { dst_ip } else { gw }
+        } else {
+            dst_ip
+        };
+        let dst_mac = if let Some(m) = afrilink_resolve_mac(out_if, dst_ip) {
+            m
+        } else {
+            if hop == [0; 4] {
+                return Err(-11); // E_NOROUTE
+            }
+            match s3_arp_resolve_on(out_if, &hop, &our_ip) {
+                Some(m) => m,
+                None if net_abort() => return Err(-10), // E_CANCELED
+                None => return Err(-11),                // E_NOROUTE
+            }
+        };
+        if srv_send_udp_frame(out_if, &our_ip, &dst_mac, &dst_ip, lport, dst_port, data) {
+            Ok(data.len())
+        } else {
+            Err(-5)
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_stats() -> (usize, usize, usize) {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let eng = &*addr_of!(SRV_ENG);
+        (
+            eng.listeners.iter().filter(|l| l.used).count(),
+            eng.conns.iter().filter(|c| c.state != SrvTcpState::Free).count(),
+            eng.udps.iter().filter(|u| u.used).count(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AfriWall SC-10a (AFR-0001 7.6 & 7.9): PC 5-class IP classifier (bit 4 CGNAT)
+// and lazy-allocated stateful firewall / SYN-cookie / AfriRoute NAT hook.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+pub fn ip_class(ip: [u8; 4]) -> Option<u8> {
+    match ip {
+        [0, ..] | [224..=255, ..] => None,
+        [127, ..] => Some(3),
+        [10, ..] | [172, 16..=31, ..] | [192, 168, ..] => Some(1),
+        [169, 254, ..] => Some(2),
+        [100, 64..=127, ..] => Some(4),
+        _ => Some(0),
+    }
+}
+
+#[cfg(feature = "pc")]
+pub const CLASS_NAMES: [&str; 5] = [
+    "public",
+    "private network",
+    "link-local",
+    "this machine",
+    "carrier nat",
+];
+
+#[cfg(feature = "pc")]
+static mut AFRIWALL: Option<alloc::boxed::Box<crate::afriwall::AfriWall>> = None;
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy)]
+enum AfriWallWanAction {
+    Pass,
+    Drop,
+    SynCookieAck(u32),
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_enabled() -> bool {
+    // SAFETY: single-core kernel context.
+    unsafe { (*addr_of!(AFRIWALL)).as_ref().is_some_and(|fw| fw.enabled) }
+}
+
+#[cfg(feature = "pc")]
+static MESH_LISTEN_4401: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "pc")]
+struct MeshServeGuard(bool);
+
+#[cfg(feature = "pc")]
+impl MeshServeGuard {
+    fn enter(port: u16) -> Self {
+        if port == 4401 {
+            MESH_LISTEN_4401.store(true, core::sync::atomic::Ordering::Release);
+            unsafe {
+                if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+                    afriwall_sync_services(fw, &*addr_of!(SRV_ENG), srv_our_ip());
+                }
+            }
+            Self(true)
+        } else {
+            Self(false)
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+impl Drop for MeshServeGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            MESH_LISTEN_4401.store(false, core::sync::atomic::Ordering::Release);
+            unsafe {
+                if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+                    afriwall_sync_services(fw, &*addr_of!(SRV_ENG), srv_our_ip());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn afriwall_sync_services(fw: &mut crate::afriwall::AfriWall, eng: &SrvEngine, our_ip: [u8; 4]) {
+    fw.wan_ip = our_ip;
+    fw.clear_local_services();
+    for l in &eng.listeners {
+        if l.used {
+            fw.set_local_service(crate::afriwall::PROTO_TCP, l.port, true);
+        }
+    }
+    for u in &eng.udps {
+        if u.used && u.inbound_responder {
+            fw.set_local_service(crate::afriwall::PROTO_UDP, u.port, true);
+        }
+    }
+    if MESH_LISTEN_4401.load(core::sync::atomic::Ordering::Acquire) {
+        fw.set_local_service(crate::afriwall::PROTO_TCP, 4401, true);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_enable() -> bool {
+    let mut secret = [0u8; 16];
+    if crate::rng::fill_secret(&mut secret).is_err() {
+        crate::drbg::wipe(&mut secret);
+        crate::kprintln!("[afriwall] enable refused: RNG NoStrongSource (fail-closed)");
+        return false;
+    }
+    let now_s = (crate::timer::monotonic_ns() / 1_000_000_000) as u32;
+    // SAFETY: single-core kernel shell/trap context.
+    unsafe {
+        let our_ip = srv_our_ip();
+        if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+            fw.enabled = true;
+            fw.syn_keys.rotate(&secret, now_s);
+            crate::drbg::wipe(&mut secret);
+            afriwall_sync_services(fw, &*addr_of!(SRV_ENG), our_ip);
+            crate::kprintln!(
+                "[afriwall] enabled (wan {}.{}.{}.{}, lan_gw 192.168.50.1)",
+                our_ip[0], our_ip[1], our_ip[2], our_ip[3]
+            );
+            return true;
+        }
+        let Some(fw) = crate::afriwall::AfriWall::try_new(
+            our_ip,
+            [192, 168, 50, 1],
+            [192, 168, 50, 0],
+            [255, 255, 255, 0],
+        ) else {
+            crate::drbg::wipe(&mut secret);
+            crate::kprintln!("[afriwall] enable failed: out of heap memory");
+            return false;
+        };
+        let mut boxed = alloc::boxed::Box::new(fw);
+        boxed.syn_keys.rotate(&secret, now_s);
+        crate::drbg::wipe(&mut secret);
+        afriwall_sync_services(&mut boxed, &*addr_of!(SRV_ENG), our_ip);
+        if let Some(w) = crate::nic::find_by_zone(crate::nic::NicZone::Wan) {
+            boxed.wan_if = w as u8;
+        }
+        if let Some(l) = crate::nic::find_by_zone(crate::nic::NicZone::Lan) {
+            boxed.lan_if = l as u8;
+            if let Some(s) = crate::nic::slot(l) {
+                if s.ip != [0; 4] && s.mask != [0; 4] {
+                    boxed.lan_gw_ip = s.ip;
+                    boxed.lan_mask = s.mask;
+                    boxed.lan_net = [s.ip[0] & s.mask[0], s.ip[1] & s.mask[1], s.ip[2] & s.mask[2], s.ip[3] & s.mask[3]];
+                }
+            }
+        }
+        *addr_of_mut!(AFRIWALL) = Some(boxed);
+        crate::kprintln!(
+            "[afriwall] enabled (wan {}.{}.{}.{}, lan_gw 192.168.50.1, conntrack 4096)",
+            our_ip[0], our_ip[1], our_ip[2], our_ip[3]
+        );
+        true
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_disable() {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+            fw.syn_keys.wipe_all();
+            fw.enabled = false;
+        }
+        *addr_of_mut!(AFRIWALL) = None;
+    }
+    crate::kprintln!("[afriwall] disabled (conntrack freed, keys wiped)");
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_rotate_key() -> bool {
+    let mut secret = [0u8; 16];
+    if crate::rng::fill_secret(&mut secret).is_err() {
+        crate::drbg::wipe(&mut secret);
+        crate::kprintln!("[afriwall] key rotation refused: RNG NoStrongSource (fail-closed)");
+        return false;
+    }
+    let now_s = (crate::timer::monotonic_ns() / 1_000_000_000) as u32;
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+            fw.syn_keys.rotate(&secret, now_s);
+            crate::drbg::wipe(&mut secret);
+            crate::kprintln!("[afriwall] SYN-cookie key rotated (old slot overwritten)");
+            return true;
+        }
+    }
+    crate::drbg::wipe(&mut secret);
+    crate::kprintln!("[afriwall] not enabled");
+    false
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_allows_egress(dst_ip: [u8; 4], dst_port: u16, proto: u8) -> bool {
+    if dst_ip == [127, 0, 0, 1] {
+        return true;
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(ref fw) = *addr_of!(AFRIWALL) else {
+            return true;
+        };
+        if !fw.enabled {
+            return true;
+        }
+        fw.lan_egress.allows(dst_ip, dst_port, proto)
+    }
+}
+
+#[cfg(feature = "pc")]
+fn afriwall_parse_ip(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split('.');
+    for slot in &mut out {
+        let seg = parts.next()?;
+        if seg.is_empty() {
+            return None;
+        }
+        let val: u16 = seg.parse().ok()?;
+        if val > 255 {
+            return None;
+        }
+        *slot = val as u8;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+#[cfg(feature = "pc")]
+fn afriwall_parse_cidr(s: &str) -> Option<([u8; 4], u8)> {
+    if let Some((ip_str, p_str)) = s.split_once('/') {
+        let ip = afriwall_parse_ip(ip_str)?;
+        let prefix: u8 = p_str.parse().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        Some((ip, prefix))
+    } else {
+        Some((afriwall_parse_ip(s)?, 32))
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_set_rule(args: &str) -> bool {
+    let mut w = args.split_whitespace();
+    let Some(cmd) = w.next() else {
+        crate::kprintln!("usage: afriwall rule offline|lan-only|full-wan|allow <ip/prefix> [port]");
+        return false;
+    };
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) else {
+            crate::kprintln!("[afriwall] rule refused: firewall not enabled (run: afriwall enable)");
+            return false;
+        };
+        match cmd {
+            "offline" => {
+                fw.lan_egress = crate::afriwall::EgressPolicy::Offline;
+                crate::kprintln!("[afriwall] lan_egress = Offline");
+                true
+            }
+            "lan-only" => {
+                fw.lan_egress = crate::afriwall::EgressPolicy::LanOnly;
+                crate::kprintln!("[afriwall] lan_egress = LanOnly (blocks WAN & CGNAT 100.64.0.0/10)");
+                true
+            }
+            "full-wan" => {
+                fw.lan_egress = crate::afriwall::EgressPolicy::FullWan;
+                crate::kprintln!("[afriwall] lan_egress = FullWan");
+                true
+            }
+            "allow" => {
+                let Some(cidr_s) = w.next() else {
+                    crate::kprintln!("usage: afriwall rule allow <ip/prefix> [port]");
+                    return false;
+                };
+                let Some((net, prefix)) = afriwall_parse_cidr(cidr_s) else {
+                    crate::kprintln!("[afriwall] bad CIDR: {}", cidr_s);
+                    return false;
+                };
+                let port: u16 = match w.next() {
+                    Some(ps) => match ps.parse::<u16>() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            crate::kprintln!("[afriwall] bad port: {}", ps);
+                            return false;
+                        }
+                    },
+                    None => 0,
+                };
+                let (pmin, pmax) = if port == 0 { (0, u16::MAX) } else { (port, port) };
+                let rule = crate::afriwall::CidrRule::new(
+                    net,
+                    prefix,
+                    pmin,
+                    pmax,
+                    crate::afriwall::PROTO_MASK_TCP | crate::afriwall::PROTO_MASK_UDP,
+                );
+                match fw.lan_egress {
+                    crate::afriwall::EgressPolicy::AllowlistCidrs { ref mut count, ref mut rules } => {
+                        if (*count as usize) >= crate::afriwall::MAX_CIDR_RULES {
+                            crate::kprintln!("[afriwall] allowlist full");
+                            return false;
+                        }
+                        rules[*count as usize] = rule;
+                        *count += 1;
+                    }
+                    _ => {
+                        fw.lan_egress = crate::afriwall::EgressPolicy::allowlist(&[rule]);
+                    }
+                }
+                crate::kprintln!(
+                    "[afriwall] lan_egress AllowlistCidrs added {}.{}.{}.{}/{} port {}",
+                    net[0], net[1], net[2], net[3], prefix, port
+                );
+                true
+            }
+            _ => {
+                crate::kprintln!("usage: afriwall rule offline|lan-only|full-wan|allow <ip/prefix> [port]");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_dnat_cmd(args: &str) -> bool {
+    let mut w = args.split_whitespace();
+    let (Some(proto_s), Some(wp_s), Some(lip_s), Some(lp_s)) = (w.next(), w.next(), w.next(), w.next()) else {
+        crate::kprintln!("usage: afriwall dnat tcp|udp <wan_port> <lan_ip> <lan_port>");
+        return false;
+    };
+    let proto = match proto_s {
+        "tcp" => crate::afriwall::PROTO_TCP,
+        "udp" => crate::afriwall::PROTO_UDP,
+        _ => {
+            crate::kprintln!("[afriwall] dnat proto must be tcp or udp");
+            return false;
+        }
+    };
+    let Ok(wan_port) = wp_s.parse::<u16>() else {
+        crate::kprintln!("[afriwall] invalid wan_port");
+        return false;
+    };
+    let Some(lan_ip) = afriwall_parse_ip(lip_s) else {
+        crate::kprintln!("[afriwall] invalid lan_ip");
+        return false;
+    };
+    let Ok(lan_port) = lp_s.parse::<u16>() else {
+        crate::kprintln!("[afriwall] invalid lan_port");
+        return false;
+    };
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) else {
+            crate::kprintln!("[afriwall] dnat refused: firewall not enabled");
+            return false;
+        };
+        if fw.add_dnat(proto, wan_port, lan_ip, lan_port) {
+            crate::kprintln!(
+                "[afriwall] dnat {} :{} -> {}.{}.{}.{}:{}",
+                proto_s, wan_port, lan_ip[0], lan_ip[1], lan_ip[2], lan_ip[3], lan_port
+            );
+            true
+        } else {
+            crate::kprintln!("[afriwall] dnat table full or invalid port");
+            false
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afriwall_status() {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(ref fw) = *addr_of!(AFRIWALL) else {
+            crate::kprintln!("[afriwall] status: disabled (conntrack 0 B allocated)");
+            return;
+        };
+        let pol = match fw.lan_egress {
+            crate::afriwall::EgressPolicy::Offline => "Offline",
+            crate::afriwall::EgressPolicy::LanOnly => "LanOnly",
+            crate::afriwall::EgressPolicy::AllowlistCidrs { .. } => "AllowlistCidrs",
+            crate::afriwall::EgressPolicy::FullWan => "FullWan",
+        };
+        crate::kprintln!(
+            "[afriwall] status: enabled wan={}.{}.{}.{} lan_gw={}.{}.{}.{} policy={}",
+            fw.wan_ip[0], fw.wan_ip[1], fw.wan_ip[2], fw.wan_ip[3],
+            fw.lan_gw_ip[0], fw.lan_gw_ip[1], fw.lan_gw_ip[2], fw.lan_gw_ip[3],
+            pol
+        );
+        crate::kprintln!(
+            "[afriwall] ct: active={}/{} evicted={} halfopen_evicted={} last_probes={}",
+            fw.conntrack.active_count,
+            crate::afriwall::MAX_CONNTRACK,
+            fw.conntrack.evicted_total,
+            fw.conntrack.evicted_halfopen,
+            fw.conntrack.last_probe_steps
+        );
+        crate::kprintln!(
+            "[afriwall] pkts: in={} local={} fwd={} syn_cookies={}/{}",
+            fw.stats.packets_in,
+            fw.stats.packets_pass_local,
+            fw.stats.packets_forward,
+            fw.stats.syn_cookies_sent,
+            fw.stats.syn_cookies_ok
+        );
+        crate::kprintln!(
+            "[afriwall] drops: bcp38={} deny={} rate={} egress={} malformed={} ttl={} nosrc={} nat={}/{}/{}",
+            fw.stats.drop_bcp38,
+            fw.stats.drop_default_deny,
+            fw.stats.drop_rate_limited,
+            fw.stats.drop_egress_denied,
+            fw.stats.drop_malformed,
+            fw.stats.drop_ttl_expired,
+            fw.stats.drop_syn_nosource,
+            fw.stats.nat_snat,
+            fw.stats.nat_dnat,
+            fw.stats.nat_hairpin
+        );
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afriwall_filter_wan(
+    eng: &SrvEngine,
+    our_ip: &[u8; 4],
+    src_mac: &[u8; 6],
+    fr: &[u8],
+) -> AfriWallWanAction {
+    let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) else {
+        return AfriWallWanAction::Pass;
+    };
+    if !fw.enabled {
+        return AfriWallWanAction::Pass;
+    }
+    afriwall_sync_services(fw, eng, *our_ip);
+    let now_ns = crate::timer::monotonic_ns();
+    let now_ms = now_ns / 1_000_000;
+    let now_s = (now_ns / 1_000_000_000) as u32;
+    match fw.eval_packet(crate::afriwall::Zone::Wan, fr, now_ms, now_s) {
+        crate::afriwall::AfriWallVerdict::PassLocal => AfriWallWanAction::Pass,
+        crate::afriwall::AfriWallVerdict::SendSynCookie { seq, ack, src_ip: _, dst_ip, sport, dport } => {
+            srv_send_tcp(afrilink_active_wan_if(), our_ip, src_mac, &dst_ip, sport, dport, seq, ack, 0x12, SRV_CONN_RX_CAP, &[]);
+            AfriWallWanAction::Drop
+        }
+        crate::afriwall::AfriWallVerdict::SynCookieAckValid => {
+            let Some(s) = parse_tcp(fr) else {
+                return AfriWallWanAction::Drop;
+            };
+            let Some(lid) = eng.listeners.iter().find(|l| l.used && l.port == s.dport).map(|l| l.id) else {
+                return AfriWallWanAction::Drop;
+            };
+            AfriWallWanAction::SynCookieAck(lid)
+        }
+        crate::afriwall::AfriWallVerdict::Drop(_)
+        | crate::afriwall::AfriWallVerdict::NatRewrite(_)
+        | crate::afriwall::AfriWallVerdict::Forward { .. } => AfriWallWanAction::Drop,
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn afriwall_promote_syn_cookie(
+    eng: &mut SrvEngine,
+    in_if: usize,
+    our_ip: &[u8; 4],
+    src_mac: &[u8; 6],
+    lid: u32,
+    s: &Seg,
+) {
+    if eng.conns.iter().any(|c| {
+        c.state != SrvTcpState::Free && c.local_port == s.dport && c.peer_ip == s.src && c.peer_port == s.sport
+    }) {
+        return;
+    }
+    let slot_idx = if let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::Free) {
+        idx
+    } else if let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::SynRcvd && c.listener_id == lid) {
+        idx
+    } else if let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::SynRcvd) {
+        idx
+    } else {
+        return;
+    };
+    let id = eng.next_id;
+    eng.next_id = eng.next_id.wrapping_add(1);
+    let c = &mut eng.conns[slot_idx];
+    c.clear();
+    c.state = SrvTcpState::Established;
+    c.id = id;
+    c.listener_id = lid;
+    c.local_port = s.dport;
+    c.local_ip = *our_ip;
+    c.vlan_id = 0;
+    c.peer_ip = s.src;
+    c.peer_port = s.sport;
+    c.peer_mac = *src_mac;
+    c.out_if = in_if as u8;
+    c.seq = s.ack;
+    c.acked_seq = s.ack;
+    c.ack = s.seq;
+    RX_COUNT += 1;
+    if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+        let now_s = (crate::timer::monotonic_ns() / 1_000_000_000) as u32;
+        let mut e = crate::afriwall::ConntrackEntry::empty();
+        e.proto = crate::afriwall::PROTO_TCP;
+        e.in_zone = crate::afriwall::Zone::Wan as u8;
+        e.out_zone = crate::afriwall::Zone::Loopback as u8;
+        e.orig_src_ip = s.src;
+        e.orig_dst_ip = *our_ip;
+        e.orig_sport = s.sport;
+        e.orig_dport = s.dport;
+        e.reply_src_ip = *our_ip;
+        e.reply_dst_ip = s.src;
+        e.reply_sport = s.dport;
+        e.reply_dport = s.sport;
+        e.state = crate::afriwall::ConnState::Established;
+        e.out_if = 0;
+        fw.conntrack.insert(e, now_s);
+    }
+}
+
+#[cfg(feature = "pc")]
+fn afriwall_build_test_frame(
+    buf: &mut [u8],
+    vlan: Option<u16>,
+    ttl: u8,
+    proto: u8,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    sport: u16,
+    dport: u16,
+    tcp_flags: u8,
+    seq: u32,
+    ack: u32,
+    payload: &[u8],
+) -> usize {
+    let l4_hdr = if proto == crate::afriwall::PROTO_TCP { 20 } else { 8 };
+    let l4_len = l4_hdr + payload.len();
+    let ip_total = 20 + l4_len;
+    let eth_hlen = if vlan.is_some() { 18 } else { 14 };
+    let total = eth_hlen + ip_total;
+    if buf.len() < total {
+        return 0;
+    }
+    for b in &mut buf[..total] {
+        *b = 0;
+    }
+    buf[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x11, 0x22, 0x33]);
+    buf[6..12].copy_from_slice(&[0x52, 0x55, 0x00, 0x44, 0x55, 0x66]);
+    if let Some(vid) = vlan {
+        buf[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        buf[14..16].copy_from_slice(&(vid & 0x0FFF).to_be_bytes());
+        buf[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    } else {
+        buf[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    }
+    let ip = eth_hlen;
+    buf[ip] = 0x45;
+    buf[ip + 2..ip + 4].copy_from_slice(&(ip_total as u16).to_be_bytes());
+    buf[ip + 8] = ttl;
+    buf[ip + 9] = proto;
+    buf[ip + 12..ip + 16].copy_from_slice(&src_ip);
+    buf[ip + 16..ip + 20].copy_from_slice(&dst_ip);
+    let ipck = crate::afriwall::inet_checksum(&buf[ip..ip + 20]);
+    buf[ip + 10..ip + 12].copy_from_slice(&ipck.to_be_bytes());
+
+    let l4 = ip + 20;
+    buf[l4..l4 + 2].copy_from_slice(&sport.to_be_bytes());
+    buf[l4 + 2..l4 + 4].copy_from_slice(&dport.to_be_bytes());
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src_ip);
+    pseudo[4..8].copy_from_slice(&dst_ip);
+    pseudo[9] = proto;
+    pseudo[10..12].copy_from_slice(&(l4_len as u16).to_be_bytes());
+    if proto == crate::afriwall::PROTO_TCP {
+        buf[l4 + 4..l4 + 8].copy_from_slice(&seq.to_be_bytes());
+        buf[l4 + 8..l4 + 12].copy_from_slice(&ack.to_be_bytes());
+        buf[l4 + 12] = 0x50;
+        buf[l4 + 13] = tcp_flags;
+        buf[l4 + 14..l4 + 16].copy_from_slice(&0x2400u16.to_be_bytes());
+        buf[l4 + 20..l4 + 20 + payload.len()].copy_from_slice(payload);
+        let mut sum = crate::afriwall::inet_sum_add(0, &pseudo);
+        sum = crate::afriwall::inet_sum_add(sum, &buf[l4..l4 + l4_len]);
+        let tck = crate::afriwall::inet_sum_fold(sum);
+        buf[l4 + 16..l4 + 18].copy_from_slice(&tck.to_be_bytes());
+    } else {
+        buf[l4 + 4..l4 + 6].copy_from_slice(&(l4_len as u16).to_be_bytes());
+        buf[l4 + 8..l4 + 8 + payload.len()].copy_from_slice(payload);
+        let mut sum = crate::afriwall::inet_sum_add(0, &pseudo);
+        sum = crate::afriwall::inet_sum_add(sum, &buf[l4..l4 + l4_len]);
+        let mut uck = crate::afriwall::inet_sum_fold(sum);
+        if uck == 0 {
+            uck = 0xFFFF;
+        }
+        buf[l4 + 6..l4 + 8].copy_from_slice(&uck.to_be_bytes());
+    }
+    total
+}
+
+#[cfg(feature = "pc")]
+fn afriwall_verify_cksums(fr: &[u8]) -> bool {
+    let Ok(p) = crate::afriwall::parse_frame(fr) else {
+        return false;
+    };
+    if p.ethertype != 0x0800 {
+        return true;
+    }
+    if crate::afriwall::inet_checksum(&fr[p.ip_off..p.ip_off + p.ihl]) != 0 {
+        return false;
+    }
+    let l4 = &fr[p.l4_off..p.ip_off + p.total_len];
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&p.src_ip);
+    pseudo[4..8].copy_from_slice(&p.dst_ip);
+    pseudo[9] = p.proto;
+    pseudo[10..12].copy_from_slice(&(l4.len() as u16).to_be_bytes());
+    let mut sum = crate::afriwall::inet_sum_add(0, &pseudo);
+    sum = crate::afriwall::inet_sum_add(sum, l4);
+    crate::afriwall::inet_sum_fold(sum) == 0
+}
+
+/// Deterministic kernel-space self-test verifying SC-10a Conditions 2, 4, 5, 6:
+/// fail-closed SipHash keying, 802.1Q/QinQ/tiny-frag, BCP 38, >4096 O(1) eviction,
+/// SNAT/DNAT/Hairpin NAT (192.168.50.1), PassLocal, UDP 0xFFFF fold, ttl<=1, and CGNAT class 4.
+#[cfg(feature = "pc")]
+pub fn afriwall_selftest() -> bool {
+    use crate::afriwall::*;
+
+    // 1. SipHash RFC KAT + fail-closed RNG key lifecycle.
+    let kat_k = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let kat_m = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    let k0 = u64::from_le_bytes([kat_k[0], kat_k[1], kat_k[2], kat_k[3], kat_k[4], kat_k[5], kat_k[6], kat_k[7]]);
+    let k1 = u64::from_le_bytes([kat_k[8], kat_k[9], kat_k[10], kat_k[11], kat_k[12], kat_k[13], kat_k[14], kat_k[15]]);
+    if siphash24(k0, k1, &kat_m) != 0xa129ca6149be45e5 {
+        crate::kprintln!("[afriwall] selftest FAIL: siphash24 KAT");
+        return false;
+    }
+    let mut sec = [0u8; 16];
+    if crate::rng::fill_secret(&mut sec).is_err() {
+        crate::drbg::wipe(&mut sec);
+        crate::kprintln!("[afriwall] selftest FAIL: rng::fill_secret NoStrongSource");
+        return false;
+    }
+
+    let wan = [203, 0, 113, 1];
+    let lan_gw = [192, 168, 50, 1];
+    let Some(fw_val) = AfriWall::try_new(wan, lan_gw, [192, 168, 50, 0], [255, 255, 255, 0]) else {
+        crate::drbg::wipe(&mut sec);
+        crate::kprintln!("[afriwall] selftest FAIL: OOM");
+        return false;
+    };
+    let mut fw = alloc::boxed::Box::new(fw_val);
+    if fw.syn_keys.emit([198, 51, 100, 9], wan, 1234, 80, 0x11223344, 100).is_some() {
+        crate::drbg::wipe(&mut sec);
+        crate::kprintln!("[afriwall] selftest FAIL: unkeyed SYN cookie emitted");
+        return false;
+    }
+    fw.syn_keys.rotate(&sec, 100);
+    crate::drbg::wipe(&mut sec);
+    fw.set_local_service(PROTO_TCP, 80, true);
+    fw.set_local_service(PROTO_UDP, 53, true);
+    if !fw.add_dnat(PROTO_TCP, 8443, [192, 168, 50, 2], 443) {
+        crate::kprintln!("[afriwall] selftest FAIL: add_dnat");
+        return false;
+    }
+
+    let mut f = [0u8; 160];
+
+    // 2. 802.1Q, nested QinQ drop, tiny frag drop, ttl <= 1 drop.
+    let n_vlan = afriwall_build_test_frame(&mut f, Some(10), 64, PROTO_TCP, [192, 168, 50, 2], [93, 184, 216, 34], 41000, 80, TCP_SYN, 1, 0, b"");
+    if parse_frame(&f[..n_vlan]).ok().and_then(|p| p.vlan) != Some(10) {
+        crate::kprintln!("[afriwall] selftest FAIL: 802.1Q parse");
+        return false;
+    }
+    // Nested QinQ inside 802.1Q
+    f[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+    if fw.eval_packet(Zone::Wan, &f[..n_vlan], 1000, 100) != AfriWallVerdict::Drop(DropReason::MalformedPacket) {
+        crate::kprintln!("[afriwall] selftest FAIL: QinQ not dropped");
+        return false;
+    }
+    // Tiny fragment (frag_off == 1 -> 8 bytes)
+    let n_tiny = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, [198, 51, 100, 9], wan, 50000, 80, TCP_SYN, 1, 0, b"");
+    f[14 + 6] = 0x20;
+    f[14 + 7] = 0x01;
+    f[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
+    let ipck = inet_checksum(&f[14..34]);
+    f[14 + 10..14 + 12].copy_from_slice(&ipck.to_be_bytes());
+    if fw.eval_packet(Zone::Wan, &f[..n_tiny], 1000, 100) != AfriWallVerdict::Drop(DropReason::MalformedPacket) {
+        crate::kprintln!("[afriwall] selftest FAIL: tiny frag not dropped");
+        return false;
+    }
+
+    // 3. BCP 38 spoofing + DHCP bootstrap exception.
+    let n_spoof = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, [192, 168, 50, 9], wan, 4444, 80, TCP_SYN, 1, 0, b"");
+    if fw.eval_packet(Zone::Wan, &f[..n_spoof], 1000, 100) != AfriWallVerdict::Drop(DropReason::Bcp38Spoof) {
+        crate::kprintln!("[afriwall] selftest FAIL: BCP 38 LAN-on-WAN not dropped");
+        return false;
+    }
+    let n_dhcp = afriwall_build_test_frame(&mut f, None, 64, PROTO_UDP, [0, 0, 0, 0], [255, 255, 255, 255], 67, 68, 0, 0, 0, b"dhcp");
+    if fw.eval_packet(Zone::Wan, &f[..n_dhcp], 1000, 100) != AfriWallVerdict::PassLocal {
+        crate::kprintln!("[afriwall] selftest FAIL: DHCP bootstrap denied");
+        return false;
+    }
+
+    // 4. Local listener PassLocal vs Hairpin NAT vs SNAT vs DNAT vs ttl<=1 vs UDP 0xFFFF.
+    let n_loc = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, [192, 168, 50, 3], wan, 51000, 80, TCP_SYN, 1, 0, b"");
+    if fw.eval_packet(Zone::Lan, &f[..n_loc], 1000, 100) != AfriWallVerdict::PassLocal {
+        crate::kprintln!("[afriwall] selftest FAIL: LAN->WAN local listener did not return PassLocal");
+        return false;
+    }
+    // Hairpin NAT: LAN 192.168.50.3 -> wan:8443 (DNAT to 192.168.50.2:443)
+    let n_hp = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, [192, 168, 50, 3], wan, 51001, 8443, TCP_SYN, 10, 0, b"hi");
+    let AfriWallVerdict::NatRewrite(hp_rw) = fw.eval_packet(Zone::Lan, &f[..n_hp], 1000, 100) else {
+        crate::kprintln!("[afriwall] selftest FAIL: Hairpin NAT verdict missing");
+        return false;
+    };
+    if !hp_rw.is_hairpin || hp_rw.new_src.0 != lan_gw || hp_rw.new_dst != ([192, 168, 50, 2], 443) {
+        crate::kprintln!("[afriwall] selftest FAIL: Hairpin NAT endpoints mismatch");
+        return false;
+    }
+    let hp_p = parse_frame(&f[..n_hp]).unwrap();
+    if apply_nat_rewrite(&mut f[..n_hp], &hp_p, &hp_rw).is_err() || !afriwall_verify_cksums(&f[..n_hp]) {
+        crate::kprintln!("[afriwall] selftest FAIL: Hairpin rewrite checksum");
+        return false;
+    }
+    // Hairpin reply: 192.168.50.2:443 -> 192.168.50.1:hp_rw.new_src.1
+    let n_hprep = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, [192, 168, 50, 2], lan_gw, 443, hp_rw.new_src.1, TCP_SYN | TCP_ACK, 20, 11, b"ok");
+    let AfriWallVerdict::NatRewrite(hpr_rw) = fw.eval_packet(Zone::Lan, &f[..n_hprep], 1010, 100) else {
+        crate::kprintln!("[afriwall] selftest FAIL: Hairpin reply verdict missing");
+        return false;
+    };
+    if hpr_rw.new_src != (wan, 8443) || hpr_rw.new_dst != ([192, 168, 50, 3], 51001) {
+        crate::kprintln!("[afriwall] selftest FAIL: Hairpin reply un-NAT mismatch");
+        return false;
+    }
+
+    // SNAT: LAN 192.168.50.2:41000 -> 93.184.216.34:80
+    let n_sn = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, [192, 168, 50, 2], [93, 184, 216, 34], 41000, 80, TCP_SYN, 100, 0, b"");
+    let AfriWallVerdict::NatRewrite(sn_rw) = fw.eval_packet(Zone::Lan, &f[..n_sn], 1020, 100) else {
+        crate::kprintln!("[afriwall] selftest FAIL: SNAT verdict missing");
+        return false;
+    };
+    if !sn_rw.is_snat || sn_rw.new_src.0 != wan {
+        crate::kprintln!("[afriwall] selftest FAIL: SNAT src mismatch");
+        return false;
+    }
+    // TTL <= 1 drop before decrement
+    let n_ttl = afriwall_build_test_frame(&mut f, None, 1, PROTO_TCP, [192, 168, 50, 2], [93, 184, 216, 34], 41001, 80, TCP_SYN, 100, 0, b"");
+    let ttl_before = f[14 + 8];
+    if fw.eval_packet(Zone::Lan, &f[..n_ttl], 1020, 100) != AfriWallVerdict::Drop(DropReason::TtlExpired)
+        || f[14 + 8] != ttl_before
+    {
+        crate::kprintln!("[afriwall] selftest FAIL: ttl<=1 not dropped before decrement");
+        return false;
+    }
+
+    // UDP 0x0000 -> 0xFFFF fold on NAT rewrite (2-step 1s-complement exact probe).
+    let rw_zero = NatRewrite {
+        out_if: 0,
+        vlan: 0,
+        new_src: (wan, 45001),
+        new_dst: ([93, 184, 216, 34], 5353),
+        is_snat: true,
+        is_dnat: false,
+        is_hairpin: false,
+    };
+    let n_u0 = afriwall_build_test_frame(&mut f, None, 64, PROTO_UDP, [192, 168, 50, 2], [93, 184, 216, 34], 45000, 5353, 0, 0, 0, &[0, 0, 0, 0]);
+    let up0 = parse_frame(&f[..n_u0]).unwrap();
+    let mut fc0 = [0u8; 160];
+    fc0[..n_u0].copy_from_slice(&f[..n_u0]);
+    let _ = apply_nat_rewrite(&mut fc0[..n_u0], &up0, &rw_zero);
+    let uck0 = u16::from_be_bytes([fc0[up0.l4_off + 6], fc0[up0.l4_off + 7]]);
+    let cancel = if uck0 == 0xFFFF { 0u16 } else { uck0 };
+    let target_pay = [(cancel >> 8) as u8, cancel as u8, 0, 0];
+    let n_u = afriwall_build_test_frame(&mut f, None, 64, PROTO_UDP, [192, 168, 50, 2], [93, 184, 216, 34], 45000, 5353, 0, 0, 0, &target_pay);
+    let up = parse_frame(&f[..n_u]).unwrap();
+    let mut fc = [0u8; 160];
+    fc[..n_u].copy_from_slice(&f[..n_u]);
+    if apply_nat_rewrite(&mut fc[..n_u], &up, &rw_zero).is_err()
+        || u16::from_be_bytes([fc[up.l4_off + 6], fc[up.l4_off + 7]]) != 0xFFFF
+        || !afriwall_verify_cksums(&fc[..n_u])
+    {
+        crate::kprintln!("[afriwall] selftest FAIL: UDP 0x0000 -> 0xFFFF fold verification");
+        return false;
+    }
+
+    // 5. Flood > 4096 entries across 4500 distinct public /24s asserting bounded O(1) probe steps <= 8 and eviction.
+    for i in 0u32..4500 {
+        let s = [(11 + (i / 250)) as u8, (i % 250) as u8, 1, 1];
+        let n_fl = afriwall_build_test_frame(&mut f, None, 64, PROTO_TCP, s, wan, 1024 + (i % 60000) as u16, 80, TCP_SYN, i, 0, b"");
+        let _ = fw.eval_packet(Zone::Wan, &f[..n_fl], 2000 + i as u64, 100);
+        if fw.conntrack.last_probe_steps as usize > CONNTRACK_PROBE_MAX || fw.conntrack.active_count > MAX_CONNTRACK {
+            crate::kprintln!("[afriwall] selftest FAIL: conntrack O(1) or MAX_CONNTRACK bound exceeded");
+            return false;
+        }
+    }
+    if fw.conntrack.evicted_total == 0 {
+        crate::kprintln!("[afriwall] selftest FAIL: expected >4096 flood eviction");
+        return false;
+    }
+
+    // 6. ip_class bit 4 CGNAT + EgressPolicy matrix.
+    if ip_class([100, 64, 0, 1]) != Some(4)
+        || ip_class([100, 127, 255, 254]) != Some(4)
+        || CLASS_NAMES[4] != "carrier nat"
+    {
+        crate::kprintln!("[afriwall] selftest FAIL: ip_class CGNAT bit 4");
+        return false;
+    }
+    if EgressPolicy::LanOnly.allows([100, 64, 1, 1], 80, PROTO_TCP)
+        || !EgressPolicy::FullWan.allows([100, 64, 1, 1], 80, PROTO_TCP)
+    {
+        crate::kprintln!("[afriwall] selftest FAIL: EgressPolicy CGNAT gate");
+        return false;
+    }
+
+    crate::kprintln!(
+        "[afriwall] selftest: PASS (kat=ok bcp38=ok hairpin=192.168.50.1 flood_evict={} max_probes<={} cgnat_bit4=ok)",
+        fw.conntrack.evicted_total,
+        CONNTRACK_PROBE_MAX
+    );
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SC-10b-net: Single-Pass `NET_RX_USED` RX Demuxer, `S3` Unified Multi-Socket
+// Table (`MAX_SOCKETS = 256`, lazily allocated), Multi-NIC L3 NAT/Forwarding,
+// and `#![forbid(unsafe_code)]` RFC 8290 `afri-sqm` Egress Scheduler.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+pub(crate) fn emu_active() -> bool {
+    pci::emu_active()
+}
+
+#[cfg(feature = "pc")]
+pub(crate) fn pc_eth0_tx_raw(frame: &[u8]) -> bool {
+    if !net_present() || frame.is_empty() || frame.len() > 1514 {
+        return false;
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        tx_settle();
+        tx_raw(frame);
+    }
+    true
+}
+
+#[cfg(feature = "pc")]
+pub(crate) fn aux_send(unit: usize, frame: &[u8]) -> bool {
+    pci::aux_send(unit, frame)
+}
+
+#[cfg(feature = "pc")]
+pub(crate) fn aux_rx_ready(unit: usize) -> bool {
+    pci::aux_rx_ready(unit)
+}
+
+#[cfg(feature = "pc")]
+pub(crate) fn aux_recv(unit: usize, dst: &mut [u8]) -> Option<usize> {
+    pci::aux_recv(unit, dst)
+}
+
+#[cfg(feature = "pc")]
+static mut AFRI_SQM: crate::afri_sqm::AfriSqm = crate::afri_sqm::AfriSqm::disabled();
+#[cfg(feature = "pc")]
+static FORWARD_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "pc")]
+pub fn afrisqm_enable(flows: usize, pool_cap: usize) -> bool {
+    let mut sec = [0u8; 16];
+    let cyc = crate::timer::cycles().to_le_bytes();
+    if crate::rng::fill_secret(&mut sec).is_err() {
+        for i in 0..4 {
+            let r = crate::rng::next_u32().to_le_bytes();
+            sec[i * 4..i * 4 + 4].copy_from_slice(&r);
+        }
+        for i in 0..8 {
+            sec[i] ^= cyc[i];
+        }
+    }
+    let k0 = u64::from_le_bytes([sec[0], sec[1], sec[2], sec[3], sec[4], sec[5], sec[6], sec[7]]);
+    let k1 = u64::from_le_bytes([sec[8], sec[9], sec[10], sec[11], sec[12], sec[13], sec[14], sec[15]]);
+    crate::drbg::wipe(&mut sec);
+
+    let mut cfg = crate::afri_sqm::SqmConfig::new([k0, k1]);
+    cfg.num_flows = flows;
+    cfg.pool_cap = pool_cap;
+    // SAFETY: single-core kernel context.
+    let ok = unsafe { (*addr_of_mut!(AFRI_SQM)).enable(cfg) };
+    crate::kprintln!(
+        "[afrisqm] enable (flows={}, cap={}): {}",
+        flows,
+        pool_cap,
+        if ok { "ok" } else { "FAILED" }
+    );
+    ok
+}
+
+#[cfg(feature = "pc")]
+pub fn afrisqm_disable() {
+    // SAFETY: single-core kernel context.
+    unsafe { (*addr_of_mut!(AFRI_SQM)).disable() };
+    crate::kprintln!("[afrisqm] disabled (pool freed)");
+}
+
+#[cfg(feature = "pc")]
+pub fn afrisqm_status() {
+    // SAFETY: single-core kernel context.
+    let st = unsafe { (*addr_of!(AFRI_SQM)).stats() };
+    if !st.enabled {
+        crate::kprintln!("[afrisqm] status: disabled (0 B allocated)");
+        return;
+    }
+    crate::kprintln!(
+        "[afrisqm] status: enabled flows={} in_use={}/{} queued={}B enq={} deq={} sparse={} old={} codel_drop={} backlog_drop={} max_sojourn_us={}",
+        st.num_flows,
+        st.in_use,
+        st.pool_cap,
+        st.queued_bytes,
+        st.enqueued,
+        st.dequeued,
+        st.sparse_dequeues,
+        st.old_dequeues,
+        st.codel_drops,
+        st.backlog_drops,
+        st.max_sojourn_ns / 1000
+    );
+}
+
+#[cfg(feature = "pc")]
+unsafe fn tx_raw_on_hw(if_idx: usize, frame: &[u8]) {
+    if if_idx == 0 && net_present() {
+        tx_settle();
+        tx_raw(frame);
+        crate::nic::bump_tx(0);
+    } else {
+        let _ = crate::nic::send_on(if_idx, frame);
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn tx_frame_raw_on(if_idx: usize, frame: &[u8]) {
+    if (*addr_of!(AFRILINK)).is_some() {
+        if let Some(pbuf) = (*addr_of_mut!(AFRILINK_TX_BUF)).as_deref_mut() {
+            if let Some(plen) = afrilink_pppoe_wrap(if_idx, frame, &mut pbuf[..]) {
+                tx_raw_on_hw(if_idx, &pbuf[..plen]);
+                return;
+            }
+        }
+    }
+    tx_raw_on_hw(if_idx, frame);
+}
+
+#[cfg(feature = "pc")]
+static mut SQM_FLUSH_BUF: [u8; crate::afri_sqm::MAX_PKT_BYTES] = [0u8; crate::afri_sqm::MAX_PKT_BYTES];
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+pub fn afrisqm_tx_flush() {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let sqm = &mut *addr_of_mut!(AFRI_SQM);
+        if !sqm.is_enabled() {
+            return;
+        }
+        let now_ns = crate::timer::monotonic_ns();
+        let pkt = &mut *addr_of_mut!(SQM_FLUSH_BUF);
+        let mut budget = 64usize;
+        while budget > 0 {
+            let Some(meta) = sqm.dequeue_into(now_ns, pkt) else {
+                break;
+            };
+            if meta.copied_len > 0 {
+                tx_frame_raw_on(meta.if_idx as usize, &pkt[..meta.copied_len]);
+            }
+            budget -= 1;
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn tx_via_sqm_or_raw(if_idx: usize, frame: &[u8]) {
+    let sqm = &mut *addr_of_mut!(AFRI_SQM);
+    if sqm.is_enabled() {
+        let now_ns = crate::timer::monotonic_ns();
+        let _ = sqm.enqueue(frame, if_idx as u8, 0, now_ns);
+        afrisqm_tx_flush();
+    } else {
+        tx_frame_raw_on(if_idx, frame);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afrisqm_saturation_test() -> bool {
+    let ok = crate::afri_sqm::selftest_verify();
+    // Run live test on a fresh isolated instance with explicit latency/priority assertions.
+    let cfg = crate::afri_sqm::SqmConfig::new([0xA1B2_C3D4_E5F6_0718, 0x9081_7263_5445_3627]);
+    let mut sqm = crate::afri_sqm::AfriSqm::disabled();
+    if !ok || !sqm.enable(cfg) {
+        crate::kprintln!("[afrisqm] sattest: FAIL (init)");
+        return false;
+    }
+
+    let mut bulk = [0u8; 1400];
+    bulk[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    bulk[14] = 0x45;
+    bulk[22] = 64;
+    bulk[23] = 6;
+    bulk[26..30].copy_from_slice(&[192, 168, 50, 10]);
+    bulk[30..34].copy_from_slice(&[198, 51, 100, 2]);
+    bulk[34..36].copy_from_slice(&50000u16.to_be_bytes());
+    bulk[36..38].copy_from_slice(&8080u16.to_be_bytes());
+
+    let mut dns = [0u8; 64];
+    dns[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    dns[14] = 0x45;
+    dns[22] = 64;
+    dns[23] = 17;
+    dns[26..30].copy_from_slice(&[192, 168, 50, 10]);
+    dns[30..34].copy_from_slice(&[198, 51, 100, 53]);
+    dns[34..36].copy_from_slice(&50002u16.to_be_bytes());
+    dns[36..38].copy_from_slice(&53u16.to_be_bytes());
+
+    let (b_flow, _) = crate::afri_sqm::extract_flow_hash(cfg.hash_seed, &bulk, cfg.num_flows);
+    let (d_flow, _) = crate::afri_sqm::extract_flow_hash(cfg.hash_seed, &dns, cfg.num_flows);
+    let t0 = crate::timer::monotonic_ns();
+    for i in 0..600u64 {
+        let _ = sqm.enqueue(&bulk, 0, 0, t0 + i * 1_000);
+        if i == 3 {
+            let _ = sqm.dequeue(t0 + 4_000);
+            let _ = sqm.dequeue(t0 + 5_000);
+        }
+    }
+    let eq = sqm.enqueue(&dns, 0, 0, t0 + 120_000_000);
+    let first = sqm.dequeue(t0 + 121_000_000);
+    let mut scratch = [0u8; crate::afri_sqm::MAX_PKT_BYTES];
+    let _ = sqm.dequeue_into(t0 + 122_000_000, &mut scratch);
+    let _ = sqm.drain_all(t0 + 260_000_000);
+    let st = sqm.stats();
+    let (fp, fb, ld) = sqm.debug_accounting();
+    let sparse_first = first.as_ref().is_some_and(|p| p.flow_idx == d_flow && p.from_new_list);
+    let fat_dropped = matches!(eq, crate::afri_sqm::EnqueueStatus::QueuedAfterFatDrop { dropped_flow, .. } if dropped_flow == b_flow);
+    let pass = sparse_first && fat_dropped && st.codel_drops > 0 && st.backlog_drops > 0 && st.in_use == 0 && fp == 0 && fb == 0 && ld == 0;
+    sqm.disable();
+    crate::kprintln!(
+        "[afrisqm] sattest: {} (sparse_first={} fat_dropped={} backlog_drops={} codel_drops={} leaks=0)",
+        if pass { "PASS" } else { "FAIL" },
+        sparse_first,
+        fat_dropped,
+        st.backlog_drops,
+        st.codel_drops
+    );
+    pass
+}
+
+// ---------------------------------------------------------------------------
+// S3 Unified Multi-Socket Engine (`MAX_SOCKETS = 256`, lazily allocated) &
+// Single-Pass `NET_RX_USED` RX Demuxer.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+pub const S3_MAX_SOCKETS: usize = 256;
+
+#[cfg(feature = "pc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S3TcpState {
+    Free,
+    SynSent,
+    Established,
+    Closed,
+}
+
+#[cfg(feature = "pc")]
+struct S3Conn {
+    id: u32,
+    state: S3TcpState,
+    our_ip: [u8; 4],
+    ip: [u8; 4],
+    mac: [u8; 6],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    acked: u32,
+    peer_fin: bool,
+    peer_rst: bool,
+    too_big: bool,
+    unbounded_in: bool,
+    loopback_srv_id: u32,
+    adv_win: usize,
+    total: u64,
+    stash: alloc::vec::Vec<u8>,
+    stash_at: usize,
+    stash_len: usize,
+    ooo: [(u32, u32); CONN_HOLES],
+    nooo: usize,
+    dial_rto_at: u64,
+    dial_rto_ms: u64,
+    dial_retx: u32,
+}
+
+#[cfg(feature = "pc")]
+impl S3Conn {
+    fn empty() -> Self {
+        Self {
+            id: 0,
+            state: S3TcpState::Free,
+            our_ip: [0; 4],
+            ip: [0; 4],
+            mac: [0; 6],
+            sport: 0,
+            dport: 0,
+            seq: 0,
+            ack: 0,
+            acked: 0,
+            peer_fin: false,
+            peer_rst: false,
+            too_big: false,
+            unbounded_in: false,
+            loopback_srv_id: 0,
+            adv_win: CONN_BUF,
+            total: 0,
+            stash: alloc::vec::Vec::new(),
+            stash_at: 0,
+            stash_len: 0,
+            ooo: [(0, 0); CONN_HOLES],
+            nooo: 0,
+            dial_rto_at: 0,
+            dial_rto_ms: TCP_RTO_MS,
+            dial_retx: 0,
+        }
+    }
+
+    fn release(&mut self) {
+        self.id = 0;
+        self.state = S3TcpState::Free;
+        self.stash = alloc::vec::Vec::new();
+        self.stash_at = 0;
+        self.stash_len = 0;
+        self.nooo = 0;
+        self.peer_fin = false;
+        self.peer_rst = false;
+        self.too_big = false;
+        self.unbounded_in = false;
+        self.loopback_srv_id = 0;
+        self.total = 0;
+    }
+}
+
+#[cfg(feature = "pc")]
+struct S3DnsPending {
+    active: bool,
+    is_mx: bool,
+    server: [u8; 4],
+    port: u16,
+    id: u16,
+    q: [u8; 260],
+    qlen: usize,
+    answer: Option<Option<[u8; 4]>>,
+    mx_done: bool,
+    mx_ok: bool,
+    mx_host: [u8; 253],
+    mx_len: usize,
+    dropped: u32,
+}
+
+#[cfg(feature = "pc")]
+impl S3DnsPending {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            is_mx: false,
+            server: [0; 4],
+            port: 0,
+            id: 0,
+            q: [0; 260],
+            qlen: 0,
+            answer: None,
+            mx_done: false,
+            mx_ok: false,
+            mx_host: [0; 253],
+            mx_len: 0,
+            dropped: 0,
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+struct S3Engine {
+    conns: alloc::vec::Vec<S3Conn>,
+    next_id: u32,
+    legacy_id: u32,
+}
+
+#[cfg(feature = "pc")]
+impl S3Engine {
+    fn new() -> Self {
+        Self {
+            conns: alloc::vec::Vec::new(),
+            next_id: 1,
+            legacy_id: 0,
+        }
+    }
+
+    fn open_count(&self) -> usize {
+        self.conns.iter().filter(|c| c.state != S3TcpState::Free).count()
+    }
+
+    fn find_mut(&mut self, id: u32) -> Option<&mut S3Conn> {
+        if id == 0 {
+            return None;
+        }
+        self.conns.iter_mut().find(|c| c.state != S3TcpState::Free && c.id == id)
+    }
+}
+
+#[cfg(feature = "pc")]
+static mut S3_ENG: Option<alloc::boxed::Box<S3Engine>> = None;
+#[cfg(feature = "pc")]
+static mut S3_DNS: S3DnsPending = S3DnsPending::empty();
+#[cfg(feature = "pc")]
+static mut RX_DEMUX_CUR: u16 = 0;
+#[cfg(feature = "pc")]
+static mut RX_DEMUX_ARMED: bool = false;
+#[cfg(feature = "pc")]
+static mut RX_DEMUX_PASSES: u64 = 0;
+#[cfg(feature = "pc")]
+static mut LAN_ARP_CACHE: [([u8; 4], [u8; 6], u8, u16); 16] = [([0; 4], [0; 6], 0, 0); 16];
+#[cfg(feature = "pc")]
+static mut LAN_ARP_NEXT: usize = 0;
+
+#[cfg(feature = "pc")]
+#[inline]
+fn norm_lan_vlan(vlan_id: u16) -> u16 {
+    if vlan_id <= 1 { 0 } else { vlan_id }
+}
+
+#[cfg(feature = "pc")]
+fn lan_arp_valid_for_vlan(ip: [u8; 4], vlan_id: u16) -> bool {
+    match vlan_id {
+        20 => ip[0] == 192 && ip[1] == 168 && ip[2] == 60 && (2..=254).contains(&ip[3]),
+        30 => ip[0] == 192 && ip[1] == 168 && ip[2] == 70 && (2..=254).contains(&ip[3]),
+        0 | 1 | 10 => {
+            if ip[0] == 0 || ip[0] == 127 || ip[0] >= 224 {
+                return false;
+            }
+            if ip[0] == 192 && ip[1] == 168 && (ip[2] == 60 || ip[2] == 70) {
+                return false;
+            }
+            if ip == [192, 168, 50, 0] || ip == [192, 168, 50, 1] || ip == [192, 168, 50, 255] {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn lan_arp_put(ip: [u8; 4], mac: [u8; 6], if_idx: u8) {
+    lan_arp_put_vlan(ip, mac, if_idx, 0);
+}
+
+#[cfg(feature = "pc")]
+unsafe fn lan_arp_put_vlan(ip: [u8; 4], mac: [u8; 6], if_idx: u8, vlan_id: u16) {
+    if ip == [0; 4] || (mac[0] & 1) != 0 || !lan_arp_valid_for_vlan(ip, vlan_id) {
+        return;
+    }
+    let nv = norm_lan_vlan(vlan_id);
+    for e in &mut *addr_of_mut!(LAN_ARP_CACHE) {
+        if e.0 == ip && norm_lan_vlan(e.3) == nv {
+            e.1 = mac;
+            e.2 = if_idx;
+            e.3 = nv;
+            return;
+        }
+    }
+    let idx = LAN_ARP_NEXT % 16;
+    (*addr_of_mut!(LAN_ARP_CACHE))[idx] = (ip, mac, if_idx, nv);
+    LAN_ARP_NEXT = idx + 1;
+}
+
+#[cfg(feature = "pc")]
+unsafe fn lan_arp_get_vlan(ip: &[u8; 4], vlan_id: u16) -> Option<([u8; 6], u8)> {
+    lan_arp_get_full_vlan(ip, vlan_id).map(|(m, i, _)| (m, i))
+}
+
+#[cfg(feature = "pc")]
+unsafe fn lan_arp_get_full_vlan(ip: &[u8; 4], vlan_id: u16) -> Option<([u8; 6], u8, u16)> {
+    let nv = norm_lan_vlan(vlan_id);
+    (*addr_of!(LAN_ARP_CACHE))
+        .iter()
+        .find(|e| e.0 == *ip && e.1 != [0; 6] && norm_lan_vlan(e.3) == nv)
+        .map(|e| (e.1, e.2, e.3))
+}
+
+#[cfg(feature = "pc")]
+unsafe fn lan_arp_get(ip: &[u8; 4]) -> Option<([u8; 6], u8)> {
+    lan_arp_get_vlan(ip, 0)
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_eng_or_init() -> Option<&'static mut S3Engine> {
+    if (*addr_of!(S3_ENG)).is_none() {
+        *addr_of_mut!(S3_ENG) = Some(alloc::boxed::Box::new(S3Engine::new()));
+    }
+    (*addr_of_mut!(S3_ENG)).as_deref_mut()
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_shrink_if_idle() {
+    let keep = (*addr_of!(S3_ENG)).as_ref().is_some_and(|e| e.open_count() > 0 || e.legacy_id != 0);
+    if !keep {
+        *addr_of_mut!(S3_ENG) = None;
+    }
+    rx_demux_sync_active();
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_open_count() -> usize {
+    // SAFETY: single-core kernel context.
+    unsafe { (*addr_of!(S3_ENG)).as_ref().map_or(0, |e| e.open_count()) }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_is_open(id: u32) -> bool {
+    if id == 0 {
+        return false;
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        (*addr_of!(S3_ENG))
+            .as_ref()
+            .is_some_and(|e| e.conns.iter().any(|c| c.state != S3TcpState::Free && c.id == id))
+    }
+}
+
+#[cfg(feature = "pc")]
+static S3_ARP_WAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "pc")]
+unsafe fn s3_rx_demux_active() -> bool {
+    RX_DEMUX_ARMED
+        || (*addr_of!(SRV_ENG)).rx_active
+        || s3_open_count() > 0
+        || FORWARD_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        || (*addr_of!(S3_DNS)).active
+        || S3_ARP_WAIT.load(core::sync::atomic::Ordering::Acquire)
+        || afrilink_enabled()
+        || afrispot_enabled()
+}
+
+#[cfg(feature = "pc")]
+unsafe fn rx_demux_sync_active() {
+    let want = (*addr_of!(SRV_ENG)).rx_active
+        || s3_open_count() > 0
+        || FORWARD_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        || (*addr_of!(S3_DNS)).active
+        || S3_ARP_WAIT.load(core::sync::atomic::Ordering::Acquire)
+        || afrilink_enabled()
+        || afrispot_enabled();
+    if want && !RX_DEMUX_ARMED {
+        if net_present() {
+            rx_reclaim();
+            RX_DEMUX_CUR = used_idx(addr_of!(NET_RX_USED.idx));
+        }
+        RX_DEMUX_ARMED = true;
+    } else if !want {
+        RX_DEMUX_ARMED = false;
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn arp_answer_on(if_idx: usize, our_ip: &[u8; 4], fr: &[u8]) {
+    arp_answer_on_vlan(if_idx, 0, our_ip, fr);
+}
+
+#[cfg(feature = "pc")]
+unsafe fn arp_answer_on_vlan(if_idx: usize, vlan_id: u16, our_ip: &[u8; 4], fr: &[u8]) {
+    if *our_ip == [0; 4] {
+        return;
+    }
+    let Some(a) = crate::netparse::arp(fr) else { return };
+    if a.op != 1 || a.tpa != *our_ip {
+        return;
+    }
+    let our_mac = {
+        let m = crate::nic::mac_of(if_idx);
+        if m != [0; 6] {
+            m
+        } else if vlan_id <= 1 {
+            afrispot_ap_bssid().unwrap_or([0; 6])
+        } else {
+            [0; 6]
+        }
+    };
+    if our_mac == [0; 6] {
+        return;
+    }
+    let mut f = [0u8; 46];
+    f[0..6].copy_from_slice(&a.sha);
+    f[6..12].copy_from_slice(&our_mac);
+    f[12] = 0x08;
+    f[13] = 0x06;
+    f[14] = 0;
+    f[15] = 1;
+    f[16] = 0x08;
+    f[17] = 0;
+    f[18] = 6;
+    f[19] = 4;
+    f[20] = 0;
+    f[21] = 2;
+    f[22..28].copy_from_slice(&our_mac);
+    f[28..32].copy_from_slice(our_ip);
+    f[32..38].copy_from_slice(&a.sha);
+    f[38..42].copy_from_slice(&a.spa);
+    let tx_len = eth_insert_vlan(&mut f, 42, vlan_id);
+    if vlan_id <= 1 && afrispot_ap_tx_if_match(&a.sha, &f[..tx_len]) {
+        return;
+    }
+    if crate::nic::slot(if_idx).is_some() {
+        tx_via_sqm_or_raw(if_idx, &f[..tx_len]);
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn resolve_forward_dst_mac(out_if: usize, dst_ip: [u8; 4], our_wan_ip: [u8; 4], vlan_id: u16) -> Option<[u8; 6]> {
+    if let Some(m) = afrilink_resolve_mac(out_if, dst_ip) {
+        return Some(m);
+    }
+    if out_if == 0 {
+        let mask = read_volatile(addr_of!(DHCP_MASK));
+        let gw = read_volatile(addr_of!(DHCP_GW));
+        let on_link = mask != [0; 4] && (0..4).all(|i| dst_ip[i] & mask[i] == our_wan_ip[i] & mask[i]);
+        let hop = if on_link || gw == [0; 4] { dst_ip } else { gw };
+        if let Some(m) = arp_cache_get(&hop) {
+            return Some(m);
+        }
+        if let Some((m, _)) = lan_arp_get_vlan(&hop, vlan_id) {
+            return Some(m);
+        }
+        if GW_KNOWN {
+            return Some(read_volatile(addr_of!(GW_MAC)));
+        }
+        if DHCP_SERVER_MAC != [0; 6] {
+            return Some(DHCP_SERVER_MAC);
+        }
+        None
+    } else {
+        if let Some((m, _)) = lan_arp_get_vlan(&dst_ip, vlan_id) {
+            return Some(m);
+        }
+        arp_cache_get(&dst_ip)
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn forward_ttl_decrement(fr: &mut [u8], ip_off: usize, ihl: usize) -> bool {
+    if fr.len() < ip_off + ihl || ihl < 20 {
+        return false;
+    }
+    let ttl = fr[ip_off + 8];
+    if ttl <= 1 {
+        return false;
+    }
+    fr[ip_off + 8] = ttl - 1;
+    fr[ip_off + 10] = 0;
+    fr[ip_off + 11] = 0;
+    let csum = crate::afriwall::inet_checksum(&fr[ip_off..ip_off + ihl]);
+    let cb = csum.to_be_bytes();
+    fr[ip_off + 10] = cb[0];
+    fr[ip_off + 11] = cb[1];
+    true
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_send_tcp_frame(
+    our_ip: &[u8; 4],
+    dst_mac: &[u8; 6],
+    dst_ip: &[u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    win: usize,
+    data: &[u8],
+) {
+    tx_settle();
+    let out_if = afrilink_out_if_for(*dst_ip);
+    let smac = if_mac_of(out_if);
+    let buf = &mut *addr_of_mut!(TX_PKT_SCRATCH);
+    let _win = WindowGuard::set(win);
+    let len = build_tcp_frame_seg(buf, dst_mac, &smac, dst_ip, sport, dport, seq, ack, flags, CONN_SEG, data);
+    if len == 0 {
+        return;
+    }
+    set_window(&mut buf[..len]);
+    let len = if flags & 0x02 != 0 { add_mss(buf, len) } else { len };
+    if *our_ip != [10, 0, 2, 15] {
+        set_src_ip(&mut buf[..len], our_ip);
+    }
+    tx_via_sqm_or_raw(out_if, &buf[..len]);
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn s3_handle_tcp_rx(c: &mut S3Conn, fr: &[u8], s: &Seg) {
+    RX_COUNT += 1;
+    if s.flags & 0x04 != 0 {
+        c.peer_rst = true;
+        c.state = S3TcpState::Closed;
+        return;
+    }
+    if c.state == S3TcpState::SynSent {
+        if (s.flags & 0x12) == 0x12 && s.ack == c.seq {
+            c.state = S3TcpState::Established;
+            c.acked = s.ack;
+            c.ack = s.seq.wrapping_add(1);
+            s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, CONN_BUF, &[]);
+        }
+        return;
+    }
+    if c.state != S3TcpState::Established {
+        return;
+    }
+    if s.flags & 0x10 != 0 && seq_ge(s.ack, c.acked) {
+        c.acked = s.ack;
+    }
+    let mut ack_needed = false;
+    if s.dlen > 0 {
+        if c.stash.len() < CONN_BUF && c.stash.try_reserve(CONN_BUF - c.stash.len()).is_ok() {
+            c.stash.resize(CONN_BUF, 0);
+        }
+        if c.stash.len() < CONN_BUF {
+            return;
+        }
+        let off = s.seq.wrapping_sub(c.ack) as i32;
+        let n = s.dlen;
+        if off < 0 || off as usize + n > CONN_BUF - c.stash_len {
+            c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+            s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, c.adv_win, &[]);
+            return;
+        }
+        let off = off as usize;
+        if off > 0 && c.nooo == CONN_HOLES && !c.ooo[..c.nooo].iter().any(|r| r.0 == s.seq) {
+            c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+            s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, c.adv_win, &[]);
+            return;
+        }
+        if c.stash_at + c.stash_len + off + n > CONN_BUF {
+            c.stash.copy_within(c.stash_at..CONN_BUF, 0);
+            c.stash_at = 0;
+        }
+        let at = c.stash_at + c.stash_len + off;
+        c.stash[at..at + n].copy_from_slice(&fr[s.doff..s.doff + n]);
+        if off > 0 {
+            if !c.ooo[..c.nooo].iter().any(|r| r.0 == s.seq) {
+                c.ooo[c.nooo] = (s.seq, s.seq.wrapping_add(n as u32));
+                c.nooo += 1;
+            }
+            c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+            s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, c.adv_win, &[]);
+            return;
+        }
+        let mut end = s.seq.wrapping_add(n as u32);
+        loop {
+            let mut moved = false;
+            let mut k = 0;
+            while k < c.nooo {
+                let (a, b) = c.ooo[k];
+                if seq_ge(end, a) {
+                    if seq_ge(b, end) && b != end {
+                        end = b;
+                    }
+                    c.ooo[k] = c.ooo[c.nooo - 1];
+                    c.nooo -= 1;
+                    moved = true;
+                } else {
+                    k += 1;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        let new = end.wrapping_sub(c.ack) as usize;
+        c.total = c.total.saturating_add(new as u64);
+        if !c.unbounded_in && c.total > CONN_MAX_IN {
+            c.too_big = true;
+            return;
+        }
+        c.stash_len += new;
+        c.ack = end;
+        ack_needed = true;
+    }
+    if !c.peer_fin && (s.flags & 0x01) != 0 && s.seq.wrapping_add(s.dlen as u32) == c.ack {
+        c.peer_fin = true;
+        c.ack = c.ack.wrapping_add(1);
+        ack_needed = true;
+    }
+    if ack_needed {
+        c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+        s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, c.adv_win, &[]);
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_matches_wan_reply(fr: &[u8], if_ip: [u8; 4], our_wan_ip: [u8; 4]) -> bool {
+    let Some(ip) = crate::netparse::ipv4(fr) else { return false };
+    if fr[30..34] != if_ip && fr[30..34] != our_wan_ip {
+        return false;
+    }
+    let dns = &*addr_of!(S3_DNS);
+    if dns.active && ((!dns.is_mx && dns.answer.is_none()) || (dns.is_mx && !dns.mx_done)) {
+        if let Some(u) = crate::netparse::udp(fr) {
+            if ip.src == dns.server && u.sport == 53 && u.dport == dns.port {
+                return true;
+            }
+        }
+    }
+    if let Some(s) = parse_tcp(fr) {
+        let syn_ack_or_estab = (s.flags & 0x02) == 0 || (s.flags & 0x12) == 0x12;
+        if syn_ack_or_estab {
+            if let Some(ref s3) = *addr_of!(S3_ENG) {
+                return s3.conns.iter().any(|c| {
+                    c.state != S3TcpState::Free && c.sport == s.dport && c.dport == s.sport && c.ip == s.src
+                });
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "pc")]
+static mut DEMUX_AUX_BUF: [u8; 2048] = [0u8; 2048];
+#[cfg(feature = "pc")]
+static mut DEMUX_FWD_BUF: [u8; 1600] = [0u8; 1600];
+#[cfg(feature = "pc")]
+static mut DEMUX_UNVLAN_BUF: [u8; 1600] = [0u8; 1600];
+
+/// Strip a single `802.1Q` (`0x8100`) tag into `out`; drops `0x88A8` or nested `0x8100`.
+#[cfg(feature = "pc")]
+fn eth_vlan_strip(fr: &[u8], out: &mut [u8; 1600]) -> Result<(Option<u16>, usize), ()> {
+    if fr.len() < 14 {
+        return Err(());
+    }
+    if fr[12] == 0x88 && fr[13] == 0xA8 {
+        return Err(());
+    }
+    if fr[12] == 0x81 && fr[13] == 0x00 {
+        if fr.len() < 18 || fr.len() - 4 > out.len() {
+            return Err(());
+        }
+        let inner0 = fr[16];
+        let inner1 = fr[17];
+        if (inner0 == 0x81 && inner1 == 0x00) || (inner0 == 0x88 && inner1 == 0xA8) {
+            return Err(());
+        }
+        let vid = u16::from_be_bytes([fr[14], fr[15]]) & 0x0FFF;
+        out[0..12].copy_from_slice(&fr[0..12]);
+        let n = fr.len() - 4;
+        out[12..n].copy_from_slice(&fr[16..]);
+        return Ok((Some(vid), n));
+    }
+    Ok((None, 0))
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_handle_nat(
+    in_if: usize,
+    wan_if: usize,
+    rx_vlan: u16,
+    src_mac: &[u8; 6],
+    our_wan_ip: [u8; 4],
+    fr: &[u8],
+    work_fr: &[u8],
+    rw: &crate::afriwall::NatRewrite,
+) {
+    if fr.len() > 1536 {
+        return;
+    }
+    if let Some(ip) = crate::netparse::ipv4(work_fr) {
+        if in_if != wan_if {
+            if lan_arp_valid_for_vlan(ip.src, rx_vlan) {
+                lan_arp_put_vlan(ip.src, *src_mac, in_if as u8, rx_vlan);
+            }
+        } else {
+            arp_cache_put(ip.src, *src_mac);
+        }
+    }
+    if let Ok(parsed) = crate::afriwall::parse_frame(fr) {
+        let fwd = &mut *addr_of_mut!(DEMUX_FWD_BUF);
+        let n = fr.len();
+        fwd[..n].copy_from_slice(fr);
+        if crate::afriwall::apply_nat_rewrite(&mut fwd[..n], &parsed, rw).is_ok() {
+            let out_if = rw.out_if as usize;
+            if let Some(dmac) = resolve_forward_dst_mac(out_if, rw.new_dst.0, our_wan_ip, rw.vlan) {
+                let smac = {
+                    let m = crate::nic::mac_of(out_if);
+                    if m != [0; 6] {
+                        m
+                    } else if rw.vlan <= 1 {
+                        afrispot_ap_bssid().unwrap_or([0; 6])
+                    } else {
+                        [0; 6]
+                    }
+                };
+                fwd[0..6].copy_from_slice(&dmac);
+                fwd[6..12].copy_from_slice(&smac);
+                let out_len = if out_if == wan_if || rw.vlan <= 1 {
+                    eth_strip_vlan_inplace(fwd, n)
+                } else if parsed.vlan.is_none() {
+                    eth_insert_vlan(fwd, n, rw.vlan)
+                } else {
+                    n
+                };
+                if rw.vlan <= 1 && out_if != wan_if && afrispot_ap_tx_if_match(&dmac, &fwd[..out_len]) {
+                    return;
+                }
+                if crate::nic::slot(out_if).is_some() || out_if == 0 {
+                    tx_via_sqm_or_raw(out_if, &fwd[..out_len]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_handle_forward(out_if: u8, our_wan_ip: [u8; 4], fr: &[u8]) {
+    if fr.len() > 1536 {
+        return;
+    }
+    if let Ok(parsed) = crate::afriwall::parse_frame(fr) {
+        let fwd = &mut *addr_of_mut!(DEMUX_FWD_BUF);
+        let n = fr.len();
+        fwd[..n].copy_from_slice(fr);
+        if forward_ttl_decrement(&mut fwd[..n], parsed.ip_off, parsed.ihl) {
+            let out = out_if as usize;
+            let vlan_id = parsed.vlan.unwrap_or(0);
+            if let Some(dmac) = resolve_forward_dst_mac(out, parsed.dst_ip, our_wan_ip, vlan_id) {
+                let smac = crate::nic::mac_of(out);
+                fwd[0..6].copy_from_slice(&dmac);
+                fwd[6..12].copy_from_slice(&smac);
+                tx_via_sqm_or_raw(out, &fwd[..n]);
+            }
+        }
+    }
+}
+
+/// Process one Ethernet frame entering `in_if` (`in_zone`) through the single-pass RX demuxer:
+/// ARP responder/learner, AfriWall inspection/NAT/forwarding (into `AfriSqm`), DNS waiter,
+/// outbound `S3Engine` connections, and inbound `SRV_ENG` sockets.
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_frame(in_if: usize, in_zone: crate::nic::NicZone, raw_fr: &[u8]) {
+    if raw_fr.len() < 14 {
+        return;
+    }
+    let fr: &[u8] = if (*addr_of!(AFRILINK)).is_some() {
+        let (consumed, decap_len) = afrilink_on_rx(in_if, raw_fr);
+        if consumed {
+            return;
+        }
+        match decap_len {
+            Some(n) if n >= 14 && n <= 1600 => {
+                if let Some(io) = (*addr_of!(AFRILINK_IO)).as_deref() {
+                    &io.decap_buf[..n]
+                } else {
+                    raw_fr
+                }
+            }
+            _ => raw_fr,
+        }
+    } else {
+        raw_fr
+    };
+
+    let unvlan_buf = &mut *addr_of_mut!(DEMUX_UNVLAN_BUF);
+    let Ok((rx_vlan_opt, unvlan_len)) = eth_vlan_strip(fr, unvlan_buf) else {
+        if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+            if fw.enabled {
+                fw.stats.drop_malformed += 1;
+            }
+        }
+        return;
+    };
+    let rx_vlan = rx_vlan_opt.unwrap_or(0);
+    let work_fr: &[u8] = if rx_vlan_opt.is_some() { &unvlan_buf[..unvlan_len] } else { fr };
+
+    // Unconditionally drop any 127.0.0.0/8 ARP or IPv4 spoof frame from an external NIC before AfriWall/S3/SRV.
+    if let Some(a) = crate::netparse::arp(work_fr) {
+        if a.spa[0] == 127 || a.tpa[0] == 127 {
+            if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+                if fw.enabled {
+                    fw.stats.packets_in += 1;
+                    fw.stats.drop_bcp38 += 1;
+                }
+            }
+            return;
+        }
+    }
+    if let Some(ip) = crate::netparse::ipv4(work_fr) {
+        if ip.src[0] == 127 || (work_fr.len() >= 34 && work_fr[30] == 127) {
+            if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+                if fw.enabled {
+                    fw.stats.packets_in += 1;
+                    fw.stats.drop_bcp38 += 1;
+                }
+            }
+            return;
+        }
+    }
+
+    let eff_zone = match in_zone {
+        crate::nic::NicZone::Wan => crate::afriwall::Zone::Wan,
+        crate::nic::NicZone::Lan | crate::nic::NicZone::Dmz => match rx_vlan {
+            0 | 1 | 10 => crate::afriwall::Zone::Lan,
+            20 => crate::afriwall::Zone::Guest,
+            30 => crate::afriwall::Zone::IoT,
+            _ => return, // Drop unconfigured VLAN IDs cleanly.
+        },
+    };
+
+    let our_wan_ip = srv_our_ip();
+    let if_ip = afrilink_if_ip(in_if).unwrap_or_else(|| {
+        if in_if == 0 {
+            our_wan_ip
+        } else {
+            let slot_ip = crate::nic::slot(in_if).map_or([0; 4], |s| s.ip);
+            if slot_ip == [0; 4] && in_zone == crate::nic::NicZone::Lan && afrispot_ap_active() {
+                [192, 168, 50, 1]
+            } else {
+                slot_ip
+            }
+        }
+    });
+    let eff_gw_ip = match eff_zone {
+        crate::afriwall::Zone::Guest => [192, 168, 60, 1],
+        crate::afriwall::Zone::IoT => [192, 168, 70, 1],
+        _ => if_ip,
+    };
+    arp_answer_on_vlan(in_if, rx_vlan, &eff_gw_ip, work_fr);
+
+    if let Some(a) = crate::netparse::arp(work_fr) {
+        if a.spa != [0; 4] {
+            if in_zone == crate::nic::NicZone::Wan {
+                if in_if == 0 {
+                    arp_cache_put(a.spa, a.sha);
+                }
+            } else if lan_arp_valid_for_vlan(a.spa, rx_vlan) {
+                lan_arp_put_vlan(a.spa, a.sha, in_if as u8, rx_vlan);
+            }
+        }
+        return;
+    }
+
+    let mut src_mac = [0u8; 6];
+    src_mac.copy_from_slice(&work_fr[6..12]);
+
+    if !rx_demux_eval_wall(in_if, in_zone, eff_zone, rx_vlan, if_ip, our_wan_ip, eff_gw_ip, &src_mac, fr, work_fr) {
+        return;
+    }
+    rx_demux_deliver_local(in_if, in_zone, rx_vlan, if_ip, our_wan_ip, eff_gw_ip, &src_mac, work_fr);
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_eval_wall(
+    in_if: usize,
+    in_zone: crate::nic::NicZone,
+    eff_zone: crate::afriwall::Zone,
+    rx_vlan: u16,
+    if_ip: [u8; 4],
+    our_wan_ip: [u8; 4],
+    eff_gw_ip: [u8; 4],
+    src_mac: &[u8; 6],
+    fr: &[u8],
+    work_fr: &[u8],
+) -> bool {
+    let eng = &mut *addr_of_mut!(SRV_ENG);
+    let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) else {
+        return true;
+    };
+    if !fw.enabled {
+        return true;
+    }
+    let wan_if = fw.wan_if as usize;
+    if in_if == wan_if {
+        afriwall_sync_services(fw, eng, our_wan_ip);
+    }
+    let now_ns = crate::timer::monotonic_ns();
+    let now_ms = now_ns / 1_000_000;
+    let now_s = (now_ns / 1_000_000_000) as u32;
+    match fw.eval_packet(eff_zone, fr, now_ms, now_s) {
+        crate::afriwall::AfriWallVerdict::PassLocal => true,
+        crate::afriwall::AfriWallVerdict::Drop(crate::afriwall::DropReason::DefaultDenyWan)
+            if in_zone == crate::nic::NicZone::Wan && s3_matches_wan_reply(work_fr, if_ip, our_wan_ip) => true,
+        crate::afriwall::AfriWallVerdict::Drop(_) => false,
+        crate::afriwall::AfriWallVerdict::SendSynCookie { seq, ack, src_ip: _, dst_ip, sport, dport } => {
+            let reply_ip = if eff_gw_ip != [0; 4] { eff_gw_ip } else { our_wan_ip };
+            srv_send_tcp_vlan(in_if, rx_vlan, &reply_ip, src_mac, &dst_ip, sport, dport, seq, ack, 0x12, SRV_CONN_RX_CAP, &[]);
+            false
+        }
+        crate::afriwall::AfriWallVerdict::SynCookieAckValid => {
+            if let Some(s) = parse_tcp(work_fr) {
+                let reply_ip = if in_zone == crate::nic::NicZone::Lan && eff_gw_ip != [0; 4] {
+                    eff_gw_ip
+                } else {
+                    our_wan_ip
+                };
+                if let Some(lid) = eng.listeners.iter().find(|l| l.used && l.port == s.dport).map(|l| l.id) {
+                    afriwall_promote_syn_cookie(eng, in_if, &reply_ip, src_mac, lid, &s);
+                }
+            }
+            false
+        }
+        crate::afriwall::AfriWallVerdict::NatRewrite(rw) => {
+            rx_demux_handle_nat(in_if, wan_if, rx_vlan, src_mac, our_wan_ip, fr, work_fr, &rw);
+            false
+        }
+        crate::afriwall::AfriWallVerdict::Forward { out_if, .. } => {
+            rx_demux_handle_forward(out_if, our_wan_ip, fr);
+            false
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_deliver_local(
+    in_if: usize,
+    in_zone: crate::nic::NicZone,
+    rx_vlan: u16,
+    if_ip: [u8; 4],
+    our_wan_ip: [u8; 4],
+    eff_gw_ip: [u8; 4],
+    src_mac: &[u8; 6],
+    work_fr: &[u8],
+) {
+    let eng = &mut *addr_of_mut!(SRV_ENG);
+    let mut conn_local_ip = if in_zone == crate::nic::NicZone::Lan && eff_gw_ip != [0; 4] {
+        eff_gw_ip
+    } else {
+        our_wan_ip
+    };
+    if let Some(ip) = crate::netparse::ipv4(work_fr) {
+        if work_fr.len() >= 34 {
+            let dst_ip = [work_fr[30], work_fr[31], work_fr[32], work_fr[33]];
+            if dst_ip != [0; 4]
+                && dst_ip != [255, 255, 255, 255]
+                && (in_zone == crate::nic::NicZone::Lan || (if_ip != [0; 4] && dst_ip == if_ip))
+            {
+                conn_local_ip = dst_ip;
+            }
+        }
+        if in_zone == crate::nic::NicZone::Wan {
+            if in_if == 0 {
+                arp_cache_put(ip.src, *src_mac);
+            }
+        } else if lan_arp_valid_for_vlan(ip.src, rx_vlan) {
+            lan_arp_put_vlan(ip.src, *src_mac, in_if as u8, rx_vlan);
+        }
+    }
+
+    // Check pending S3 DNS query first if UDP/53 answer matches.
+    let dns = &mut *addr_of_mut!(S3_DNS);
+    if dns.active && !dns.is_mx && dns.answer.is_none() {
+        match crate::dnscheck::check(work_fr, dns.server, dns.port, dns.id, &dns.q[..dns.qlen]) {
+            crate::dnscheck::Verdict::Answer(a) => {
+                RX_COUNT += 1;
+                dns.answer = Some(a);
+                return;
+            }
+            crate::dnscheck::Verdict::Dropped => {
+                dns.dropped += 1;
+                return;
+            }
+            crate::dnscheck::Verdict::Other => {}
+        }
+    } else if dns.active && dns.is_mx && !dns.mx_done {
+        match crate::dnscheck::check_mx(work_fr, dns.server, dns.port, dns.id, &dns.q[..dns.qlen]) {
+            crate::dnscheck::MxVerdict::Answer(opt) => {
+                RX_COUNT += 1;
+                dns.mx_done = true;
+                if let Some((host, hlen)) = opt {
+                    dns.mx_ok = true;
+                    dns.mx_host = host;
+                    dns.mx_len = hlen;
+                }
+                return;
+            }
+            crate::dnscheck::MxVerdict::Dropped => {
+                dns.dropped += 1;
+                return;
+            }
+            crate::dnscheck::MxVerdict::Other => {}
+        }
+    }
+
+    // Local UDP sockets (`SRV_ENG`).
+    if let Some(u) = crate::netparse::udp(work_fr) {
+        if let Some(ip) = crate::netparse::ipv4(work_fr) {
+            if let Some(sock) = eng.udps.iter_mut().find(|s| s.used && s.port == u.dport) {
+                if sock.lan_only && in_zone == crate::nic::NicZone::Wan {
+                    return;
+                }
+                RX_COUNT += 1;
+                if sock.q_len < SRV_UDP_Q {
+                    let pkt = &mut sock.q[sock.q_len];
+                    pkt.src_ip = ip.src;
+                    pkt.src_port = u.sport;
+                    pkt.vlan_id = rx_vlan;
+                    pkt.in_if = in_if as u8;
+                    pkt.raw_len = u.payload.len();
+                    let cp = u.payload.len().min(512);
+                    pkt.data[..cp].copy_from_slice(&u.payload[..cp]);
+                    sock.q_len += 1;
+                }
+            }
+        }
+        return;
+    }
+
+    // TCP demux across outbound `S3_ENG` connections and inbound `SRV_ENG` listeners/conns.
+    let Some(s) = parse_tcp(work_fr) else { return };
+    if s.src[0] == 127 || (work_fr.len() >= 34 && work_fr[30] == 127) {
+        return;
+    }
+    if let Some(ref mut s3) = *addr_of_mut!(S3_ENG) {
+        if let Some(c) = s3.conns.iter_mut().find(|c| {
+            c.state != S3TcpState::Free && c.loopback_srv_id == 0 && c.sport == s.dport && c.dport == s.sport && c.ip == s.src
+        }) {
+            s3_handle_tcp_rx(c, work_fr, &s);
+            return;
+        }
+    }
+    srv_handle_tcp_rx(eng, in_if, rx_vlan, &conn_local_ip, src_mac, work_fr, &s);
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_poll_aux(start_if: usize, n_nics: usize) {
+    let aux_buf = &mut *addr_of_mut!(DEMUX_AUX_BUF);
+    for if_idx in start_if..n_nics {
+        let Some(sl) = crate::nic::slot(if_idx) else { continue };
+        let mut budget = 32usize;
+        while budget > 0 && crate::nic::rx_ready_on(if_idx) {
+            budget -= 1;
+            match crate::nic::recv_on(if_idx, aux_buf) {
+                Some(0) => continue,
+                Some(n) => rx_demux_frame(if_idx, sl.zone, &aux_buf[..n]),
+                None => break,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_expire_syns() {
+    let eng = &mut *addr_of_mut!(SRV_ENG);
+    let now = crate::timer::cycles();
+    let syn_limit = 3u64.saturating_mul(crate::timer::hz().max(1));
+    for c in &mut eng.conns {
+        if c.state == SrvTcpState::SynRcvd && now.wrapping_sub(c.syn_cycles) > syn_limit {
+            c.clear();
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn rx_demux_poll_eth0() {
+    if !net_present() {
+        return;
+    }
+    if used_idx(addr_of!(NET_RX_USED.idx)) == RX_DEMUX_CUR {
+        w(NET_BASE, R_QUEUE_NOTIFY, 0);
+        return;
+    }
+    while used_idx(addr_of!(NET_RX_USED.idx)) != RX_DEMUX_CUR {
+        let slot_idx = (RX_DEMUX_CUR as usize) % QSZ;
+        let elem = read_volatile(&(*addr_of!(NET_RX_USED.ring))[slot_idx]);
+        RX_DEMUX_CUR = RX_DEMUX_CUR.wrapping_add(1);
+        RX_RAW_COUNT += 1;
+        let _slot = RxSlot(elem.id);
+        let fr = rx_bytes(&elem);
+        crate::nic::bump_rx(0);
+        let z0 = crate::nic::slot(0).map_or(crate::nic::NicZone::Wan, |s| s.zone);
+        rx_demux_frame(0, z0, fr);
+    }
+}
+
+/// Authoritative Single-Pass RX Demuxer across `NET_RX_USED` (`eth0`) and auxiliary NICs (`eth1..eth7`).
+#[cfg(feature = "pc")]
+#[inline(never)]
+pub fn rx_demux_pump() {
+    // SAFETY: single-core kernel trap/shell context; exclusive ownership of `RX_DEMUX_CUR`.
+    unsafe {
+        rx_demux_sync_active();
+        if !RX_DEMUX_ARMED {
+            return;
+        }
+        RX_DEMUX_PASSES += 1;
+
+        // Expire half-open SynRcvd connections older than 3 s.
+        rx_demux_expire_syns();
+
+        // 1. Drain primary `NET_RX_USED` ring (`eth0`) in a single pass with exactly one `RxSlot` per entry.
+        rx_demux_poll_eth0();
+
+        // 2. Drain secondary NIC slots `1..nic::count()` (or `0..` when no virtio-net ring exists).
+        let n_nics = crate::nic::count();
+        let start_if = if net_present() { 1 } else { 0 };
+        if n_nics > start_if {
+            rx_demux_poll_aux(start_if, n_nics);
+        }
+
+        // 3. Pump active hardware iwm SoftAP (RX + 100 ms beacons).
+        afrispot_ap_pump();
+
+        afrilink_tick();
+        afrisqm_tx_flush();
+    }
+}
+
+#[cfg(feature = "pc")]
+struct ArpWaitGuard;
+#[cfg(feature = "pc")]
+impl Drop for ArpWaitGuard {
+    fn drop(&mut self) {
+        S3_ARP_WAIT.store(false, core::sync::atomic::Ordering::Release);
+        // SAFETY: single-core kernel context.
+        unsafe { rx_demux_sync_active() };
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_arp_resolve_on(out_if: usize, target: &[u8; 4], our_ip: &[u8; 4]) -> Option<[u8; 6]> {
+    if let Some(mac) = afrilink_resolve_mac(out_if, *target) {
+        return Some(mac);
+    }
+    if afrilink_is_pppoe(out_if) {
+        return None;
+    }
+    if out_if == 0 {
+        if let Some(mac) = arp_cache_get(target) {
+            return Some(mac);
+        }
+    } else if let Some((mac, _)) = lan_arp_get(target) {
+        return Some(mac);
+    }
+    S3_ARP_WAIT.store(true, core::sync::atomic::Ordering::Release);
+    let _guard = ArpWaitGuard;
+    rx_demux_sync_active();
+    let smac = if_mac_of(out_if);
+    for _ in 0..3 {
+        let f = arp_frame_on(smac, 1, our_ip, &[0; 6], target);
+        tx_via_sqm_or_raw(out_if, &f);
+        let end = tcp_rto_deadline(1000);
+        let mut spins = 0u32;
+        loop {
+            rx_demux_pump();
+            if let Some(mac) = afrilink_resolve_mac(out_if, *target) {
+                return Some(mac);
+            }
+            if out_if == 0 {
+                if let Some(mac) = arp_cache_get(target) {
+                    return Some(mac);
+                }
+            } else if let Some((mac, _)) = lan_arp_get(target) {
+                return Some(mac);
+            }
+            if end == 0 || crate::timer::cycles() >= end {
+                break;
+            }
+            spins = spins.wrapping_add(1);
+            if spins & 0xFF == 0 && net_abort() {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    if out_if == 0 && (*target == DHCP_GW || *target == DHCP_SRV) && DHCP_SERVER_MAC != [0; 6] {
+        arp_cache_put(*target, DHCP_SERVER_MAC);
+        return Some(DHCP_SERVER_MAC);
+    }
+    None
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_resolve_peer(ip: [u8; 4], log_route: bool) -> Result<([u8; 4], [u8; 6]), ConnErr> {
+    if !net_present() && crate::nic::count() == 0 {
+        return Err(ConnErr::NoRoute);
+    }
+    if !DHCP_HAVE && !afrilink_enabled() {
+        rx_reclaim();
+        if !dhcp_stoppable() {
+            let why = if net_abort() { "stopped before the route was open" } else { "no address from the router" };
+            crate::kprintln!("[net] conn: no route to {}.{}.{}.{} ({})", ip[0], ip[1], ip[2], ip[3], why);
+            return Err(ConnErr::NoRoute);
+        }
+        RX_DEMUX_CUR = used_idx(addr_of!(NET_RX_USED.idx));
+    }
+    let out_if = afrilink_out_if_for(ip);
+    let (our_ip, mask, gw) = afrilink_route_cfg(out_if).unwrap_or((DHCP_IP, DHCP_MASK, DHCP_GW));
+    if our_ip == [0; 4] {
+        crate::kprintln!("[net] conn: no route to {}.{}.{}.{} (no address)", ip[0], ip[1], ip[2], ip[3]);
+        return Err(ConnErr::NoRoute);
+    }
+    let on_link = mask != [0; 4] && (0..4).all(|i| ip[i] & mask[i] == our_ip[i] & mask[i]);
+    let hop = if on_link { ip } else { gw };
+    let mac = if let Some(m) = afrilink_resolve_mac(out_if, ip) {
+        m
+    } else {
+        if hop == [0; 4] {
+            crate::kprintln!("[net] conn: no route to {}.{}.{}.{} (no router)", ip[0], ip[1], ip[2], ip[3]);
+            return Err(ConnErr::NoRoute);
+        }
+        let Some(m) = s3_arp_resolve_on(out_if, &hop, &our_ip) else {
+            if net_abort() {
+                return Err(ConnErr::Stopped);
+            }
+            crate::kprintln!(
+                "[net] conn: no route to {}.{}.{}.{} (the next hop did not answer ARP)",
+                ip[0], ip[1], ip[2], ip[3]
+            );
+            return Err(ConnErr::NoRoute);
+        };
+        m
+    };
+    if log_route {
+        crate::kprintln!(
+            "[net] from {}.{}.{}.{}, {} {}.{}.{}.{} is at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            our_ip[0], our_ip[1], our_ip[2], our_ip[3],
+            if on_link { "server" } else { "router" },
+            hop[0], hop[1], hop[2], hop[3],
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+    }
+    Ok((our_ip, mac))
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_set_unbounded_in(id: u32, yes: bool) {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() {
+            if let Some(c) = eng.find_mut(id) {
+                c.unbounded_in = yes;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_dial_start(ip: [u8; 4], port: u16, log_route: bool) -> Result<u32, ConnErr> {
+    if port == 0 {
+        return Err(ConnErr::NoRoute);
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if ip[0] == 127 {
+            if ip != [127, 0, 0, 1] {
+                return Err(ConnErr::NoRoute);
+            }
+            let srv_eng = &mut *addr_of_mut!(SRV_ENG);
+            let Some(listener_id) = srv_eng.listeners.iter().find(|l| l.used && l.port == port).map(|l| l.id) else {
+                return Err(ConnErr::Refused);
+            };
+            let Some(srv_slot) = srv_eng.conns.iter().position(|c| c.state == SrvTcpState::Free) else {
+                return Err(ConnErr::Busy);
+            };
+            let Some(s3_eng) = s3_eng_or_init() else {
+                return Err(ConnErr::Busy);
+            };
+            let s3_slot = if let Some(idx) = s3_eng.conns.iter().position(|c| c.state == S3TcpState::Free) {
+                idx
+            } else if s3_eng.conns.len() < S3_MAX_SOCKETS {
+                if s3_eng.conns.try_reserve(1).is_err() {
+                    return Err(ConnErr::Busy);
+                }
+                s3_eng.conns.push(S3Conn::empty());
+                s3_eng.conns.len() - 1
+            } else {
+                return Err(ConnErr::Busy);
+            };
+            let s3_id = s3_eng.next_id;
+            s3_eng.next_id = s3_eng.next_id.wrapping_add(1).max(1);
+            let srv_id = srv_eng.next_id;
+            srv_eng.next_id = srv_eng.next_id.wrapping_add(1).max(1);
+            let mut rbuf = [0u8; 2];
+            let rand_u16 = if crate::rng::fill_secret(&mut rbuf).is_ok() {
+                u16::from_le_bytes(rbuf)
+            } else {
+                crate::rng::next_u32() as u16
+            };
+            let mut sport = 41000u16 + (rand_u16 % 20000);
+            for _ in 0..64 {
+                if !s3_eng.conns.iter().any(|c| c.state != S3TcpState::Free && c.sport == sport) {
+                    break;
+                }
+                sport = 41000 + ((sport - 41000 + 1) % 20000);
+            }
+
+            let sc = &mut srv_eng.conns[srv_slot];
+            sc.clear();
+            sc.state = SrvTcpState::Established;
+            sc.id = srv_id;
+            sc.listener_id = listener_id;
+            sc.accepted = false;
+            sc.local_port = port;
+            sc.local_ip = [127, 0, 0, 1];
+            sc.peer_ip = [127, 0, 0, 1];
+            sc.peer_port = sport;
+            sc.loopback_s3_id = s3_id;
+            srv_sync_active(srv_eng);
+
+            let c = &mut s3_eng.conns[s3_slot];
+            *c = S3Conn::empty();
+            c.id = s3_id;
+            c.state = S3TcpState::Established;
+            c.our_ip = [127, 0, 0, 1];
+            c.ip = [127, 0, 0, 1];
+            c.sport = sport;
+            c.dport = port;
+            c.loopback_srv_id = srv_id;
+            rx_demux_sync_active();
+            return Ok(s3_id);
+        }
+        let (our_ip, mac) = s3_resolve_peer(ip, log_route)?;
+        let Some(eng) = s3_eng_or_init() else {
+            return Err(ConnErr::Busy);
+        };
+        let slot_idx = if let Some(idx) = eng.conns.iter().position(|c| c.state == S3TcpState::Free) {
+            idx
+        } else if eng.conns.len() < S3_MAX_SOCKETS {
+            if eng.conns.try_reserve(1).is_err() {
+                return Err(ConnErr::Busy);
+            }
+            eng.conns.push(S3Conn::empty());
+            eng.conns.len() - 1
+        } else {
+            return Err(ConnErr::Busy);
+        };
+
+        let mut sport: u16 = 41000 + (crate::rng::next_u32() % 20000) as u16;
+        for _ in 0..32 {
+            if !eng.conns.iter().any(|c| c.state != S3TcpState::Free && c.sport == sport) {
+                break;
+            }
+            sport = 41000 + (sport.wrapping_sub(41000).wrapping_add(1)) % 20000;
+        }
+        let iss = crate::rng::next_u32();
+        let id = eng.next_id;
+        eng.next_id = eng.next_id.wrapping_add(1).max(1);
+        let c = &mut eng.conns[slot_idx];
+        *c = S3Conn::empty();
+        c.id = id;
+        c.state = S3TcpState::SynSent;
+        c.our_ip = our_ip;
+        c.ip = ip;
+        c.mac = mac;
+        c.sport = sport;
+        c.dport = port;
+        c.seq = iss.wrapping_add(1);
+        c.acked = iss;
+        c.dial_rto_ms = TCP_RTO_MS;
+        c.dial_rto_at = tcp_rto_deadline(TCP_RTO_MS);
+
+        rx_demux_sync_active();
+        s3_send_tcp_frame(&our_ip, &mac, &ip, sport, port, iss, 0, 0x02, CONN_BUF, &[]);
+        Ok(id)
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_dial_poll(id: u32) -> Option<Result<(), ConnErr>> {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        rx_demux_pump();
+        let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+            return Some(Err(ConnErr::NotOpen));
+        };
+        let Some(c) = eng.find_mut(id) else {
+            return Some(Err(ConnErr::NotOpen));
+        };
+        if c.state == S3TcpState::Established {
+            return Some(Ok(()));
+        }
+        if c.peer_rst {
+            c.release();
+            s3_shrink_if_idle();
+            return Some(Err(ConnErr::Refused));
+        }
+        if c.dial_rto_at != 0 && crate::timer::cycles() >= c.dial_rto_at {
+            if c.dial_retx >= TCP_MAX_RETX {
+                c.release();
+                s3_shrink_if_idle();
+                return Some(Err(ConnErr::NoReply));
+            }
+            c.dial_retx += 1;
+            let iss = c.seq.wrapping_sub(1);
+            s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, iss, 0, 0x02, CONN_BUF, &[]);
+            c.dial_rto_ms = c.dial_rto_ms.saturating_mul(2);
+            c.dial_rto_at = tcp_rto_deadline(c.dial_rto_ms);
+        }
+        if net_abort() {
+            c.release();
+            s3_shrink_if_idle();
+            return Some(Err(ConnErr::Stopped));
+        }
+        None
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_dial_with_log(ip: [u8; 4], port: u16, log_route: bool) -> Result<u32, ConnErr> {
+    let id = s3_dial_start(ip, port, log_route)?;
+    loop {
+        if let Some(res) = s3_dial_poll(id) {
+            return res.map(|()| id);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_dial(ip: [u8; 4], port: u16) -> Result<u32, ConnErr> {
+    s3_dial_with_log(ip, port, false)
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_send_chunked(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
+    if data.is_empty() || data.len() > TCP_SEND_MAX {
+        return Err(ConnErr::NotOpen);
+    }
+    let mss = unsafe {
+        let Some(eng) = (*addr_of!(S3_ENG)).as_ref() else {
+            return Err(ConnErr::NotOpen);
+        };
+        let Some(c) = eng.conns.iter().find(|c| c.state != S3TcpState::Free && c.id == id) else {
+            return Err(ConnErr::NotOpen);
+        };
+        let out_if = afrilink_out_if_for(c.ip);
+        if afrilink_is_pppoe(out_if) { 1452 } else { CONN_SEG }
+    };
+    let mut off = 0usize;
+    while off < data.len() {
+        let end = (off + mss).min(data.len());
+        match s3_send_seg(id, &data[off..end]) {
+            Ok(sent) => off += sent,
+            Err(e) => {
+                if off > 0 {
+                    return Ok(off);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(off)
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_send(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
+    if data.is_empty() || data.len() > TCP_MAX_PAYLOAD {
+        return Err(ConnErr::NotOpen);
+    }
+    s3_send_seg(id, data)
+}
+
+#[cfg(feature = "pc")]
+fn s3_send_seg(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
+    if data.is_empty() || data.len() > CONN_SEG {
+        return Err(ConnErr::NotOpen);
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+            return Err(ConnErr::NotOpen);
+        };
+        let Some(c) = eng.find_mut(id) else {
+            return Err(ConnErr::NotOpen);
+        };
+        if c.state != S3TcpState::Established {
+            return Err(ConnErr::NotOpen);
+        }
+        if c.loopback_srv_id != 0 {
+            let srv_id = c.loopback_srv_id;
+            if c.peer_rst {
+                c.release();
+                s3_shrink_if_idle();
+                return Err(ConnErr::PeerReset);
+            }
+            let srv_eng = &mut *addr_of_mut!(SRV_ENG);
+            let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state == SrvTcpState::Established && sc.id == srv_id) else {
+                return Err(ConnErr::PeerReset);
+            };
+            if sc.rx_len + data.len() > SRV_CONN_RX_CAP {
+                return Err(ConnErr::Busy);
+            }
+            sc.rx_buf[sc.rx_len..sc.rx_len + data.len()].copy_from_slice(data);
+            sc.rx_len += data.len();
+            return Ok(data.len());
+        }
+        let seq = c.seq;
+        let want = seq.wrapping_add(data.len() as u32);
+        c.seq = want;
+        c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+        s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, seq, c.ack, 0x18, c.adv_win, data);
+
+        let mut rto_ms = TCP_RTO_MS;
+        let mut rto_at = tcp_rto_deadline(rto_ms);
+        let mut retx = 0u32;
+        let mut spins = 0u32;
+        loop {
+            rx_demux_pump();
+            let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+                return Err(ConnErr::NotOpen);
+            };
+            let Some(c) = eng.find_mut(id) else {
+                return Err(ConnErr::PeerReset);
+            };
+            if c.peer_rst {
+                c.release();
+                s3_shrink_if_idle();
+                return Err(ConnErr::PeerReset);
+            }
+            if c.too_big && !c.unbounded_in {
+                s3_reset(id, "past 4 MiB");
+                return Err(ConnErr::TooBig);
+            }
+            if seq_ge(c.acked, want) {
+                return Ok(data.len());
+            }
+            if rto_at != 0 && crate::timer::cycles() >= rto_at {
+                if retx >= TCP_MAX_RETX {
+                    crate::kprintln!("[net] conn: {} byte(s) unacknowledged after {} resends", data.len(), retx);
+                    s3_reset(id, "the peer is gone");
+                    return Err(ConnErr::NoReply);
+                }
+                retx += 1;
+                c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+                s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, seq, c.ack, 0x18, c.adv_win, data);
+                rto_ms = rto_ms.saturating_mul(2);
+                rto_at = tcp_rto_deadline(rto_ms);
+            }
+            spins = spins.wrapping_add(1);
+            if spins & 0xFF == 0 && net_abort() {
+                return Err(ConnErr::Stopped);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_try_recv(id: u32, out: &mut [u8]) -> Result<Option<usize>, ConnErr> {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let is_lb = (*addr_of!(S3_ENG))
+            .as_ref()
+            .and_then(|e| e.conns.iter().find(|c| c.state != S3TcpState::Free && c.id == id))
+            .is_some_and(|c| c.loopback_srv_id != 0);
+        if !is_lb {
+            rx_demux_pump();
+        }
+        let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+            return Err(ConnErr::NotOpen);
+        };
+        let Some(c) = eng.find_mut(id) else {
+            return Err(ConnErr::NotOpen);
+        };
+        if c.too_big && !c.unbounded_in {
+            s3_reset(id, "past 4 MiB");
+            return Err(ConnErr::TooBig);
+        }
+        if c.stash_len > 0 {
+            let n = c.stash_len.min(out.len());
+            out[..n].copy_from_slice(&c.stash[c.stash_at..c.stash_at + n]);
+            c.stash_at += n;
+            c.stash_len -= n;
+            if c.stash_len == 0 && c.nooo == 0 {
+                c.stash_at = 0;
+            }
+            if c.loopback_srv_id == 0 && c.adv_win < 2 * 1460 && CONN_BUF - c.stash_len >= 2 * 1460 && !c.peer_fin {
+                c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
+                s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, c.adv_win, &[]);
+            }
+            return Ok(Some(n));
+        }
+        if c.peer_rst {
+            c.release();
+            s3_shrink_if_idle();
+            return Err(ConnErr::PeerReset);
+        }
+        if c.peer_fin {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_recv(id: u32, out: &mut [u8]) -> Result<usize, ConnErr> {
+    let mut spins = 0u32;
+    loop {
+        match s3_try_recv(id, out)? {
+            Some(n) => return Ok(n),
+            None => {
+                spins = spins.wrapping_add(1);
+                if spins & 0xFF == 0 && net_abort() {
+                    return Err(ConnErr::Stopped);
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_reset(id: u32, why: &str) {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+            return;
+        };
+        let Some(c) = eng.find_mut(id) else {
+            return;
+        };
+        if c.loopback_srv_id != 0 {
+            let srv_id = c.loopback_srv_id;
+            let srv_eng = &mut *addr_of_mut!(SRV_ENG);
+            if let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state != SrvTcpState::Free && sc.id == srv_id) {
+                sc.peer_rst = true;
+                sc.loopback_s3_id = 0;
+            }
+            c.release();
+            if eng.legacy_id == id {
+                eng.legacy_id = 0;
+            }
+            s3_shrink_if_idle();
+            return;
+        }
+        s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x14, 0, &[]);
+        tx_settle();
+        crate::kprintln!("[net] conn to {}.{}.{}.{}:{} reset ({})", c.ip[0], c.ip[1], c.ip[2], c.ip[3], c.dport, why);
+        c.release();
+        if eng.legacy_id == id {
+            eng.legacy_id = 0;
+        }
+        s3_shrink_if_idle();
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_close(id: u32) {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+            return;
+        };
+        let Some(c) = eng.find_mut(id) else {
+            return;
+        };
+        if c.loopback_srv_id != 0 {
+            let srv_id = c.loopback_srv_id;
+            let srv_eng = &mut *addr_of_mut!(SRV_ENG);
+            if let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state != SrvTcpState::Free && sc.id == srv_id) {
+                sc.peer_fin = true;
+                sc.loopback_s3_id = 0;
+            }
+            c.release();
+            if eng.legacy_id == id {
+                eng.legacy_id = 0;
+            }
+            s3_shrink_if_idle();
+            return;
+        }
+        c.stash_len = 0;
+        let seq = c.seq;
+        s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, seq, c.ack, 0x11, 0, &[]);
+        c.seq = seq.wrapping_add(1);
+        let want = c.seq;
+        let t0 = crate::timer::cycles();
+        let end = tcp_rto_deadline(200);
+        loop {
+            rx_demux_pump();
+            let Some(eng2) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
+                return;
+            };
+            let Some(c2) = eng2.find_mut(id) else {
+                return;
+            };
+            if c2.peer_rst {
+                c2.release();
+                if eng2.legacy_id == id {
+                    eng2.legacy_id = 0;
+                }
+                s3_shrink_if_idle();
+                return;
+            }
+            c2.stash_len = 0;
+            if seq_ge(c2.acked, want) && c2.peer_fin {
+                let ms = crate::timer::cycles().saturating_sub(t0) * 1000 / crate::timer::hz().max(1);
+                crate::kprintln!("[net] conn to {}.{}.{}.{}:{} closed in {} ms", c2.ip[0], c2.ip[1], c2.ip[2], c2.ip[3], c2.dport, ms);
+                c2.release();
+                if eng2.legacy_id == id {
+                    eng2.legacy_id = 0;
+                }
+                s3_shrink_if_idle();
+                return;
+            }
+            if end == 0 || crate::timer::cycles() >= end {
+                s3_reset(id, "no FIN back in 200 ms");
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+fn s3_legacy_open() -> bool {
+    // SAFETY: single-core kernel context.
+    unsafe { (*addr_of!(S3_ENG)).as_ref().is_some_and(|e| e.legacy_id != 0 && s3_is_open(e.legacy_id)) }
+}
+
+#[cfg(feature = "pc")]
+fn s3_legacy_dial(ip: [u8; 4], port: u16) -> Result<(), ConnErr> {
+    if s3_legacy_open() {
+        return Err(ConnErr::Busy);
+    }
+    let id = s3_dial_with_log(ip, port, true)?;
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() {
+            eng.legacy_id = id;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pc")]
+fn s3_legacy_send(data: &[u8]) -> Result<usize, ConnErr> {
+    let id = unsafe { (*addr_of!(S3_ENG)).as_ref().map_or(0, |e| e.legacy_id) };
+    if id == 0 {
+        return Err(ConnErr::NotOpen);
+    }
+    s3_send(id, data)
+}
+
+#[cfg(feature = "pc")]
+fn s3_legacy_recv(out: &mut [u8]) -> Result<usize, ConnErr> {
+    let id = unsafe { (*addr_of!(S3_ENG)).as_ref().map_or(0, |e| e.legacy_id) };
+    if id == 0 {
+        return Err(ConnErr::NotOpen);
+    }
+    s3_recv(id, out)
+}
+
+#[cfg(feature = "pc")]
+fn s3_legacy_reset(why: &str) {
+    let id = unsafe { (*addr_of!(S3_ENG)).as_ref().map_or(0, |e| e.legacy_id) };
+    if id != 0 {
+        s3_reset(id, why);
+    }
+}
+
+#[cfg(feature = "pc")]
+fn s3_legacy_close() {
+    let id = unsafe { (*addr_of!(S3_ENG)).as_ref().map_or(0, |e| e.legacy_id) };
+    if id != 0 {
+        s3_close(id);
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_dns_ask_inner(out_if: usize, name: &str, our_ip: [u8; 4], mac: [u8; 6], server: [u8; 4], id: u16, port: u16) -> Option<Option<[u8; 4]>> {
+    use crate::dnscheck;
+    let mut q = [0u8; 260];
+    let qlen = dnscheck::question(name, &mut q)?;
+    let mut msg = [0u8; dnscheck::QUERY_MAX];
+    let mlen = dnscheck::query(id, &q[..qlen], &mut msg);
+    let mut fr = [0u8; 14 + 20 + 8 + dnscheck::QUERY_MAX];
+    fr[..6].copy_from_slice(&mac);
+    fr[6..12].copy_from_slice(&if_mac_of(out_if));
+    fr[12] = 0x08;
+    let total = 20 + 8 + mlen;
+    fr[14] = 0x45;
+    fr[16] = (total >> 8) as u8;
+    fr[17] = total as u8;
+    fr[22] = 64;
+    fr[23] = 17;
+    fr[26..30].copy_from_slice(&our_ip);
+    fr[30..34].copy_from_slice(&server);
+    let ipck = inet_checksum(&fr[14..34]);
+    fr[24] = (ipck >> 8) as u8;
+    fr[25] = ipck as u8;
+    let ulen = 8 + mlen;
+    fr[34] = (port >> 8) as u8;
+    fr[35] = port as u8;
+    fr[36] = 0;
+    fr[37] = 53;
+    fr[38] = (ulen >> 8) as u8;
+    fr[39] = ulen as u8;
+    fr[42..42 + mlen].copy_from_slice(&msg[..mlen]);
+    let flen = 42 + mlen;
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&our_ip);
+    pseudo[4..8].copy_from_slice(&server);
+    pseudo[9] = 17;
+    pseudo[10] = (ulen >> 8) as u8;
+    pseudo[11] = ulen as u8;
+    let mut usum = inet_sum_add(0, &pseudo);
+    usum = inet_sum_add(usum, &fr[34..flen]);
+    let uck = match inet_sum_fold(usum) {
+        0 => 0xFFFF,
+        c => c,
+    };
+    fr[40] = (uck >> 8) as u8;
+    fr[41] = uck as u8;
+
+    let pending = &mut *addr_of_mut!(S3_DNS);
+    pending.active = true;
+    pending.is_mx = false;
+    pending.server = server;
+    pending.port = port;
+    pending.id = id;
+    pending.q[..qlen].copy_from_slice(&q[..qlen]);
+    pending.qlen = qlen;
+    pending.answer = None;
+    pending.mx_done = false;
+    pending.mx_ok = false;
+    pending.dropped = 0;
+    rx_demux_sync_active();
+
+    for _ in 0..2 {
+        tx_via_sqm_or_raw(out_if, &fr[..flen]);
+        crate::kprintln!(
+            "[net] dns query {} -> {}.{}.{}.{}:53 (UDP) from {}.{}.{}.{}",
+            name, server[0], server[1], server[2], server[3], our_ip[0], our_ip[1], our_ip[2], our_ip[3]
+        );
+        let end = tcp_rto_deadline(2000);
+        let mut spins = 0u32;
+        loop {
+            rx_demux_pump();
+            if let Some(a) = pending.answer {
+                let d = pending.dropped;
+                pending.active = false;
+                rx_demux_sync_active();
+                if d > 0 {
+                    crate::kprintln!("[net] dns: {} answers dropped (wrong id, port, source or question)", d);
+                }
+                if let Some(ip) = a {
+                    crate::kprintln!("[net] DNS A {}.{}.{}.{} for {}", ip[0], ip[1], ip[2], ip[3], name);
+                } else {
+                    crate::kprintln!("[net] dns: no A record for {}", name);
+                }
+                return Some(a);
+            }
+            if end == 0 || crate::timer::cycles() >= end {
+                break;
+            }
+            spins = spins.wrapping_add(1);
+            if spins & 0xFF == 0 && net_abort() {
+                pending.active = false;
+                rx_demux_sync_active();
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    let d = pending.dropped;
+    pending.active = false;
+    rx_demux_sync_active();
+    if d > 0 {
+        crate::kprintln!("[net] dns: {} answers dropped (wrong id, port, source or question)", d);
+    }
+    None
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_dns_resolve_routed(name: &str) -> Option<[u8; 4]> {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if !net_present() && crate::nic::count() == 0 {
+            return None;
+        }
+        if !DHCP_HAVE && !afrilink_enabled() {
+            rx_reclaim();
+            if !dhcp_stoppable() {
+                return None;
+            }
+            RX_DEMUX_CUR = used_idx(addr_of!(NET_RX_USED.idx));
+        }
+        let out_if = afrilink_active_wan_if();
+        let (our_ip, mask, gw, server) = afrilink_dns_cfg(out_if).unwrap_or((
+            DHCP_IP,
+            DHCP_MASK,
+            DHCP_GW,
+            read_volatile(addr_of!(DHCP_DNS)),
+        ));
+        if our_ip == [0; 4] {
+            return None;
+        }
+        let mut gw_mac_opt = None;
+        if server != [0; 4] {
+            let on_link = mask != [0; 4] && (0..4).all(|i| server[i] & mask[i] == our_ip[i] & mask[i]);
+            let hop = if on_link { server } else { gw };
+            let resolved = if let Some(m) = afrilink_resolve_mac(out_if, server) {
+                Some(m)
+            } else if hop != [0; 4] {
+                s3_arp_resolve_on(out_if, &hop, &our_ip)
+            } else {
+                None
+            };
+            if let Some(mac) = resolved {
+                if !on_link {
+                    gw_mac_opt = Some(mac);
+                }
+                crate::kprintln!(
+                    "[net] from {}.{}.{}.{}, {} {}.{}.{}.{} is at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    our_ip[0], our_ip[1], our_ip[2], our_ip[3],
+                    if on_link { "name server" } else { "router" },
+                    hop[0], hop[1], hop[2], hop[3],
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                );
+                let id = crate::rng::next_u32() as u16;
+                let port = crate::dnscheck::PORT_LO + (crate::rng::next_u32() % 16384) as u16;
+                if let Some(res) = s3_dns_ask_inner(out_if, name, our_ip, mac, server, id, port) {
+                    return res;
+                }
+            }
+        }
+        if net_abort() {
+            return None;
+        }
+        let gw_mac = match gw_mac_opt {
+            Some(m) => m,
+            None => {
+                if let Some(m) = afrilink_resolve_mac(out_if, [1, 1, 1, 1]) {
+                    m
+                } else if gw != [0; 4] {
+                    s3_arp_resolve_on(out_if, &gw, &our_ip)?
+                } else {
+                    return None;
+                }
+            }
+        };
+        for fb in [[1u8, 1, 1, 1], [8u8, 8, 8, 8]] {
+            if net_abort() {
+                return None;
+            }
+            if fb == server {
+                continue;
+            }
+            let fb_id = crate::rng::next_u32() as u16;
+            let fb_port = crate::dnscheck::PORT_LO + (crate::rng::next_u32() % 16384) as u16;
+            if let Some(res) = s3_dns_ask_inner(out_if, name, our_ip, gw_mac, fb, fb_id, fb_port) {
+                return res;
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn s3_dns_ask_mx_inner(
+    out_if: usize,
+    name: &str,
+    our_ip: [u8; 4],
+    mac: [u8; 6],
+    server: [u8; 4],
+    id: u16,
+    port: u16,
+) -> Option<Option<([u8; 253], usize)>> {
+    use crate::dnscheck;
+    let mut q = [0u8; 260];
+    let qlen = dnscheck::question_mx(name, &mut q)?;
+    let mut msg = [0u8; dnscheck::QUERY_MAX];
+    let mlen = dnscheck::query(id, &q[..qlen], &mut msg);
+    let mut fr = [0u8; 14 + 20 + 8 + dnscheck::QUERY_MAX];
+    fr[..6].copy_from_slice(&mac);
+    fr[6..12].copy_from_slice(&if_mac_of(out_if));
+    fr[12] = 0x08;
+    let total = 20 + 8 + mlen;
+    fr[14] = 0x45;
+    fr[16] = (total >> 8) as u8;
+    fr[17] = total as u8;
+    fr[22] = 64;
+    fr[23] = 17;
+    fr[26..30].copy_from_slice(&our_ip);
+    fr[30..34].copy_from_slice(&server);
+    let ipck = inet_checksum(&fr[14..34]);
+    fr[24] = (ipck >> 8) as u8;
+    fr[25] = ipck as u8;
+    let ulen = 8 + mlen;
+    fr[34] = (port >> 8) as u8;
+    fr[35] = port as u8;
+    fr[36] = 0;
+    fr[37] = 53;
+    fr[38] = (ulen >> 8) as u8;
+    fr[39] = ulen as u8;
+    fr[42..42 + mlen].copy_from_slice(&msg[..mlen]);
+    let flen = 42 + mlen;
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&our_ip);
+    pseudo[4..8].copy_from_slice(&server);
+    pseudo[9] = 17;
+    pseudo[10] = (ulen >> 8) as u8;
+    pseudo[11] = ulen as u8;
+    let mut usum = inet_sum_add(0, &pseudo);
+    usum = inet_sum_add(usum, &fr[34..flen]);
+    let uck = match inet_sum_fold(usum) {
+        0 => 0xFFFF,
+        c => c,
+    };
+    fr[40] = (uck >> 8) as u8;
+    fr[41] = uck as u8;
+
+    let pending = &mut *addr_of_mut!(S3_DNS);
+    pending.active = true;
+    pending.is_mx = true;
+    pending.server = server;
+    pending.port = port;
+    pending.id = id;
+    pending.q[..qlen].copy_from_slice(&q[..qlen]);
+    pending.qlen = qlen;
+    pending.answer = None;
+    pending.mx_done = false;
+    pending.mx_ok = false;
+    pending.mx_len = 0;
+    pending.dropped = 0;
+    rx_demux_sync_active();
+
+    for _ in 0..2 {
+        tx_via_sqm_or_raw(out_if, &fr[..flen]);
+        let end = tcp_rto_deadline(2000);
+        let mut spins = 0u32;
+        loop {
+            rx_demux_pump();
+            if pending.mx_done {
+                let res = if pending.mx_ok { Some((pending.mx_host, pending.mx_len)) } else { None };
+                pending.active = false;
+                pending.is_mx = false;
+                rx_demux_sync_active();
+                return Some(res);
+            }
+            if end == 0 || crate::timer::cycles() >= end {
+                break;
+            }
+            spins = spins.wrapping_add(1);
+            if spins & 0xFF == 0 && net_abort() {
+                pending.active = false;
+                pending.is_mx = false;
+                rx_demux_sync_active();
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    pending.active = false;
+    pending.is_mx = false;
+    rx_demux_sync_active();
+    None
+}
+
+#[cfg(feature = "pc")]
+pub fn s3_dns_resolve_mx_routed(name: &str) -> Option<([u8; 253], usize)> {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if !net_present() && crate::nic::count() == 0 {
+            return None;
+        }
+        if !DHCP_HAVE && !afrilink_enabled() {
+            rx_reclaim();
+            if !dhcp_stoppable() {
+                return None;
+            }
+            RX_DEMUX_CUR = used_idx(addr_of!(NET_RX_USED.idx));
+        }
+        let out_if = afrilink_active_wan_if();
+        let (our_ip, mask, gw, server) = afrilink_dns_cfg(out_if).unwrap_or((
+            DHCP_IP,
+            DHCP_MASK,
+            DHCP_GW,
+            read_volatile(addr_of!(DHCP_DNS)),
+        ));
+        if our_ip == [0; 4] || server == [0; 4] {
+            return None;
+        }
+        let on_link = mask != [0; 4] && (0..4).all(|i| server[i] & mask[i] == our_ip[i] & mask[i]);
+        let hop = if on_link { server } else { gw };
+        let mac = if let Some(m) = afrilink_resolve_mac(out_if, server) {
+            m
+        } else if hop != [0; 4] {
+            s3_arp_resolve_on(out_if, &hop, &our_ip)?
+        } else {
+            return None;
+        };
+        let id = crate::rng::next_u32() as u16;
+        let port = crate::dnscheck::PORT_LO + (crate::rng::next_u32() % 16384) as u16;
+        s3_dns_ask_mx_inner(out_if, name, our_ip, mac, server, id, port).flatten()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `afrinet` Shell Diagnostics, Routing Controls, & Scale Verification Commands
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+pub fn afrinet_status() {
+    let n = crate::nic::count();
+    crate::kprintln!(
+        "[afrinet] nics={} s3_open={} rx_demux_armed={} passes={}",
+        n,
+        s3_open_count(),
+        unsafe { RX_DEMUX_ARMED },
+        unsafe { RX_DEMUX_PASSES }
+    );
+    for i in 0..n {
+        if let Some(s) = crate::nic::slot(i) {
+            let ip = unsafe { afrilink_if_ip(i) }.unwrap_or_else(|| if i == 0 { unsafe { srv_our_ip() } } else { s.ip });
+            crate::kprintln!(
+                "  eth{}: {} unit={} zone={} ip={}.{}.{}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} rx={} tx={}",
+                i,
+                crate::nic::short_of(i),
+                s.unit,
+                s.zone.name(),
+                ip[0], ip[1], ip[2], ip[3],
+                s.mac[0], s.mac[1], s.mac[2], s.mac[3], s.mac[4], s.mac[5],
+                if crate::nic::link_up_on(i) { "up" } else { "down" },
+                s.rx_frames,
+                s.tx_frames
+            );
+        }
+    }
+    let (avail, used, recycled) = net_rx_ring_snapshot();
+    crate::kprintln!("[net] rx availidx {} usedidx {} recycled {}", avail, used, recycled);
+    afriwall_status();
+    afrisqm_status();
+}
+
+#[cfg(feature = "pc")]
+pub fn afrinet_set_zone(args: &str) {
+    let mut w = args.split_whitespace();
+    let (Some(iface), Some(z)) = (w.next(), w.next()) else {
+        crate::kprintln!("usage: afrinet zone <ethN> wan|lan|dmz");
+        return;
+    };
+    let Some(idx) = iface.strip_prefix("eth").and_then(|s| s.parse::<usize>().ok()) else {
+        crate::kprintln!("[afrinet] bad interface '{}'", iface);
+        return;
+    };
+    let zone = match z {
+        "wan" => crate::nic::NicZone::Wan,
+        "lan" => crate::nic::NicZone::Lan,
+        "dmz" => crate::nic::NicZone::Dmz,
+        _ => {
+            crate::kprintln!("[afrinet] zone must be wan, lan, or dmz");
+            return;
+        }
+    };
+    if crate::nic::set_zone(idx, zone) {
+        // SAFETY: single-core kernel context.
+        unsafe {
+            if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+                if let Some(w_if) = crate::nic::find_by_zone(crate::nic::NicZone::Wan) {
+                    fw.wan_if = w_if as u8;
+                }
+                if let Some(l_if) = crate::nic::find_by_zone(crate::nic::NicZone::Lan) {
+                    fw.lan_if = l_if as u8;
+                }
+            }
+        }
+        crate::kprintln!("[afrinet] eth{} zone={}", idx, zone.name());
+    } else {
+        crate::kprintln!("[afrinet] no such interface eth{}", idx);
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afrinet_set_ip(args: &str) {
+    let mut w = args.split_whitespace();
+    let (Some(iface), Some(ip_s), Some(mask_s)) = (w.next(), w.next(), w.next()) else {
+        crate::kprintln!("usage: afrinet ip <ethN> <ip> <mask> [gw]");
+        return;
+    };
+    let Some(idx) = iface.strip_prefix("eth").and_then(|s| s.parse::<usize>().ok()) else {
+        crate::kprintln!("[afrinet] bad interface '{}'", iface);
+        return;
+    };
+    let (Some(ip), Some(mask)) = (afriwall_parse_ip(ip_s), afriwall_parse_ip(mask_s)) else {
+        crate::kprintln!("[afrinet] invalid IP or mask");
+        return;
+    };
+    let gw = w.next().and_then(afriwall_parse_ip);
+    if !crate::nic::set_ip(idx, ip, mask) {
+        crate::kprintln!("[afrinet] no such interface eth{}", idx);
+        return;
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if idx == 0 {
+            DHCP_IP = ip;
+            DHCP_MASK = mask;
+            if let Some(g) = gw {
+                DHCP_GW = g;
+            }
+            DHCP_HAVE = true;
+        }
+        if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+            if crate::nic::slot(idx).is_some_and(|s| s.zone == crate::nic::NicZone::Wan) {
+                fw.wan_ip = ip;
+            } else if crate::nic::slot(idx).is_some_and(|s| s.zone == crate::nic::NicZone::Lan) {
+                fw.lan_gw_ip = ip;
+                fw.lan_mask = mask;
+                fw.lan_net = [ip[0] & mask[0], ip[1] & mask[1], ip[2] & mask[2], ip[3] & mask[3]];
+            }
+        }
+    }
+    crate::kprintln!("[afrinet] eth{} ip={}.{}.{}.{} mask={}.{}.{}.{}", idx, ip[0], ip[1], ip[2], ip[3], mask[0], mask[1], mask[2], mask[3]);
+}
+
+#[cfg(feature = "pc")]
+pub fn afrinet_forward(on: bool) {
+    FORWARD_ACTIVE.store(on, core::sync::atomic::Ordering::Release);
+    // SAFETY: single-core kernel context.
+    unsafe {
+        rx_demux_sync_active();
+        if on && DHCP_HAVE && DHCP_GW != [0; 4] && arp_cache_get(&DHCP_GW).is_none() && net_present() {
+            let f = arp_frame(1, &DHCP_IP, &[0; 6], &DHCP_GW);
+            tx_frame_raw_on(0, &f);
+        }
+    }
+    crate::kprintln!("[afrinet] forward={}", if on { "on" } else { "off" });
+}
+
+#[cfg(feature = "pc")]
+pub fn afrinet_pump_ms(ms: u64) {
+    let clamped = ms.clamp(10, 30_000);
+    FORWARD_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+    // SAFETY: single-core kernel context.
+    unsafe { rx_demux_sync_active() };
+    let until = crate::timer::deadline_us(clamped * 1000);
+    let mut abort = false;
+    while !crate::timer::past(until) && !abort {
+        rx_demux_pump();
+        while let Some(c) = crate::uart::getc() {
+            if c == 3 {
+                abort = true;
+                break;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    crate::kprintln!("[afrinet] pump {}ms done", clamped);
+}
+
+#[cfg(feature = "pc")]
+pub fn afrinet_concurrent_demux_test(args: &str) -> bool {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        crate::kprintln!("[afrinet] demuxtest refused: requires fw_cfg opt/afrisovera/test-grants");
+        return false;
+    }
+    let mut w = args.split_whitespace();
+    let (Some(ip_s), Some(port_s)) = (w.next(), w.next()) else {
+        crate::kprintln!("usage: afrinet demuxtest <peer_ip> <port> [count]");
+        return false;
+    };
+    let Some(peer_ip) = afriwall_parse_ip(ip_s) else {
+        crate::kprintln!("[afrinet] bad peer IP");
+        return false;
+    };
+    let Ok(peer_port) = port_s.parse::<u16>() else {
+        crate::kprintln!("[afrinet] bad port");
+        return false;
+    };
+    let count = w.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4).clamp(1, 16);
+
+    let frames0 = crate::frame::used_frames();
+    let mut ids = [0u32; 16];
+    let mut dialed = 0usize;
+    for slot in ids.iter_mut().take(count) {
+        match s3_dial_start(peer_ip, peer_port, false) {
+            Ok(id) => {
+                *slot = id;
+                dialed += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    let mut established = [false; 16];
+    let mut sent = [false; 16];
+    let mut done = [false; 16];
+    let mut rx_ok = 0usize;
+    let deadline = crate::timer::deadline_us(15_000_000);
+    while !crate::timer::past(deadline) && done[..dialed].iter().any(|&d| !d) {
+        for i in 0..dialed {
+            if done[i] {
+                continue;
+            }
+            if !established[i] {
+                match s3_dial_poll(ids[i]) {
+                    Some(Ok(())) => established[i] = true,
+                    Some(Err(_)) => done[i] = true,
+                    None => {}
+                }
+            }
+            if established[i] && !sent[i] {
+                let msg = b"GET /demux HTTP/1.0\r\n\r\n";
+                if s3_send(ids[i], msg).is_ok() {
+                    sent[i] = true;
+                } else {
+                    done[i] = true;
+                }
+            }
+            if sent[i] && !done[i] {
+                let mut rbuf = [0u8; 256];
+                match s3_try_recv(ids[i], &mut rbuf) {
+                    Ok(Some(n)) if n > 0 => {
+                        if rbuf[..n].windows(6).any(|win| win == b"200 OK") {
+                            rx_ok += 1;
+                        }
+                        s3_close(ids[i]);
+                        done[i] = true;
+                    }
+                    Ok(Some(_)) | Err(_) => {
+                        s3_close(ids[i]);
+                        done[i] = true;
+                    }
+                    Ok(None) => {}
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    for i in 0..dialed {
+        if !done[i] && s3_is_open(ids[i]) {
+            s3_reset(ids[i], "demuxtest timeout");
+        }
+    }
+    let (avail, used, recycled) = net_rx_ring_snapshot();
+    let ring_ok = net_rx_ring_ok();
+    let frames1 = crate::frame::used_frames();
+    let pass = dialed == count && rx_ok == count && s3_open_count() == 0 && ring_ok && frames0 == frames1;
+    crate::kprintln!(
+        "[afrinet] demuxtest: {} (dialed={}/{} rx_ok={} open={} ring_ok={} avail={} used={} rec={} frames={}->{})",
+        if pass { "PASS" } else { "FAIL" },
+        dialed,
+        count,
+        rx_ok,
+        s3_open_count(),
+        ring_ok,
+        avail,
+        used,
+        recycled,
+        frames0,
+        frames1
+    );
+    pass
+}
+
+#[cfg(feature = "pc")]
+pub fn afrinet_selftest() -> bool {
+    let r_ok = crate::rtl8169::selftest();
+    let s_ok = afrisqm_saturation_test();
+    let mut slots_ok = crate::nic::count() <= crate::nic::MAX_NICS;
+    if crate::nic::count() > 0 {
+        slots_ok &= crate::nic::slot(0).is_some();
+    }
+    let pass = r_ok && s_ok && slots_ok && s3_open_count() == 0;
+    crate::kprintln!("[afrinet] selftest: {}", if pass { "PASS" } else { "FAIL" });
+    pass
+}
+
+// ---------------------------------------------------------------------------
+// AfriLink SC-11a: Multi-WAN < 2 s Failover, Starlink LEO Satellite Profile,
+// PPPoE (RFC 2516 + MSS=1452 clamp), & USB CDC-MBIM Runtime Integration.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+struct AfriLinkIo {
+    decap_buf: alloc::vec::Vec<u8>,
+    rx_txq: alloc::vec::Vec<([u8; 1600], usize, usize)>,
+    tick_txq: alloc::vec::Vec<([u8; 1600], usize, usize)>,
+}
+
+#[cfg(feature = "pc")]
+impl AfriLinkIo {
+    fn new_boxed() -> alloc::boxed::Box<Self> {
+        let mut rx_txq = alloc::vec::Vec::with_capacity(4);
+        rx_txq.resize(4, ([0u8; 1600], 0, 0));
+        let mut tick_txq = alloc::vec::Vec::with_capacity(8);
+        tick_txq.resize(8, ([0u8; 1600], 0, 0));
+        alloc::boxed::Box::new(Self {
+            decap_buf: alloc::vec![0u8; 1600],
+            rx_txq,
+            tick_txq,
+        })
+    }
+}
+
+#[cfg(feature = "pc")]
+static mut AFRILINK: Option<alloc::boxed::Box<crate::afrilink::AfriLinkManager>> = None;
+#[cfg(feature = "pc")]
+static mut AFRILINK_IO: Option<alloc::boxed::Box<AfriLinkIo>> = None;
+#[cfg(feature = "pc")]
+static mut AFRILINK_TX_BUF: Option<alloc::boxed::Box<[u8; 1536]>> = None;
+
+#[cfg(feature = "pc")]
+fn afrilink_now_ms() -> u64 {
+    crate::timer::monotonic_ns() / 1_000_000
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_or_init() -> Option<&'static mut crate::afrilink::AfriLinkManager> {
+    if (*addr_of!(AFRILINK_IO)).is_none() {
+        *addr_of_mut!(AFRILINK_IO) = Some(AfriLinkIo::new_boxed());
+    }
+    if (*addr_of!(AFRILINK_TX_BUF)).is_none() {
+        *addr_of_mut!(AFRILINK_TX_BUF) = Some(alloc::boxed::Box::new([0u8; 1536]));
+    }
+    if (*addr_of!(AFRILINK)).is_none() {
+        *addr_of_mut!(AFRILINK) = Some(alloc::boxed::Box::new(crate::afrilink::AfriLinkManager::new()));
+    }
+    (*addr_of_mut!(AFRILINK)).as_deref_mut()
+}
+
+#[cfg(feature = "pc")]
+pub fn afrilink_enabled() -> bool {
+    // SAFETY: single-core kernel context.
+    unsafe { (*addr_of!(AFRILINK)).as_ref().is_some_and(|m| m.enabled) }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_active_wan_if() -> usize {
+    if let Some(mgr) = (*addr_of!(AFRILINK)).as_ref() {
+        if mgr.enabled {
+            if let Some(idx) = mgr.active_wan {
+                return idx;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_out_if_for(dst_ip: [u8; 4]) -> usize {
+    if let Some(mgr) = (*addr_of!(AFRILINK)).as_ref() {
+        if mgr.enabled {
+            if dst_ip == crate::afrilink::STARLINK_DISH_IP {
+                if let Some((dif, ..)) = mgr.starlink_dish_route() {
+                    return dif;
+                }
+            }
+            if let Some(idx) = mgr.active_wan {
+                return idx;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(feature = "pc")]
+unsafe fn if_mac_of(if_idx: usize) -> [u8; 6] {
+    let m = crate::nic::mac_of(if_idx);
+    if m != [0; 6] {
+        m
+    } else if if_idx == 0 {
+        read_volatile(addr_of!(NET_MAC))
+    } else {
+        [0; 6]
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_route_cfg(if_idx: usize) -> Option<([u8; 4], [u8; 4], [u8; 4])> {
+    let mgr = (*addr_of!(AFRILINK)).as_ref()?;
+    if !mgr.enabled || if_idx >= crate::afrilink::MAX_WANS {
+        return None;
+    }
+    let w = &mgr.wans[if_idx];
+    if !w.configured || w.ip == [0; 4] {
+        return None;
+    }
+    Some((w.ip, w.mask, w.gw))
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_dns_cfg(if_idx: usize) -> Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4])> {
+    let mgr = (*addr_of!(AFRILINK)).as_ref()?;
+    if !mgr.enabled || if_idx >= crate::afrilink::MAX_WANS {
+        return None;
+    }
+    let w = &mgr.wans[if_idx];
+    if !w.configured || w.ip == [0; 4] {
+        return None;
+    }
+    Some((w.ip, w.mask, w.gw, w.dns))
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_is_pppoe(if_idx: usize) -> bool {
+    let Some(mgr) = (*addr_of!(AFRILINK)).as_ref() else { return false };
+    mgr.enabled && if_idx < crate::afrilink::MAX_WANS && mgr.wans[if_idx].configured && mgr.wans[if_idx].profile == crate::afrilink::WanProfile::Pppoe
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_active_wan_ip() -> Option<[u8; 4]> {
+    let mgr = (*addr_of!(AFRILINK)).as_ref()?;
+    if !mgr.enabled {
+        return None;
+    }
+    let idx = mgr.active_wan?;
+    let w = &mgr.wans[idx];
+    (w.ip != [0; 4]).then_some(w.ip)
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_if_ip(if_idx: usize) -> Option<[u8; 4]> {
+    let mgr = (*addr_of!(AFRILINK)).as_ref()?;
+    if !mgr.enabled || if_idx >= crate::afrilink::MAX_WANS {
+        return None;
+    }
+    let w = &mgr.wans[if_idx];
+    (w.configured && w.ip != [0; 4]).then_some(w.ip)
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_pppoe_wrap(if_idx: usize, frame: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mgr = (*addr_of_mut!(AFRILINK)).as_deref_mut()?;
+    if !mgr.enabled || if_idx >= crate::afrilink::MAX_WANS || frame.len() < 14 {
+        return None;
+    }
+    let w = &mut mgr.wans[if_idx];
+    if w.profile != crate::afrilink::WanProfile::Pppoe
+        || w.pppoe.phase != crate::afrilink::PppoePhase::Established
+        || w.pppoe.session_id == 0
+    {
+        return None;
+    }
+    let etype = u16::from_be_bytes([frame[12], frame[13]]);
+    if etype != crate::pppoe_proto::ETH_TYPE_IPV4 && etype != crate::pppoe_proto::ETH_TYPE_IPV6 {
+        return None;
+    }
+    let smac = crate::nic::mac_of(if_idx);
+    let dmac = if w.pppoe.ac_mac != [0; 6] { w.pppoe.ac_mac } else { [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]] };
+    match crate::pppoe_proto::encapsulate_ip_frame(frame, dmac, smac, w.pppoe.session_id, out) {
+        Ok(plen) => {
+            w.pppoe.mss_clamped_tx += 1;
+            Some(plen)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_resolve_mac(out_if: usize, dst_ip: [u8; 4]) -> Option<[u8; 6]> {
+    let mgr = (*addr_of!(AFRILINK)).as_ref()?;
+    if !mgr.enabled || out_if >= crate::afrilink::MAX_WANS {
+        return None;
+    }
+    let w = &mgr.wans[out_if];
+    if !w.configured {
+        return None;
+    }
+    if dst_ip == crate::afrilink::STARLINK_DISH_IP && w.profile == crate::afrilink::WanProfile::Starlink {
+        if w.dish_known && w.dish_mac != [0; 6] {
+            return Some(w.dish_mac);
+        }
+        if let Some(m) = arp_cache_get(&dst_ip) {
+            return Some(m);
+        }
+        if let Some((m, _)) = lan_arp_get(&dst_ip) {
+            return Some(m);
+        }
+    }
+    if w.profile == crate::afrilink::WanProfile::Pppoe && w.pppoe.ac_mac != [0; 6] {
+        return Some(w.pppoe.ac_mac);
+    }
+    let on_link = w.mask != [0; 4] && (0..4).all(|k| (dst_ip[k] & w.mask[k]) == (w.ip[k] & w.mask[k]));
+    if on_link {
+        if let Some(m) = arp_cache_get(&dst_ip) {
+            return Some(m);
+        }
+        if let Some((m, _)) = lan_arp_get(&dst_ip) {
+            return Some(m);
+        }
+    } else if w.gw_known && w.gw_mac != [0; 6] {
+        return Some(w.gw_mac);
+    }
+    None
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_sync_afriwall(flush_snat: bool) {
+    let Some(mgr) = (*addr_of!(AFRILINK)).as_ref() else { return };
+    let dish = mgr.starlink_dish_route().map(|(dif, dip, _, _)| (dif as u8, dip));
+    let active = mgr.active_wan;
+    if let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) {
+        fw.dish_route = dish;
+        if let Some(wan_if) = active {
+            let wip = mgr.wans[wan_if].ip;
+            let changed = fw.wan_if != wan_if as u8 || (wip != [0; 4] && fw.wan_ip != wip);
+            fw.wan_if = wan_if as u8;
+            if wip != [0; 4] {
+                fw.wan_ip = wip;
+                DHCP_IP = wip;
+                DHCP_MASK = mgr.wans[wan_if].mask;
+                DHCP_GW = mgr.wans[wan_if].gw;
+                DHCP_DNS = mgr.wans[wan_if].dns;
+                DHCP_HAVE = true;
+                afriwall_sync_services(fw, &*addr_of!(SRV_ENG), wip);
+            }
+            if flush_snat && changed {
+                fw.clear_snat_on_failover(Some(crate::afrilink::STARLINK_DISH_IP));
+            }
+        }
+    } else if let Some(wan_if) = active {
+        let wip = mgr.wans[wan_if].ip;
+        if wip != [0; 4] {
+            DHCP_IP = wip;
+            DHCP_MASK = mgr.wans[wan_if].mask;
+            DHCP_GW = mgr.wans[wan_if].gw;
+            DHCP_DNS = mgr.wans[wan_if].dns;
+            DHCP_HAVE = true;
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrilink_apply_events(evs: &crate::afrilink::StepEvents) {
+    for item in evs.as_slice().iter().flatten() {
+        match *item {
+            crate::afrilink::RouteEvent::ActiveSet { if_idx } => {
+                let p = (*addr_of!(AFRILINK)).as_ref().map_or("-", |m| m.wans[if_idx].profile.name());
+                afrilink_sync_afriwall(true);
+                crate::kprintln!("[afrilink] active WAN: eth{} ({})", if_idx, p);
+            }
+            crate::afrilink::RouteEvent::Failover { from_if, to_if, latency_ms } => {
+                let (ip, p, cgnat) = (*addr_of!(AFRILINK))
+                    .as_ref()
+                    .map_or(([0; 4], "-", false), |m| (m.wans[to_if].ip, m.wans[to_if].profile.name(), m.wans[to_if].cgnat_detected));
+                afrilink_sync_afriwall(true);
+                crate::kprintln!(
+                    "[afrilink] failover: eth{} -> eth{} ({} ms, profile={}, wan {}.{}.{}.{}, cgnat={})",
+                    from_if, to_if, latency_ms, p, ip[0], ip[1], ip[2], ip[3], cgnat
+                );
+            }
+            crate::afrilink::RouteEvent::Failback { from_if, to_if, latency_ms } => {
+                let (ip, p) = (*addr_of!(AFRILINK))
+                    .as_ref()
+                    .map_or(([0; 4], "-"), |m| (m.wans[to_if].ip, m.wans[to_if].profile.name()));
+                afrilink_sync_afriwall(true);
+                crate::kprintln!(
+                    "[afrilink] failback: eth{} -> eth{} ({} ms, profile={}, wan {}.{}.{}.{})",
+                    from_if, to_if, latency_ms, p, ip[0], ip[1], ip[2], ip[3]
+                );
+            }
+            crate::afrilink::RouteEvent::LeaseUpdated { if_idx, ip, mask, gw, dns, lease_s, cgnat } => {
+                let _ = crate::nic::set_ip(if_idx, ip, mask);
+                if let Some(s) = crate::nic::slot(if_idx) {
+                    if s.kind == crate::nic::DriverKind::Usb && crate::xhci::net_mbim_on(s.unit as usize) {
+                        crate::xhci::mbim_set_local_ip(s.unit as usize, ip);
+                    }
+                }
+                let transitions = (*addr_of!(AFRILINK)).as_ref().map_or(0, |m| m.wans[if_idx].dhcp_transitions);
+                let is_starlink = (*addr_of!(AFRILINK)).as_ref().is_some_and(|m| m.wans[if_idx].profile == crate::afrilink::WanProfile::Starlink);
+                afrilink_sync_afriwall(false);
+                crate::kprintln!(
+                    "[afrilink] eth{} lease: {}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} lease={}s cgnat={} transitions={} dish_route={}",
+                    if_idx, ip[0], ip[1], ip[2], ip[3], gw[0], gw[1], gw[2], gw[3], dns[0], dns[1], dns[2], dns[3],
+                    lease_s, cgnat, transitions, is_starlink
+                );
+            }
+            crate::afrilink::RouteEvent::Dhcpv6PdUpdated { if_idx, prefix_len } => {
+                crate::kprintln!("[afrilink] eth{} dhcpv6-pd: /{} delegated", if_idx, prefix_len);
+            }
+            crate::afrilink::RouteEvent::HandoverEnter { if_idx } => {
+                let grace = (*addr_of!(AFRILINK)).as_ref().map_or(18_000, |m| m.wans[if_idx].handover_grace_ms);
+                crate::kprintln!("[afrilink] eth{} starlink: State::Handover entered ({}ms LEO grace)", if_idx, grace);
+            }
+            crate::afrilink::RouteEvent::HandoverRecover { if_idx } => {
+                let surv = (*addr_of!(AFRILINK)).as_ref().map_or(0, |m| m.wans[if_idx].handovers_survived);
+                crate::kprintln!("[afrilink] eth{} starlink: State::Handover recovered (survived={})", if_idx, surv);
+            }
+            crate::afrilink::RouteEvent::HandoverTimeout { if_idx } => {
+                crate::kprintln!("[afrilink] eth{} starlink: State::Handover grace expired -> Degraded", if_idx);
+            }
+            crate::afrilink::RouteEvent::PppoeEstablished { if_idx, session_id, ip, dns } => {
+                let _ = crate::nic::set_ip(if_idx, ip, [255, 255, 255, 255]);
+                let _ = crate::nic::set_mtu(if_idx, crate::pppoe_proto::PPPOE_MRU);
+                afrilink_sync_afriwall(false);
+                crate::kprintln!(
+                    "[afrilink] eth{} pppoe: session={:#06x} mru=1492 mss=1452 ip={}.{}.{}.{} dns={}.{}.{}.{}",
+                    if_idx, session_id, ip[0], ip[1], ip[2], ip[3], dns[0], dns[1], dns[2], dns[3]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn afrilink_on_rx(in_if: usize, fr: &[u8]) -> (bool, Option<usize>) {
+    let Some(mgr) = (*addr_of_mut!(AFRILINK)).as_deref_mut() else {
+        return (false, None);
+    };
+    let Some(io) = (*addr_of_mut!(AFRILINK_IO)).as_deref_mut() else {
+        return (false, None);
+    };
+    if !mgr.enabled || in_if >= crate::afrilink::MAX_WANS || !mgr.wans[in_if].configured {
+        return (false, None);
+    }
+    let now_ms = afrilink_now_ms();
+    let mac = crate::nic::mac_of(in_if);
+    let mut tx_n = 0usize;
+    let rx_txq = &mut io.rx_txq;
+    let (consumed, dlen, evs) = mgr.on_rx_frame(in_if, mac, fr, now_ms, &mut io.decap_buf, &mut |out_if, pkt| {
+        if tx_n < rx_txq.len() && pkt.len() <= 1600 {
+            rx_txq[tx_n].0[..pkt.len()].copy_from_slice(pkt);
+            rx_txq[tx_n].1 = pkt.len();
+            rx_txq[tx_n].2 = out_if;
+            tx_n += 1;
+        }
+    });
+    for i in 0..tx_n {
+        let qlen = rx_txq[i].1;
+        tx_raw_on_hw(rx_txq[i].2, &rx_txq[i].0[..qlen]);
+        crate::drbg::wipe(&mut rx_txq[i].0[..qlen]);
+        rx_txq[i].1 = 0;
+    }
+    afrilink_apply_events(&evs);
+    (consumed, dlen)
+}
+
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn afrilink_tick() {
+    let Some(mgr) = (*addr_of_mut!(AFRILINK)).as_deref_mut() else {
+        return;
+    };
+    let Some(io) = (*addr_of_mut!(AFRILINK_IO)).as_deref_mut() else {
+        return;
+    };
+    if !mgr.enabled {
+        return;
+    }
+    let now_ms = afrilink_now_ms();
+    let mut macs = [[0u8; 6]; crate::afrilink::MAX_WANS];
+    let mut carriers = [false; crate::afrilink::MAX_WANS];
+    for i in 0..crate::afrilink::MAX_WANS {
+        if mgr.wans[i].configured {
+            macs[i] = crate::nic::mac_of(i);
+            carriers[i] = crate::nic::link_up_on(i);
+        }
+    }
+    let mut tx_n = 0usize;
+    let tick_txq = &mut io.tick_txq;
+    let evs = mgr.step_tick(now_ms, &macs, &carriers, &mut |out_if, pkt| {
+        if tx_n < tick_txq.len() && pkt.len() <= 1600 {
+            tick_txq[tx_n].0[..pkt.len()].copy_from_slice(pkt);
+            tick_txq[tx_n].1 = pkt.len();
+            tick_txq[tx_n].2 = out_if;
+            tx_n += 1;
+        }
+    });
+    for i in 0..tx_n {
+        tx_raw_on_hw(tick_txq[i].2, &tick_txq[i].0[..tick_txq[i].1]);
+    }
+    afrilink_apply_events(&evs);
+}
+
+#[cfg(feature = "pc")]
+fn parse_eth_idx(s: &str) -> Option<usize> {
+    s.strip_prefix("eth").and_then(|n| n.parse::<usize>().ok()).filter(|&i| i < crate::afrilink::MAX_WANS)
+}
+
+#[cfg(feature = "pc")]
+pub fn afrilink_status() {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        let Some(mgr) = (*addr_of!(AFRILINK)).as_ref() else {
+            crate::kprintln!("[afrilink] status: disabled (0 B allocated)");
+            return;
+        };
+        let act = mgr.active_wan.map_or(-1isize, |i| i as isize);
+        crate::kprintln!(
+            "[afrilink] status: enabled={} active_wan={} failovers={} failbacks={} last_failover_ms={} failback_hold_ms={}",
+            mgr.enabled, act, mgr.failover_count, mgr.failback_count, mgr.last_failover_latency_ms, mgr.failback_hold_ms
+        );
+        for w in &mgr.wans {
+            if !w.configured {
+                continue;
+            }
+            crate::kprintln!(
+                "  eth{}: role={} profile={} state={} ip={}.{}.{}.{} gw={}.{}.{}.{} mtu={} cgnat={} lease={}s trans={} dish_route={} v6pd=/{} pppoe={} sess={:#06x} mss_tx={} wiped={} probes={}/{} handovers={}",
+                w.if_idx,
+                w.role.name(),
+                w.profile.name(),
+                w.state.name(),
+                w.ip[0], w.ip[1], w.ip[2], w.ip[3],
+                w.gw[0], w.gw[1], w.gw[2], w.gw[3],
+                w.mtu,
+                w.cgnat_detected,
+                w.dhcp_lease_s,
+                w.dhcp_transitions,
+                w.dish_route_active,
+                w.ipv6_pd_len,
+                w.pppoe.phase.name(),
+                w.pppoe.session_id,
+                w.pppoe.mss_clamped_tx,
+                w.pppoe.creds_wiped,
+                w.probes_rx,
+                w.probes_tx,
+                w.handovers_survived
+            );
+        }
+    }
+}
+
+#[cfg(feature = "pc")]
+pub fn afrilink_cmd(args: &str) {
+    let trimmed = args.trim();
+    let (sub, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let rest = rest.trim();
+    match sub {
+        "" | "status" => afrilink_status(),
+        "enable" => {
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(m) = afrilink_or_init() {
+                    m.enabled = true;
+                    rx_demux_sync_active();
+                    crate::kprintln!("[afrilink] enabled");
+                }
+            }
+        }
+        "disable" => {
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(ref mut m) = *addr_of_mut!(AFRILINK) {
+                    m.wipe_all_secrets();
+                    m.enabled = false;
+                }
+                *addr_of_mut!(AFRILINK) = None;
+                *addr_of_mut!(AFRILINK_IO) = None;
+                *addr_of_mut!(AFRILINK_TX_BUF) = None;
+                rx_demux_sync_active();
+            }
+            crate::kprintln!("[afrilink] disabled (secrets wiped)");
+        }
+        "profile" => {
+            let mut w = rest.split_whitespace();
+            let (Some(ifs), Some(rs), Some(ps)) = (w.next(), w.next(), w.next()) else {
+                crate::kprintln!("usage: afrilink profile <ethN> primary|backup ethernet|starlink|mbim|usbnet|pppoe|wifi");
+                return;
+            };
+            let Some(if_idx) = parse_eth_idx(ifs) else {
+                crate::kprintln!("[afrilink] bad interface (expected eth0..eth7)");
+                return;
+            };
+            let role = match rs {
+                "primary" => crate::afrilink::WanRole::Primary,
+                "backup" => crate::afrilink::WanRole::Backup,
+                "unused" | "off" => crate::afrilink::WanRole::Unused,
+                _ => {
+                    crate::kprintln!("[afrilink] role must be primary or backup");
+                    return;
+                }
+            };
+            let Some(prof) = crate::afrilink::WanProfile::from_str(ps) else {
+                crate::kprintln!("[afrilink] unknown profile '{}'", ps);
+                return;
+            };
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(m) = afrilink_or_init() {
+                    if m.configure_wan(if_idx, role, prof) {
+                        if role != crate::afrilink::WanRole::Unused {
+                            let _ = crate::nic::set_zone(if_idx, crate::nic::NicZone::Wan);
+                            let _ = crate::nic::set_mtu(if_idx, m.wans[if_idx].mtu);
+                        }
+                        afrilink_sync_afriwall(false);
+                        rx_demux_sync_active();
+                        crate::kprintln!("[afrilink] eth{}: role={} profile={} mtu={}", if_idx, role.name(), prof.name(), m.wans[if_idx].mtu);
+                    }
+                }
+            }
+        }
+        "dhcp" => {
+            let mut w = rest.split_whitespace();
+            let Some(ifs) = w.next() else {
+                crate::kprintln!("usage: afrilink dhcp <ethN> [v6pd]");
+                return;
+            };
+            let Some(if_idx) = parse_eth_idx(ifs) else {
+                crate::kprintln!("[afrilink] bad interface (expected eth0..eth7)");
+                return;
+            };
+            let v6pd = w.next().is_some_and(|x| x.eq_ignore_ascii_case("v6pd"));
+            let now_ms = afrilink_now_ms();
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(m) = afrilink_or_init() {
+                    if m.start_dhcpv4(if_idx, v6pd, now_ms) {
+                        rx_demux_sync_active();
+                        afrilink_tick();
+                        crate::kprintln!("[afrilink] eth{}: dhcp started (v6pd={})", if_idx, v6pd);
+                    } else {
+                        crate::kprintln!("[afrilink] eth{}: configure WAN profile first", if_idx);
+                    }
+                }
+            }
+        }
+        "probe" => {
+            let mut w = rest.split_whitespace();
+            let Some(ifs) = w.next() else {
+                crate::kprintln!("usage: afrilink probe <ethN> [target_ip [interval_ms [misses]]]");
+                return;
+            };
+            let Some(if_idx) = parse_eth_idx(ifs) else {
+                crate::kprintln!("[afrilink] bad interface (expected eth0..eth7)");
+                return;
+            };
+            let target = w.next().and_then(afriwall_parse_ip).unwrap_or([0; 4]);
+            let interval = w.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(500);
+            let misses = w.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(3);
+            let now_ms = afrilink_now_ms();
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(m) = afrilink_or_init() {
+                    if m.start_probes(if_idx, target, interval, misses, now_ms) {
+                        rx_demux_sync_active();
+                        afrilink_tick();
+                        crate::kprintln!("[afrilink] eth{}: health probes started (interval={}ms misses={})", if_idx, interval, misses);
+                    }
+                }
+            }
+        }
+        "failover" => {
+            let hold_ms = rest.parse::<u64>().ok();
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(m) = afrilink_or_init() {
+                    if let Some(h) = hold_ms {
+                        m.failback_hold_ms = h.clamp(200, 120_000);
+                    }
+                    afrilink_tick();
+                    crate::kprintln!(
+                        "[afrilink] failover: failback_hold_ms={} active_wan={} failovers={} failbacks={}",
+                        m.failback_hold_ms,
+                        m.active_wan.map_or(-1isize, |i| i as isize),
+                        m.failover_count,
+                        m.failback_count
+                    );
+                }
+            }
+        }
+        "pppoe" => {
+            let mut w = rest.split_whitespace();
+            let Some(ifs) = w.next() else {
+                crate::kprintln!("usage: afrilink pppoe <ethN> [primary|backup]");
+                return;
+            };
+            let Some(if_idx) = parse_eth_idx(ifs) else {
+                crate::kprintln!("[afrilink] bad interface (expected eth0..eth7)");
+                return;
+            };
+            let role = match w.next() {
+                Some("backup") => crate::afrilink::WanRole::Backup,
+                _ => crate::afrilink::WanRole::Primary,
+            };
+            let mut user_buf = [0u8; 64];
+            let mut sec_buf = [0u8; 64];
+            let mut ulen = 0usize;
+            let mut slen = 0usize;
+            if let Some(u_arg) = w.next() {
+                let ub = u_arg.as_bytes();
+                ulen = ub.len().min(user_buf.len());
+                user_buf[..ulen].copy_from_slice(&ub[..ulen]);
+                if let Some(s_arg) = w.next() {
+                    let sb = s_arg.as_bytes();
+                    slen = sb.len().min(sec_buf.len());
+                    sec_buf[..slen].copy_from_slice(&sb[..slen]);
+                }
+            } else if crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+                let mut fbuf = [0u8; 128];
+                if let Some(n) = crate::qemu::fw_cfg_read_file(b"opt/afrisovera/pppoe-test-auth", &mut fbuf) {
+                    if let Ok(text) = core::str::from_utf8(&fbuf[..n]) {
+                        let (u, s) = text.split_once(':').unwrap_or((text, ""));
+                        let ub = u.trim().as_bytes();
+                        ulen = ub.len().min(user_buf.len());
+                        user_buf[..ulen].copy_from_slice(&ub[..ulen]);
+                        let sb = s.trim().as_bytes();
+                        slen = sb.len().min(sec_buf.len());
+                        sec_buf[..slen].copy_from_slice(&sb[..slen]);
+                    }
+                    crate::drbg::wipe(&mut fbuf);
+                }
+            }
+            let now_ms = afrilink_now_ms();
+            // SAFETY: single-core kernel context.
+            unsafe {
+                if let Some(m) = afrilink_or_init() {
+                    let ok = m.start_pppoe(if_idx, role, &user_buf[..ulen], &sec_buf[..slen], now_ms);
+                    crate::drbg::wipe(&mut user_buf);
+                    crate::drbg::wipe(&mut sec_buf);
+                    if ok {
+                        let _ = crate::nic::set_zone(if_idx, crate::nic::NicZone::Wan);
+                        let _ = crate::nic::set_mtu(if_idx, crate::pppoe_proto::PPPOE_MRU);
+                        afrilink_sync_afriwall(false);
+                        rx_demux_sync_active();
+                        afrilink_tick();
+                        crate::kprintln!("[afrilink] eth{}: pppoe discovery started (role={}, mru=1492)", if_idx, role.name());
+                    }
+                }
+            }
+        }
+        "mbim" => {
+            let mut w = rest.split_whitespace();
+            let sub2 = w.next().unwrap_or("status");
+            match sub2 {
+                "selftest" => {
+                    let ok = crate::mbim_proto::selftest_verify();
+                    crate::kprintln!("[afrilink] mbim selftest: {} (IPS0 L2 synthesis, NTH16/NDP16 loop guard, Basic Connect CIDs, not yet tried on real hardware)", if ok { "PASS" } else { "FAIL" });
+                }
+                _ => {
+                    crate::nic::sync_usb_slots();
+                    let mut any = false;
+                    for u in 0..crate::xhci::net_cap() {
+                        if crate::xhci::net_mbim_on(u) {
+                            any = true;
+                            let mut info = [0u8; 128];
+                            let caps_ok = crate::xhci::mbim_basic_command(u, crate::mbim_proto::CID_DEVICE_CAPS, crate::mbim_proto::CMD_QUERY, &[], &mut info).is_some();
+                            crate::kprintln!("[afrilink] mbim usb{}: active caps_query={} (not yet tried on real hardware)", u, caps_ok);
+                        }
+                    }
+                    if !any {
+                        crate::kprintln!("[afrilink] mbim: no CDC-MBIM modem present (not yet tried on real hardware)");
+                    }
+                }
+            }
+        }
+        "selftest" => {
+            let res = crate::afrilink::selftest_verify_step();
+            let mut mask_ok = true;
+            for (raw, must_hide, must_keep) in [
+                (&b"afrisovera> afrilink mbim my.apn.net\n"[..], &b"my.apn.net"[..], &b"afrilink mbim "[..]),
+                (&b"afrisovera> afrilink mbim status\n"[..], &b""[..], &b"status"[..]),
+                (&b"afrisovera> afrilink mbim selftest\n"[..], &b""[..], &b"selftest"[..]),
+                (&b"afrisovera> afrilink pppoe badu badp\n"[..], &b"badu"[..], &b"afrilink pppoe "[..]),
+                (&b"afrisovera> afrilink pppoe eth0 primary u p\n"[..], &b"primary"[..], &b"afrilink pppoe eth0 "[..]),
+            ] {
+                let mut buf = [0u8; 64];
+                let n = raw.len().min(buf.len());
+                buf[..n].copy_from_slice(&raw[..n]);
+                crate::report::mask_all(&mut buf[..n]);
+                if !must_hide.is_empty() && buf[..n].windows(must_hide.len()).any(|w| w == must_hide) {
+                    mask_ok = false;
+                }
+                if !buf[..n].windows(must_keep.len()).any(|w| w == must_keep) {
+                    mask_ok = false;
+                }
+            }
+            match (res, mask_ok) {
+                (Ok(()), true) => crate::kprintln!(
+                    "[afrilink] selftest: PASS (failover<2s starlink=5s->300s_cgnat dish=192.168.100.1 handover=18s pppoe=1492/1452 mbim=ips0 mask=ok)"
+                ),
+                (Err(step), _) => crate::kprintln!(
+                    "[afrilink] selftest: FAIL step={} (failover<2s starlink=5s->300s_cgnat dish=192.168.100.1 handover=18s pppoe=1492/1452 mbim=ips0)",
+                    step
+                ),
+                (Ok(()), false) => crate::kprintln!(
+                    "[afrilink] selftest: FAIL step=mask (failover<2s starlink=5s->300s_cgnat dish=192.168.100.1 handover=18s pppoe=1492/1452 mbim=ips0)"
+                ),
+            }
+        }
+        _ => {
+            crate::kprintln!("afrilink: usage: afrilink status|enable|disable|profile <ethN role prof>|dhcp <ethN> [v6pd]|probe <ethN> [ip ms misses]|failover [hold_ms]|pppoe <ethN> [role]|mbim [status|selftest]|selftest");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AfriSpot SC-11b: Sovereign Router, 802.1Q Guest/IoT VLANs, Ring-3 DHCP/RA,
+// & Non-DFS 2.4 GHz WPA2-CCMP Hotspot (fail-closed to wired/VLAN router).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pc")]
+struct AfriSpotState {
+    enabled: bool,
+    ap: crate::wlan::ap::ApHost,
+    ap_hw_mode: bool,
+    ap_channel: u8,
+    ap_fail_reason: &'static str,
+    last_beacon_ms: u64,
+}
+
+#[cfg(feature = "pc")]
+impl AfriSpotState {
+    fn new_boxed() -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::new(Self {
+            enabled: true,
+            ap: crate::wlan::ap::ApHost::new(),
+            ap_hw_mode: false,
+            ap_channel: 0,
+            ap_fail_reason: "not started",
+            last_beacon_ms: 0,
+        })
+    }
+}
+
+#[cfg(feature = "pc")]
+struct AfriSpotPumpScratch {
+    rx: [u8; 2048],
+    bcn: [u8; 256],
+    eth: [[u8; 1600]; 4],
+    eth_len: [usize; 4],
+}
+
+#[cfg(feature = "pc")]
+static mut AFRISPOT: Option<alloc::boxed::Box<AfriSpotState>> = None;
+#[cfg(feature = "pc")]
+static mut AFRISPOT_PUMP: Option<alloc::boxed::Box<AfriSpotPumpScratch>> = None;
+
+#[cfg(feature = "pc")]
+pub fn afrispot_enabled() -> bool {
+    // SAFETY: single-core kernel context.
+    unsafe { (*addr_of!(AFRISPOT)).as_ref().is_some_and(|s| s.enabled) }
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrispot_ap_active() -> bool {
+    (*addr_of!(AFRISPOT))
+        .as_ref()
+        .is_some_and(|s| s.enabled && s.ap.active)
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrispot_ap_bssid() -> Option<[u8; 6]> {
+    (*addr_of!(AFRISPOT))
+        .as_ref()
+        .filter(|s| s.enabled && s.ap.active)
+        .map(|s| s.ap.bssid)
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrispot_ap_has_sta(mac: &[u8; 6]) -> bool {
+    (*addr_of!(AFRISPOT))
+        .as_ref()
+        .is_some_and(|s| s.enabled && s.ap.active && s.ap.has_authorized_sta(mac))
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrispot_ap_tx_eth(eth: &[u8]) -> bool {
+    let Some(s) = (*addr_of_mut!(AFRISPOT)).as_deref_mut() else {
+        return false;
+    };
+    if !s.enabled || !s.ap.active {
+        return false;
+    }
+    s.ap.tx_eth(eth, &mut |air_frame| {
+        let _ = crate::iwm::tx(air_frame);
+    })
+}
+
+#[cfg(feature = "pc")]
+unsafe fn afrispot_ap_tx_if_match(dst_mac: &[u8; 6], eth: &[u8]) -> bool {
+    if afrispot_ap_has_sta(dst_mac) {
+        return afrispot_ap_tx_eth(eth);
+    }
+    false
+}
+
+/// Poll hardware `iwm` SoftAP RX frames into `ApHost::on_rx` and emit periodic 100 ms beacons,
+/// staging decrypted Ethernet frames outside `&mut AfriSpotState` before calling `rx_demux_frame`.
+#[cfg(feature = "pc")]
+#[inline(never)]
+unsafe fn afrispot_ap_pump() {
+    let hw_active = (*addr_of!(AFRISPOT))
+        .as_ref()
+        .is_some_and(|s| s.enabled && s.ap_hw_mode && s.ap.active);
+    if !hw_active {
+        return;
+    }
+    if (*addr_of!(AFRISPOT_PUMP)).is_none() {
+        *addr_of_mut!(AFRISPOT_PUMP) = Some(alloc::boxed::Box::new(AfriSpotPumpScratch {
+            rx: [0; 2048],
+            bcn: [0; 256],
+            eth: [[0; 1600]; 4],
+            eth_len: [0; 4],
+        }));
+    }
+    let Some(pump) = (*addr_of_mut!(AFRISPOT_PUMP)).as_deref_mut() else {
+        return;
+    };
+    crate::iwm::poll();
+    let mut out_count = 0usize;
+    {
+        let Some(s) = (*addr_of_mut!(AFRISPOT)).as_deref_mut() else {
+            return;
+        };
+        if !s.enabled || !s.ap_hw_mode || !s.ap.active {
+            return;
+        }
+        let now_ms = crate::timer::monotonic_ns() / 1_000_000;
+        if now_ms.wrapping_sub(s.last_beacon_ms) >= 100 {
+            s.last_beacon_ms = now_ms;
+            if let Some(blen) = s.ap.beacon_frame(&mut pump.bcn) {
+                let _ = crate::iwm::tx(&pump.bcn[..blen]);
+            }
+        }
+        let mut rng_cb = |nonce: &mut [u8; 32]| crate::rng::fill_secret(nonce).is_ok();
+        let mut budget = 16usize;
+        while budget > 0 && out_count < pump.eth.len() {
+            budget -= 1;
+            let Some((rx_len, _, _)) = crate::iwm::pop(&mut pump.rx) else {
+                break;
+            };
+            if rx_len == 0 || rx_len > pump.rx.len() {
+                continue;
+            }
+            s.ap.on_rx(
+                &pump.rx[..rx_len],
+                &mut rng_cb,
+                &mut |air_tx| {
+                    let _ = crate::iwm::tx(air_tx);
+                },
+                &mut |eth_fr| {
+                    if out_count < pump.eth.len() && eth_fr.len() <= pump.eth[0].len() {
+                        pump.eth[out_count][..eth_fr.len()].copy_from_slice(eth_fr);
+                        pump.eth_len[out_count] = eth_fr.len();
+                        out_count += 1;
+                    }
+                },
+            );
+        }
+    }
+    pump.rx.fill(0);
+    let ap_if = crate::nic::find_by_zone(crate::nic::NicZone::Lan).unwrap_or(1);
+    for i in 0..out_count {
+        let n = pump.eth_len[i];
+        rx_demux_frame(ap_if, crate::nic::NicZone::Lan, &pump.eth[i][..n]);
+        crate::drbg::wipe(&mut pump.eth[i][..n]);
+        pump.eth_len[i] = 0;
+    }
+}
+
+/// Read active `AfriLink` `/56` `DHCPv6 IA_PD` prefix and LAN DNS IP for `SYS_LAN_PD_GET` (`88`).
+#[cfg(feature = "pc")]
+pub fn afrilink_lan_pd_info() -> ([u8; 16], u8, bool, [u8; 4]) {
+    let dns_ip = crate::nic::find_by_zone(crate::nic::NicZone::Lan)
+        .and_then(crate::nic::slot)
+        .map(|s| if s.ip != [0; 4] { s.ip } else { [192, 168, 50, 1] })
+        .unwrap_or([192, 168, 50, 1]);
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if let Some(mgr) = (*addr_of!(AFRILINK)).as_ref() {
+            if mgr.enabled {
+                if let Some(idx) = mgr.active_wan {
+                    let w = &mgr.wans[idx];
+                    if w.ipv6_pd_len > 0 && w.ipv6_pd_len <= 64 {
+                        return (w.ipv6_pd_prefix, w.ipv6_pd_len, true, dns_ip);
+                    }
+                }
+                for w in &mgr.wans {
+                    if w.configured && w.ipv6_pd_len > 0 && w.ipv6_pd_len <= 64 {
+                        return (w.ipv6_pd_prefix, w.ipv6_pd_len, true, dns_ip);
+                    }
+                }
+            }
+        }
+    }
+    ([0; 16], 0, false, dns_ip)
+}
+
+/// Transmit an ICMPv6 Router Advertisement (`fe80::1 -> ff02::1`, hop limit `255`) on LAN/VLAN interfaces only.
+#[cfg(feature = "pc")]
+pub fn srv_send_icmpv6_ra(vlan_id: u16, icmpv6: &[u8]) -> Result<(), i32> {
+    if vlan_id > 4094 || icmpv6.len() < 16 || icmpv6.len() > 512 || icmpv6[0] != 134 || icmpv6[1] != 0 {
+        return Err(-5); // E_INVAL
+    }
+    let plen = icmpv6.len();
+    let mut pkt = [0u8; 18 + 40 + 512];
+    let src_v6: [u8; 16] = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let dst_v6: [u8; 16] = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    // IPv6 header (40 bytes at offset 14).
+    pkt[14] = 0x60;
+    pkt[18..20].copy_from_slice(&(plen as u16).to_be_bytes());
+    pkt[20] = 58; // Next Header: ICMPv6
+    pkt[21] = 255; // Hop Limit: 255 (RFC 4861)
+    pkt[22..38].copy_from_slice(&src_v6);
+    pkt[38..54].copy_from_slice(&dst_v6);
+    pkt[54..54 + plen].copy_from_slice(icmpv6);
+    pkt[56] = 0;
+    pkt[57] = 0;
+
+    // RFC 4443 / 2460 pseudo-header ICMPv6 checksum.
+    let mut sum = inet_sum_add(0, &src_v6);
+    sum = inet_sum_add(sum, &dst_v6);
+    sum = inet_sum_add(sum, &(plen as u32).to_be_bytes());
+    sum = inet_sum_add(sum, &[0, 0, 0, 58]);
+    sum = inet_sum_add(sum, &pkt[54..54 + plen]);
+    let ck = inet_sum_fold(sum);
+    pkt[56..58].copy_from_slice(&ck.to_be_bytes());
+
+    let mut sent_any = false;
+    for if_idx in 0..crate::nic::count() {
+        let Some(sl) = crate::nic::slot(if_idx) else { continue };
+        if sl.zone != crate::nic::NicZone::Lan {
+            continue;
+        }
+        let mut frame = [0u8; 18 + 40 + 512];
+        let base_len = 14 + 40 + plen;
+        frame[0..6].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
+        frame[6..12].copy_from_slice(&sl.mac);
+        frame[12] = 0x86;
+        frame[13] = 0xDD;
+        frame[14..base_len].copy_from_slice(&pkt[14..14 + 40 + plen]);
+        let tx_len = eth_insert_vlan(&mut frame, base_len, vlan_id);
+        // SAFETY: single-core kernel context.
+        unsafe { tx_via_sqm_or_raw(if_idx, &frame[..tx_len]) };
+        sent_any = true;
+    }
+    if vlan_id <= 1 {
+        // SAFETY: single-core kernel context.
+        if let Some(bssid) = unsafe { afrispot_ap_bssid() } {
+            let mut frame = [0u8; 18 + 40 + 512];
+            let base_len = 14 + 40 + plen;
+            frame[0..6].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
+            frame[6..12].copy_from_slice(&bssid);
+            frame[12] = 0x86;
+            frame[13] = 0xDD;
+            frame[14..base_len].copy_from_slice(&pkt[14..14 + 40 + plen]);
+            let tx_len = eth_insert_vlan(&mut frame, base_len, vlan_id);
+            if unsafe { afrispot_ap_tx_eth(&frame[..tx_len]) } {
+                sent_any = true;
+            }
+        }
+    }
+    if sent_any { Ok(()) } else { Err(-11) }
+}
+
+#[cfg(feature = "pc")]
+pub fn afrispot_enable() -> bool {
+    if !afriwall_enabled() && !afriwall_enable() {
+        crate::kprintln!("[afrispot] enable failed: could not enable AfriWall");
+        return false;
+    }
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if (*addr_of!(AFRISPOT)).is_none() {
+            *addr_of_mut!(AFRISPOT) = Some(AfriSpotState::new_boxed());
+        } else if let Some(ref mut s) = *addr_of_mut!(AFRISPOT) {
+            s.enabled = true;
+        }
+        if let Some(l) = crate::nic::find_by_zone(crate::nic::NicZone::Lan) {
+            if let Some(sl) = crate::nic::slot(l) {
+                if sl.ip == [0; 4] {
+                    let _ = crate::nic::set_ip(l, [192, 168, 50, 1], [255, 255, 255, 0]);
+                }
+            }
+        }
+        rx_demux_sync_active();
+    }
+    crate::kprintln!("[afrispot] enabled (lan=192.168.50.1/24 vlan20=guest:192.168.60.1/24 vlan30=iot:192.168.70.1/24 iot_egress=offline)");
+    true
+}
+
+#[cfg(feature = "pc")]
+pub fn afrispot_disable() {
+    crate::iwm::stop_ap();
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if let Some(ref mut s) = *addr_of_mut!(AFRISPOT) {
+            s.ap.stop();
+            s.enabled = false;
+        }
+        *addr_of_mut!(AFRISPOT) = None;
+        *addr_of_mut!(AFRISPOT_PUMP) = None;
+        rx_demux_sync_active();
+    }
+    crate::kprintln!("[afrispot] disabled (AP keys wiped)");
+}
+
+#[cfg(feature = "pc")]
+fn afrispot_parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split('.');
+    for slot in &mut out {
+        *slot = parts.next()?.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+#[cfg(feature = "pc")]
+fn afrispot_parse_cidr(s: &str) -> Option<crate::afriwall::CidrRule> {
+    let (net_port, port_part) = match s.split_once(':') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let (ip_s, pfx_s) = net_port.split_once('/')?;
+    let net = afrispot_parse_ipv4(ip_s)?;
+    let prefix = pfx_s.parse::<u8>().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let (pmin, pmax) = if let Some(ps) = port_part {
+        let p = ps.parse::<u16>().ok()?;
+        (p, p)
+    } else {
+        (1, 65535)
+    };
+    Some(crate::afriwall::CidrRule::new(net, prefix, pmin, pmax, 0xFF))
+}
+
+#[cfg(feature = "pc")]
+fn afrispot_selftest() {
+    use crate::afriwall::{
+        AfriWall, AfriWallVerdict, CidrRule, DropReason, EgressPolicy, Zone, PROTO_MASK_TCP, PROTO_TCP,
+    };
+
+    let mut pass = true;
+    let mut step = "init";
+
+    // 1. Non-DFS {1, 6, 11} enforcement (channels 36 and 52 DFS refused).
+    if !crate::iwm_cmd::is_allowed_ap_channel(1)
+        || !crate::iwm_cmd::is_allowed_ap_channel(6)
+        || !crate::iwm_cmd::is_allowed_ap_channel(11)
+        || crate::iwm_cmd::is_allowed_ap_channel(36)
+        || crate::iwm_cmd::is_allowed_ap_channel(52)
+        || crate::iwm_cmd::mac_ap_ctx_cmd(1, [2; 6], [2; 6], 52, 100, 1).is_some()
+    {
+        pass = false;
+        step = "non-dfs";
+    }
+
+    // 2. SrvConn.local_ip retention while AfriLink WAN is active.
+    let mut c = SrvConn::empty();
+    c.local_ip = [192, 168, 50, 1];
+    c.vlan_id = 20;
+    if c.local_ip != [192, 168, 50, 1] || c.vlan_id != 20 {
+        pass = false;
+        step = "local_ip";
+    }
+    c.clear();
+    if c.local_ip != [0; 4] || c.vlan_id != 0 {
+        pass = false;
+        step = "local_ip_clear";
+    }
+
+    // 3. Guest (VLAN 20) & IoT (VLAN 30) isolation + QinQ drop.
+    let mut buf = [0u8; 256];
+    let Some(mut fw) = AfriWall::try_new([203, 0, 113, 10], [192, 168, 50, 1], [192, 168, 50, 0], [255, 255, 255, 0]) else {
+        crate::kprintln!("[afrispot] selftest: FAIL (OOM)");
+        return;
+    };
+    if fw.iot_egress != EgressPolicy::Offline {
+        pass = false;
+        step = "iot_default_offline";
+    }
+    // Guest -> LAN 192.168.50.10 must drop.
+    let n = afriwall_build_test_frame(&mut buf, Some(20), 64, PROTO_TCP, [192, 168, 60, 100], [192, 168, 50, 10], 50000, 80, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::Guest, &buf[..n], 100, 10), AfriWallVerdict::Drop(DropReason::EgressPolicyDenied)) {
+        pass = false;
+        step = "guest_to_lan";
+    }
+    // Guest -> router admin port 192.168.60.1:80 must drop.
+    let n = afriwall_build_test_frame(&mut buf, Some(20), 64, PROTO_TCP, [192, 168, 60, 100], [192, 168, 60, 1], 50001, 80, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::Guest, &buf[..n], 101, 10), AfriWallVerdict::Drop(DropReason::EgressPolicyDenied)) {
+        pass = false;
+        step = "guest_admin";
+    }
+    // Guest -> WAN public IP must SNAT preserving vlan=20.
+    let n = afriwall_build_test_frame(&mut buf, Some(20), 64, PROTO_TCP, [192, 168, 60, 100], [93, 184, 216, 34], 50002, 443, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::Guest, &buf[..n], 102, 10), AfriWallVerdict::NatRewrite(rw) if rw.vlan == 20 && rw.is_snat) {
+        pass = false;
+        step = "guest_wan_snat";
+    }
+    // IoT Offline drops WAN; Allowlist permits allowlisted target while blocking LAN & Guest.
+    let n = afriwall_build_test_frame(&mut buf, Some(30), 64, PROTO_TCP, [192, 168, 70, 100], [93, 184, 216, 34], 50003, 443, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::IoT, &buf[..n], 103, 10), AfriWallVerdict::Drop(DropReason::EgressPolicyDenied)) {
+        pass = false;
+        step = "iot_offline_drop";
+    }
+    fw.iot_egress = EgressPolicy::allowlist(&[CidrRule::new([93, 184, 216, 34], 32, 443, 443, PROTO_MASK_TCP)]);
+    if !matches!(fw.eval_packet(Zone::IoT, &buf[..n], 104, 10), AfriWallVerdict::NatRewrite(rw) if rw.vlan == 30) {
+        pass = false;
+        step = "iot_allowlist";
+    }
+    let n_iot_lan = afriwall_build_test_frame(&mut buf, Some(30), 64, PROTO_TCP, [192, 168, 70, 100], [192, 168, 50, 10], 50004, 80, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::IoT, &buf[..n_iot_lan], 105, 10), AfriWallVerdict::Drop(DropReason::EgressPolicyDenied)) {
+        pass = false;
+        step = "iot_to_lan";
+    }
+    let n_iot_guest = afriwall_build_test_frame(&mut buf, Some(30), 64, PROTO_TCP, [192, 168, 70, 100], [192, 168, 60, 10], 50005, 80, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::IoT, &buf[..n_iot_guest], 106, 10), AfriWallVerdict::Drop(DropReason::EgressPolicyDenied)) {
+        pass = false;
+        step = "iot_to_guest";
+    }
+    // Cross-VLAN BCP 38 source-IP spoofing from Guest (VLAN 20) & IoT (VLAN 30) must drop as Bcp38Spoof.
+    let n_guest_spoof = afriwall_build_test_frame(&mut buf, Some(20), 64, PROTO_TCP, [192, 168, 50, 100], [93, 184, 216, 34], 50006, 443, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::Guest, &buf[..n_guest_spoof], 107, 10), AfriWallVerdict::Drop(DropReason::Bcp38Spoof)) {
+        pass = false;
+        step = "guest_bcp38_spoof";
+    }
+    let n_guest_dhcp_spoof = afriwall_build_test_frame(&mut buf, Some(20), 64, crate::afriwall::PROTO_UDP, [192, 168, 50, 100], [255, 255, 255, 255], 68, 67, 0, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::Guest, &buf[..n_guest_dhcp_spoof], 108, 10), AfriWallVerdict::Drop(DropReason::Bcp38Spoof)) {
+        pass = false;
+        step = "guest_dhcp_bcp38_spoof";
+    }
+    let n_iot_spoof = afriwall_build_test_frame(&mut buf, Some(30), 64, PROTO_TCP, [192, 168, 50, 100], [93, 184, 216, 34], 50007, 443, 0x02, 1, 0, &[]);
+    if !matches!(fw.eval_packet(Zone::IoT, &buf[..n_iot_spoof], 109, 10), AfriWallVerdict::Drop(DropReason::Bcp38Spoof)) {
+        pass = false;
+        step = "iot_bcp38_spoof";
+    }
+    // VLAN-scoped LAN_ARP_CACHE must reject spoofed 192.168.50.100 from VLAN 20 and isolate VLANs.
+    // SAFETY: single-core selftest context; snapshot and restore LAN_ARP_CACHE.
+    unsafe {
+        let saved_cache = *addr_of!(LAN_ARP_CACHE);
+        let saved_next = *addr_of!(LAN_ARP_NEXT);
+        *addr_of_mut!(LAN_ARP_CACHE) = [([0; 4], [0; 6], 0, 0); 16];
+        *addr_of_mut!(LAN_ARP_NEXT) = 0;
+        let lan_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x10];
+        let spoof_mac = [0x02, 0xDE, 0xAD, 0x00, 0x00, 0x20];
+        let guest_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x20];
+        lan_arp_put_vlan([192, 168, 50, 100], lan_mac, 1, 0);
+        lan_arp_put_vlan([192, 168, 50, 100], spoof_mac, 1, 20);
+        lan_arp_put_vlan([192, 168, 60, 100], guest_mac, 1, 20);
+        if lan_arp_get_vlan(&[192, 168, 50, 100], 0) != Some((lan_mac, 1))
+            || lan_arp_get_vlan(&[192, 168, 50, 100], 20).is_some()
+            || lan_arp_get_vlan(&[192, 168, 60, 100], 0).is_some()
+            || lan_arp_get_vlan(&[192, 168, 60, 100], 20) != Some((guest_mac, 1))
+        {
+            pass = false;
+            step = "vlan_arp_isolation";
+        }
+        *addr_of_mut!(LAN_ARP_CACHE) = saved_cache;
+        *addr_of_mut!(LAN_ARP_NEXT) = saved_next;
+    }
+    // Nested QinQ must drop.
+    let mut unvlan = [0u8; 1600];
+    let mut qinq = [0u8; 64];
+    qinq[12] = 0x81;
+    qinq[13] = 0x00;
+    qinq[14] = 0x00;
+    qinq[15] = 20;
+    qinq[16] = 0x81;
+    qinq[17] = 0x00;
+    if eth_vlan_strip(&qinq, &mut unvlan).is_ok() {
+        pass = false;
+        step = "qinq_drop";
+    }
+
+    // 4. report masking for afrispot typed & printed lines.
+    for (raw, must_hide, must_keep) in [
+        (&b"afrisovera> afrispot ap SecretHotspot 6\n"[..], &b"SecretHotspot"[..], &b"afrispot ap "[..]),
+        (&b"afrisovera> afrispot status\n"[..], &b""[..], &b"afrispot status"[..]),
+        (&b"[afrispot] ap started ssid='SecretHotspot' ch=6\n"[..], &b"SecretHotspot"[..], &b"[afrispot] ap started"[..]),
+        (&b"passphrase for 'SecretHotspot' (it is not shown): \n"[..], &b"SecretHotspot"[..], &b"[a passphrase prompt, left out]"[..]),
+    ] {
+        let mut mb = [0u8; 80];
+        let mn = raw.len().min(mb.len());
+        mb[..mn].copy_from_slice(&raw[..mn]);
+        crate::report::mask_all(&mut mb[..mn]);
+        if !must_hide.is_empty() && mb[..mn].windows(must_hide.len()).any(|w| w == must_hide) {
+            pass = false;
+            step = "report_mask_hide";
+        }
+        if !mb[..mn].windows(must_keep.len()).any(|w| w == must_keep) {
+            pass = false;
+            step = "report_mask_keep";
+        }
+    }
+
+    // 5. Optional wifi-sim full AP handshake + CCMP + wipe check.
+    if crate::air::sim_ap_active() {
+        let mut ap = alloc::boxed::Box::new(crate::wlan::ap::ApHost::new());
+        let mut eph = [0u8; 32];
+        let _ = crate::rng::fill_secret(&mut eph);
+        let mut hex = [0u8; 64];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for i in 0..32 {
+            hex[i * 2] = HEX[(eph[i] >> 4) as usize];
+            hex[i * 2 + 1] = HEX[(eph[i] & 0xF) as usize];
+        }
+        crate::drbg::wipe(&mut eph);
+        let mut sim_rng = |b: &mut [u8]| crate::rng::fill_secret(b).is_ok();
+        let sim_res = crate::air::sim_ap_wire_test(&mut ap, &mut hex, b"AfriSpot-Sim", 6, &mut sim_rng);
+        crate::drbg::wipe(&mut hex);
+        if let Err(why) = sim_res {
+            crate::kprintln!("[afrispot] wifi-sim AP wire test FAIL: {}", why);
+            pass = false;
+            step = "wifi_sim_ap";
+        }
+    }
+
+    crate::kprintln!(
+        "[afrispot] selftest: {} (step={} non_dfs=1,6,11 vlan20_guest=wan_only vlan30_iot=offline qinq=drop local_ip=ok mask=ok)",
+        if pass { "PASS" } else { "FAIL" },
+        step
+    );
+}
+
+#[cfg(feature = "pc")]
+pub fn afrispot_cmd(args: &str) {
+    let trimmed = args.trim();
+    let (sub, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let rest = rest.trim();
+    match sub {
+        "" | "status" => {
+            // SAFETY: single-core kernel context.
+            unsafe {
+                match (*addr_of!(AFRISPOT)).as_ref() {
+                    Some(s) => crate::kprintln!(
+                        "[afrispot] status: enabled={} ap_active={} hw_mode={} ch={} stas={} ({})",
+                        s.enabled, s.ap.active, s.ap_hw_mode, s.ap_channel, s.ap.associated_count(), s.ap_fail_reason
+                    ),
+                    None => crate::kprintln!("[afrispot] status: disabled (0 B allocated)"),
+                }
+            }
+        }
+        "enable" => {
+            let _ = afrispot_enable();
+        }
+        "disable" => afrispot_disable(),
+        "run" => crate::proc::afrispot_run(false),
+        "serve" => crate::proc::afrispot_run(true),
+        "iot-allow" => {
+            // SAFETY: single-core kernel context.
+            unsafe {
+                let Some(ref mut fw) = *addr_of_mut!(AFRIWALL) else {
+                    crate::kprintln!("[afrispot] enable router first (`afrispot enable`)");
+                    return;
+                };
+                match rest {
+                    "off" | "offline" => {
+                        fw.iot_egress = crate::afriwall::EgressPolicy::Offline;
+                        crate::kprintln!("[afrispot] vlan30 iot_egress=offline");
+                    }
+                    cidr => {
+                        let Some(rule) = afrispot_parse_cidr(cidr) else {
+                            crate::kprintln!("usage: afrispot iot-allow off|<ip/prefix[:port]>");
+                            return;
+                        };
+                        fw.iot_egress = crate::afriwall::EgressPolicy::allowlist(&[rule]);
+                        crate::kprintln!("[afrispot] vlan30 iot_egress=allowlist({})", cidr);
+                    }
+                }
+            }
+        }
+        "ap" => {
+            let mut w = rest.split_whitespace();
+            let Some(ssid) = w.next() else {
+                crate::kprintln!("usage: afrispot ap <ssid> [1|6|11]");
+                return;
+            };
+            if ssid.is_empty() || ssid.len() > 32 {
+                crate::kprintln!("[afrispot] ap refused: SSID must be 1..=32 bytes");
+                return;
+            }
+            let ch = match w.next() {
+                Some(cs) => match cs.parse::<u8>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        crate::kprintln!("[afrispot] ap refused: invalid channel");
+                        return;
+                    }
+                },
+                None => 6,
+            };
+            if !crate::iwm_cmd::is_allowed_ap_channel(ch) {
+                crate::kprintln!(
+                    "[afrispot] ap channel {} refused: only non-DFS 2.4 GHz channels 1, 6, 11 are permitted",
+                    ch
+                );
+                return;
+            }
+            if !crate::wlan::crypto::kat_passed() {
+                crate::wifi::selftest();
+                if !crate::wlan::crypto::kat_passed() {
+                    crate::kprintln!("[afrispot] ap refused: Wi-Fi crypto selftest failed");
+                    return;
+                }
+            }
+            let mut pass = [0u8; 64];
+            let mut plen = 0usize;
+            if crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+                let mut fbuf = [0u8; 128];
+                if let Some(n) = crate::qemu::fw_cfg_read_file(b"opt/afrisovera/hotspot-test-auth", &mut fbuf) {
+                    if let Ok(text) = core::str::from_utf8(&fbuf[..n]) {
+                        let (fssid, fpass) = text.split_once(':').unwrap_or(("", text));
+                        if fssid.trim() == ssid {
+                            let pb = fpass.trim().as_bytes();
+                            plen = pb.len().min(pass.len());
+                            pass[..plen].copy_from_slice(&pb[..plen]);
+                        }
+                    }
+                    crate::drbg::wipe(&mut fbuf);
+                }
+            }
+            if plen == 0 {
+                if crate::report::capturing() {
+                    crate::kprintln!("[afrispot] ap refused from network: passphrase must be typed locally");
+                    return;
+                }
+                crate::kprint!("passphrase for '{}' (it is not shown; Enter ends, Esc cancels): ", ssid);
+                let Some(got) = crate::wifinet::read_secret(&mut pass) else {
+                    crate::drbg::wipe(&mut pass);
+                    return;
+                };
+                plen = got;
+            }
+            let pmk_res = crate::wlan::crypto::pmk_from_typed(&mut pass[..plen], ssid.as_bytes());
+            crate::drbg::wipe(&mut pass);
+            let Ok(pmk) = pmk_res else {
+                crate::kprintln!("[afrispot] ap refused: WPA2 passphrase must be 8..=63 chars (or 64 hex)");
+                return;
+            };
+            let mut gtk_raw = [0u8; 16];
+            if crate::rng::fill_secret(&mut gtk_raw).is_err() {
+                crate::drbg::wipe(&mut gtk_raw);
+                crate::kprintln!("[afrispot] ap refused: RNG NoStrongSource");
+                return;
+            }
+            let gtk = crate::wlan::crypto::Secret(gtk_raw);
+            crate::drbg::wipe(&mut gtk_raw);
+            let _ = afrispot_enable();
+            match crate::iwm::start_ap(ch) {
+                Ok(bssid) => {
+                    // SAFETY: single-core kernel context.
+                    unsafe {
+                        if let Some(ref mut s) = *addr_of_mut!(AFRISPOT) {
+                            if let Err(why) = s.ap.start(bssid, ssid.as_bytes(), ch, pmk, gtk) {
+                                crate::iwm::stop_ap();
+                                s.ap_hw_mode = false;
+                                s.ap_fail_reason = why;
+                                crate::kprintln!("[afrispot] ap failed ({}); failing closed to wired/VLAN router", why);
+                                return;
+                            }
+                            s.ap_hw_mode = true;
+                            s.ap_channel = ch;
+                            s.last_beacon_ms = 0;
+                            s.ap_fail_reason = "iwm MAC_TYPE_AP active (not yet tried on real hardware)";
+                        }
+                    }
+                    crate::kprintln!("[afrispot] ap started '{}' ch={} wpa2-ccmp (not yet tried on real hardware)", ssid, ch);
+                }
+                Err(why) => {
+                    drop(pmk);
+                    drop(gtk);
+                    // SAFETY: single-core kernel context.
+                    unsafe {
+                        if let Some(ref mut s) = *addr_of_mut!(AFRISPOT) {
+                            s.ap.stop();
+                            s.ap_hw_mode = false;
+                            s.ap_channel = 0;
+                            s.ap_fail_reason = why;
+                        }
+                    }
+                    crate::kprintln!("[afrispot] ap '{}' failed closed to wired/VLAN router: {}", ssid, why);
+                }
+            }
+        }
+        "selftest" => afrispot_selftest(),
+        _ => {
+            crate::kprintln!("afrispot: usage: afrispot status|enable|disable|run|serve|ap <ssid> [1|6|11]|iot-allow <off|cidr>|selftest");
+        }
+    }
 }

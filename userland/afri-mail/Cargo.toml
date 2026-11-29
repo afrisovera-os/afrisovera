@@ -1,0 +1,43 @@
+# userland/afri-mail: unprivileged ring-3 SMTP/STARTTLS/SMTPS/IMAPS + Ed25519 DKIM daemon (AfriHost SC-8c).
+# Reuses only crates already vendored in userland/dira/Cargo.lock and userland/afri-httpd/Cargo.lock (ADR 0007, zero rsa).
+# Uses #![forbid(unsafe_code)] afri-mail-proto for all wire parsing and canonicalization.
+[package]
+name = "afri-mail"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+afri-mail-proto = { path = "../afri-mail-proto" }
+rustls = { version = "=0.23.46", default-features = false }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+hmac = { version = "=0.12.1", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+x25519-dalek = { version = "=2.0.1", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "=2.1.1", default-features = false }
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "sha256"] }
+aead = { version = "=0.5.2", default-features = false }
+rand_core = { version = "=0.6.4", default-features = false }
+zeroize = { version = "=1.9.1", default-features = false }
+
+[profile.dev]
+panic = "abort"
+opt-level = "s"
+debug-assertions = true
+overflow-checks = true
+debug = false
+codegen-units = 1
+incremental = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+debug-assertions = true
+overflow-checks = true
+debug = false
+codegen-units = 1
+incremental = false
+
+[workspace]

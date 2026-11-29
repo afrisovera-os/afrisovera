@@ -38,6 +38,13 @@
 # is about to need, or consume the boot bytes the driver polls for. Readiness is
 # the driver's job precisely because the driver is the thing holding the socket.
 #
+# Nor is it the place to refuse a port an OLD guest still holds (22 Nov 2026): it
+# runs after the suite has launched its QEMU. That refusal lives in the QEMU
+# wrappers, which run before every guest of a walk starts (run-all-tests' shim and
+# scripts/lib/pc-arch, through scripts/lib/port-held.sh, which reads the listening
+# sockets and never connects). A suite run by hand, outside run-all-tests, does not
+# pass through the shim: the guard belongs to the walk.
+#
 # AFRISH_SETTLE=<seconds>  reintroduce a fixed pre-driver sleep (default 0).
 afrish_wait_boot() {
     local settle="${AFRISH_SETTLE:-0}"

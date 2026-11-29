@@ -1,0 +1,11 @@
+# userland/afri-sni-proto: pure #![no_std] #![forbid(unsafe_code)] SNI, HTTP-80 ACME,
+# hostname normalization, peer ACL matching, and AFR-0012 multiplex wire codec (0 external crates).
+[package]
+name = "afri-sni-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+
+[workspace]

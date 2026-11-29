@@ -27,6 +27,11 @@ pub fn q() -> usize {
 pub fn logical_w() -> usize {
     width()
 }
+/// The input profile changed: the ramfb is a fixed 640x480 (a docked phone), so nothing to lay out again.
+#[allow(dead_code)] // the PC's canvas uses its own
+pub fn set_narrow(_on: bool) -> bool {
+    false
+}
 pub fn logical_h() -> usize {
     height()
 }
@@ -34,6 +39,12 @@ pub fn logical_h() -> usize {
 /// The canvas pixels, `width()` to a row: the framebuffer itself.
 pub fn pixels() -> *const u32 {
     crate::framebuffer::pixels()
+}
+
+/// True on the phone: the ramfb framebuffer is always present.
+#[allow(dead_code)]
+pub fn ready() -> bool {
+    true
 }
 
 /// Fill a rectangle, clipped to the screen, straight into the framebuffer.

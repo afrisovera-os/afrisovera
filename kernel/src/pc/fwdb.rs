@@ -16,7 +16,6 @@
 //! the test files of pc-firmware's disk image.
 
 use core::fmt;
-use core::ptr::addr_of_mut;
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
 use crate::esp::FwRead;
@@ -148,26 +147,37 @@ impl fmt::Display for Why {
     }
 }
 
-/// The one buffer a firmware file is read into, hashed in, and sent from (the architect's Q6 conditions).
-#[repr(C, align(4096))]
-struct Buf([u8; MAX]);
-static mut BUF: Buf = Buf([0; MAX]);
+/// Lazily allocated DMA-safe buffer for firmware reads (verified `< 4 GiB` via `mem::dma_check_of`).
 static BUSY: AtomicBool = AtomicBool::new(false);
+static LAST_CLEAN: AtomicBool = AtomicBool::new(true);
 
-/// The first `n` bytes of BUF (n <= MAX).
-/// SAFETY: the caller holds BUSY (or knows no one does), so nothing else uses BUF meanwhile.
-unsafe fn buf(n: usize) -> &'static mut [u8] {
-    core::slice::from_raw_parts_mut(addr_of_mut!(BUF) as *mut u8, n.min(MAX))
+/// Held while the firmware buffer is in use: zeroes all pages, confirms they are zero,
+/// frees the physical run, and releases `BUSY`.
+struct Held {
+    pa: usize,
+    pages: usize,
 }
 
-/// Held while BUF is in use: on every way out it zeroes what was read and frees the buffer.
-struct Held(usize);
+impl Held {
+    fn buf(&mut self, n: usize) -> &mut [u8] {
+        let len = n.min(self.pages * 4096);
+        // SAFETY: `BUSY` is held exclusively by `self` over a contiguous `frame::alloc_run` block.
+        unsafe { core::slice::from_raw_parts_mut(crate::mem::virt_of(self.pa as u64), len) }
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // SAFETY: BUSY is held, so no one else touches BUF; self.0 <= MAX.
-        unsafe { buf(self.0).fill(0) };
-        compiler_fence(Ordering::SeqCst);
+        let bytes = self.pages * 4096;
+        // SAFETY: `BUSY` is held exclusively until release below; `self.pa` spans `bytes`.
+        unsafe {
+            let slice = core::slice::from_raw_parts_mut(crate::mem::virt_of(self.pa as u64), bytes);
+            slice.fill(0);
+            compiler_fence(Ordering::SeqCst);
+            let clean = slice.iter().all(|&b| b == 0);
+            LAST_CLEAN.store(clean, Ordering::Release);
+        }
+        crate::frame::free_run(self.pa, self.pages);
         BUSY.store(false, Ordering::Release);
     }
 }
@@ -195,9 +205,18 @@ fn load(fw: &Fw, upload: impl FnOnce(&[u8]) -> bool, from: &mut [u8; 32]) -> Res
     if BUSY.swap(true, Ordering::Acquire) {
         return Err(Why::Busy);
     }
-    let _held = Held(fw.size);
-    // SAFETY: BUSY is ours until _held drops; fw.size <= MAX.
-    let buf = unsafe { buf(fw.size) };
+    let pages = fw.size.div_ceil(4096);
+    let Some(pa) = crate::frame::alloc_run(pages, 4096) else {
+        BUSY.store(false, Ordering::Release);
+        return Err(Why::Damaged("not enough memory for the firmware buffer"));
+    };
+    let mut held = Held { pa, pages };
+    if (pa as u64).checked_add((pages * 4096) as u64).is_none_or(|e| e > (1u64 << 32))
+        || crate::mem::dma_check_of(crate::mem::virt_of(pa as u64), pages * 4096).is_err()
+    {
+        return Err(Why::Damaged("firmware buffer outside DMA range"));
+    }
+    let buf = held.buf(fw.size);
     match crate::esp::read_file(fw.name, fw.size, buf, from) {
         FwRead::Read => {}
         FwRead::Missing => return Err(Why::Missing),
@@ -231,6 +250,8 @@ const TESTS: [(&str, &str, Option<Why>); 7] = [
 pub fn command(arg: &str) {
     let mut from = [0u8; 32];
     if arg.trim() == "test" {
+        let uf0 = crate::frame::used_frames();
+        LAST_CLEAN.store(true, Ordering::Relaxed);
         let (mut ok, mut n) = (0, 0);
         let mut case = |name: &str, got: Result<usize, Why>, want: Option<Why>| {
             let good = match (got, want) {
@@ -269,9 +290,8 @@ pub fn command(arg: &str) {
         let fw = &FIRMWARE[0];
         let got = send(fw, Dev::UsbId { vendor: 0x8087, product: 0x0026 }, |_| true, &mut from);
         case("fwtest.bin to a device its row does not name", got, Some(Why::NotForDevice));
-        // the buffer holds nothing after the cases
-        // SAFETY: shell context; nothing holds BUF now (BUSY is free after every case).
-        let clean = unsafe { buf(MAX).iter().all(|&b| b == 0) };
+        // the buffer was zeroed and freed after every case
+        let clean = LAST_CLEAN.load(Ordering::Acquire) && crate::frame::used_frames() == uf0;
         n += 1;
         if clean {
             ok += 1;

@@ -10,7 +10,36 @@ kernel/src/afriui/desk.rs	 early	a [desk] serial line that tests read (desk moti
 kernel/src/afriui/desk.rs	plural	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
 kernel/src/afriui/desk.rs	; group	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
 kernel/src/afriui/desk.rs	; memory	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
+kernel/src/afriui/desk.rs	(left-over)	a [desk] serial line that desk-openwith grades (desk files), never drawn
 kernel/src/afriui/desk.rs	; am=	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
 kernel/src/afriui/desk.rs	 pm=	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
 kernel/src/afriui/desk.rs	; clock 24	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
 kernel/src/afriui/desk.rs	; clock 12	a [desk] serial line that desk-locale grades (desk locale probe), never drawn
+kernel/src/afriui/desk.rs	Ended running app	PC Settings End Task notification
+kernel/src/afriui/desk.rs	Wi-Fi connected: internet ready	PC Settings Wi-Fi connected notification
+kernel/src/afriui/paint.rs	Scan	Settings Wi-Fi Scan button label
+kernel/src/afriui/paint.rs	IP 	Settings Wi-Fi header leased IP prefix
+kernel/src/afriui/paint.rs	No IP	Settings Wi-Fi header missing lease indicator
+kernel/src/afriui/paint.rs	Back	Settings Wi-Fi panel Back button label
+kernel/src/afriui/paint.rs	SAVED 	Settings Wi-Fi list saved profile tag
+kernel/src/afriui/paint.rs	WPA 	Settings Wi-Fi list WPA security tag
+kernel/src/afriui/paint.rs	More 	Settings Wi-Fi next page button label prefix
+kernel/src/afriui/paint.rs	2G 	Settings Wi-Fi list 2.4 GHz band tag
+kernel/src/afriui/paint.rs	5G 	Settings Wi-Fi list 5 GHz band tag
+kernel/src/afriui/paint.rs	Hotspot #	Settings Wi-Fi list sanitized non-Latin SSID fallback prefix
+kernel/src/afriui/paint.rs	Click Scan to list Wi-Fi networks	Settings Wi-Fi empty scan prompt
+kernel/src/afriui/paint.rs	Password (click network above, then type):	Settings Wi-Fi passphrase input label
+kernel/src/afriui/paint.rs	Select a Wi-Fi network first	Settings Wi-Fi empty passphrase box hint
+kernel/src/afriui/paint.rs	Forget	Settings Wi-Fi saved profile Forget button label
+kernel/src/afriui/paint.rs	Connect	Settings Wi-Fi Connect button label
+kernel/src/afriui/paint.rs	Wi-Fi: 	Settings Network status prefix before driver step
+kernel/src/afriui/paint.rs	Running: 	Settings System Task Manager active app prefix
+kernel/src/afriui/paint.rs	Main PC IP (tools/report-receiver.py):	Settings Wi-Fi diagnostics main PC IP input label
+kernel/src/afriui/paint.rs	e.g. 192.168.1.20	Settings Wi-Fi diagnostics main PC IP example hint
+kernel/src/afriui/paint.rs	Clear	Settings Wi-Fi diagnostics IP Clear button label
+kernel/src/afriui/paint.rs	Send	Settings Wi-Fi diagnostics IP Send button label
+kernel/src/afriui/paint.rs	Select Wi-Fi above, or click Send Diag IP	Settings Wi-Fi empty input prompt with diag shortcut
+kernel/src/afriui/paint.rs	Save Diag USB	Settings Wi-Fi USB report save button label
+kernel/src/afriui/paint.rs	Send Diag IP	Settings Wi-Fi LAN report push button label
+kernel/src/afriui/paint.rs	DNS 	Settings Wi-Fi live leased DNS diagnostic prefix
+kernel/src/afriui/paint.rs	 RX 	Settings Wi-Fi live raw RX count diagnostic label

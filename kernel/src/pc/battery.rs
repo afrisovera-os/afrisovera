@@ -615,6 +615,7 @@ fn show_bst(w: &Walk) {
             Some(Ok(Val::Pkg(p))) => crate::kprintln!(": charge not worked out: _BST gives a Package of {} elements, not 4", p.len()),
             Some(Ok(Val::Int(v))) => crate::kprintln!(": charge not worked out: _BST gives the number 0x{:X}, not a Package", v),
             Some(Ok(Val::Str(_))) => crate::kprintln!(": charge not worked out: _BST gives a string, not a Package"),
+            Some(Ok(Val::Buf(_))) => crate::kprintln!(": charge not worked out: _BST gives a buffer, not a Package"),
             Some(Err(y)) => {
                 crate::kprint!(": charge not worked out: ");
                 say_why("_BST", y);

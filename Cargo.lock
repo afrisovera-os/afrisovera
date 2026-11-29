@@ -33,6 +33,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "afrifs"
+version = "0.0.1"
+
+[[package]]
 name = "afriidl"
 version = "0.0.1"
 
@@ -250,6 +254,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "mansa-kernel"
 version = "0.0.1"
 dependencies = [
+ "afrifs",
  "mesh-crypto",
  "mesh-hpke",
  "mesh-noise",
@@ -267,6 +272,7 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "mesh-crypto",
+ "sha2",
  "x25519-dalek",
  "zeroize",
 ]

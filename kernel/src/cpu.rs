@@ -79,10 +79,11 @@ pub fn irq_enable() {
     unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
 }
 
-/// Low-power wait until an interrupt (or event) arrives.
+/// Low-power wait until an interrupt (or event) arrives. Not `nomem`: an interrupt handler writes memory (the input
+/// ring, ticks, flags) while it waits, and the compiler must not keep a value read before it (architect, 22 Nov).
 #[inline]
 pub fn wfi() {
-    unsafe { asm!("wfi", options(nomem, nostack)) };
+    unsafe { asm!("wfi", options(nostack)) };
 }
 
 /// Switch the low (user) translation base to `base` and flush the EL1 TLB, so

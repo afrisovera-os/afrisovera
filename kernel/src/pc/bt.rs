@@ -1,36 +1,66 @@
-//! Bluetooth slice 1 (14 Nov 2026; BLUETOOTH_PLAN.md, ARCHITECT_REVIEWS 14 Nov "Bluetooth slice 1 plan"): the
-//! HCI transport over USB, an Intel legacy controller from ROM (or patched when an exact firmware row matches),
-//! and a scan the owner types. Read only towards other devices: the PC is never discoverable or connectable,
-//! nothing connects, nothing pairs, no key is kept.
-//!
-//! - xhci.rs configures the controller's interrupt-IN endpoint (events) and sends commands as class control
-//!   requests; every event packet comes here (`packet`, timer interrupt) and is put together and read by
-//!   btparse.rs, which fuzz-host fuzzes (`bt_event`).
-//! - Nothing is sent at boot. `bt` starts the controller: HCI_Reset and read commands only (the version, the
-//!   address, the buffer sizes), and for an Intel legacy chip Intel Read Version and, only if fwdb lists a patch
-//!   file for exactly that version and this device, the patch.
-//! - `bt scan [seconds] [active]`: a passive LE scan by default (the radio only listens); `active` also sends LE
-//!   scan requests and a classic inquiry. At most 30 s, then everything is switched off again.
-//! - Our own BD_ADDR is shown with its maker half only. Remote devices' names go to the screen only (not the
-//!   serial line, not the report, not a file); the report gets only the count. Under the test rig (fw_cfg
-//!   opt/afrisovera/bt-names-serial) they go to the serial line too, which is what the suite reads.
-//! - Slice 1 never changes the Bluetooth and Wi-Fi coexistence settings (they share one card).
+//! Bluetooth slice 1 + slice 1a (UNIVERSAL_CLASS_DRIVERS_PLAN.md): HCI transport over USB,
+//! Intel legacy controller startup/patching, passive/active scan, initiator-only BLE LE Connect,
+//! L2CAP ACL framing (`bt_l2cap.rs`), ATT/GATT HOGP mouse discovery (`bt_gatt.rs`), and relative
+//! pointer/wheel dispatch (`hidparse.rs`, `ps2::accelerate`, `xhci::pointer_input`, `uart::console_wheel`).
+//! Read-only towards peers until the user explicitly types `bt connect <index|masked-prefix>`.
+//! Privacy: peer and own BD_ADDR are always masked via `btparse::masked`; remote names stay on
+//! screen only unless `opt/afrisovera/bt-names-serial` is set. Zero dynamic `asili::register`.
 
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
+use crate::bt_gatt::{self, HogpClient, HogpMap};
+use crate::bt_l2cap::{self, Reasm};
 use crate::btparse::{self, Asm, Event, Rec, Table};
 
 static mut ASM: Asm = Asm::new();
 static mut TABLE: Table = Table::new();
-/// The opcode a command waits for (0: none), its whole answer, and whether it has come.
+static mut REASM: Reasm = Reasm::new();
+static mut HOGP_MAP: HogpMap = HogpMap::EMPTY;
+static mut BT_REM: (i32, i32) = (0, 0);
+static mut BT_LAST_NS: u64 = 0;
+
+/// Channel 1: HCI command/event reply.
 static WAIT_OP: AtomicU16 = AtomicU16::new(0);
 static mut REPLY: ([u8; btparse::EVENT_MAX], usize) = ([0; btparse::EVENT_MAX], 0);
 static REPLIED: AtomicBool = AtomicBool::new(false);
+
+/// Disconnected sentinel (BT Core Spec Vol 4 Part E 5.4.2 reserves 0x0000..=0x0EFF for active handles).
+const NO_HANDLE: u16 = 0xFFFF;
+const ATT_SRV_CAP: usize = 8;
+
+/// Channel 2: HCI LE connection / disconnection state.
+static CONN_WAIT: AtomicBool = AtomicBool::new(false);
+static CONN_DONE: AtomicBool = AtomicBool::new(false);
+static mut CONN_RES: (u8, u16, u8, [u8; 6]) = (0, 0, 0, [0; 6]);
+static CONN_HANDLE: AtomicU16 = AtomicU16::new(NO_HANDLE);
+static mut CONN_PEER_MASKED: [u8; 17] = *b"--:--:--:--:--:--";
+static DISCONN_DONE: AtomicBool = AtomicBool::new(false);
+static ACL_CREDITS: AtomicU16 = AtomicU16::new(0);
+static ACL_MAX_CREDITS: AtomicU16 = AtomicU16::new(0);
+
+/// Channel 3: ATT request/response and pending L2CAP/ATT control replies (sent in mainline/service).
+static ATT_WAIT: AtomicBool = AtomicBool::new(false);
+static ATT_REPLIED: AtomicBool = AtomicBool::new(false);
+static mut ATT_REPLY: ([u8; bt_l2cap::MAX_SDU], usize) = ([0; bt_l2cap::MAX_SDU], 0);
+static HOGP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static IN_SERVICE: AtomicBool = AtomicBool::new(false);
+static SIG_PENDING: AtomicBool = AtomicBool::new(false);
+static mut SIG_BUF: ([u8; 16], usize) = ([0; 16], 0);
+static SMP_REJECT_PENDING: AtomicBool = AtomicBool::new(false);
+static mut ATT_SRV_Q: [([u8; 8], u8); ATT_SRV_CAP] = [([0; 8], 0); ATT_SRV_CAP];
+static ATT_SRV_HEAD: AtomicU16 = AtomicU16::new(0);
+static ATT_SRV_TAIL: AtomicU16 = AtomicU16::new(0);
+
 static SCANNING: AtomicBool = AtomicBool::new(false);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicU64 = AtomicU64::new(0);
 static STRAY: AtomicU64 = AtomicU64::new(0);
+static ACL_TX_PKTS: AtomicU64 = AtomicU64::new(0);
+static ACL_RX_PKTS: AtomicU64 = AtomicU64::new(0);
+static ATT_STRAY: AtomicU64 = AtomicU64::new(0);
+static HOGP_REPORTS: AtomicU64 = AtomicU64::new(0);
+static HOGP_WHEEL: AtomicU64 = AtomicU64::new(0);
 
 /// What `bt` found when it started the controller.
 #[derive(Clone, Copy)]
@@ -66,8 +96,8 @@ const INTEL_LEGACY: [u16; 4] = [0x07DC, 0x0A2A, 0x0A2B, 0x0AA7];
 
 /// One event packet from the interrupt endpoint (xhci.rs, timer interrupt).
 pub fn packet(pkt: &[u8]) {
-    // SAFETY: only the timer interrupt runs this (one core); mainline reads REPLY only after REPLIED (Acquire)
-    // and TABLE only while SCANNING is off.
+    // SAFETY: only the timer interrupt runs this (one core); mainline reads REPLY/CONN_RES only after
+    // REPLIED/CONN_DONE (Acquire) and TABLE only while SCANNING is off.
     unsafe {
         let asm = &mut *addr_of_mut!(ASM);
         let before = asm.dropped;
@@ -77,38 +107,265 @@ pub fn packet(pkt: &[u8]) {
                 Err(_) => {
                     BAD.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(ev) => {
-                    let op = match ev {
-                        Event::Complete { opcode, .. } | Event::Status { opcode, .. } => Some(opcode),
-                        _ => None,
-                    };
-                    let want = WAIT_OP.load(Ordering::Relaxed);
-                    if want != 0 && op == Some(want) && !REPLIED.load(Ordering::Relaxed) {
-                        let r = &mut *addr_of_mut!(REPLY);
-                        r.0[..e.len()].copy_from_slice(e);
-                        r.1 = e.len();
-                        REPLIED.store(true, Ordering::Release);
-                    } else if op.is_some() {
-                        STRAY.fetch_add(1, Ordering::Relaxed); // an answer to a command nobody is waiting for
-                    } else if SCANNING.load(Ordering::Relaxed) {
-                        (*addr_of_mut!(TABLE)).take(&ev);
+                Ok(ev) => match ev {
+                    Event::Complete { opcode, .. } | Event::Status { opcode, .. } => {
+                        let want = WAIT_OP.load(Ordering::Relaxed);
+                        if want != 0 && opcode == want && !REPLIED.load(Ordering::Relaxed) {
+                            let r = &mut *addr_of_mut!(REPLY);
+                            r.0[..e.len()].copy_from_slice(e);
+                            r.1 = e.len();
+                            REPLIED.store(true, Ordering::Release);
+                        } else {
+                            STRAY.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
+                    Event::LeConn { status, handle, peer_kind, peer, .. } => {
+                        if CONN_WAIT.load(Ordering::Acquire) && !CONN_DONE.load(Ordering::Relaxed) {
+                            if status == 0 && handle <= 0x0EFF {
+                                (*addr_of_mut!(REASM)).set_handle(handle);
+                                let max_c = ACL_MAX_CREDITS.load(Ordering::Acquire);
+                                ACL_CREDITS.store(max_c, Ordering::Release);
+                                CONN_HANDLE.store(handle, Ordering::Release);
+                            }
+                            *addr_of_mut!(CONN_RES) = (status, handle, peer_kind, peer);
+                            CONN_DONE.store(true, Ordering::Release);
+                        }
+                    }
+                    Event::Disconnect { status, handle, .. } => {
+                        let active = CONN_HANDLE.load(Ordering::Acquire);
+                        if status == 0 && active != NO_HANDLE && handle == active {
+                            HOGP_ACTIVE.store(false, Ordering::Release);
+                            CONN_HANDLE.store(NO_HANDLE, Ordering::Release);
+                            ACL_CREDITS.store(0, Ordering::Release);
+                            (*addr_of_mut!(REASM)).reset();
+                            DISCONN_DONE.store(true, Ordering::Release);
+                        }
+                    }
+                    Event::NumCompleted { n, body } => {
+                        let active = CONN_HANDLE.load(Ordering::Acquire);
+                        let max_c = ACL_MAX_CREDITS.load(Ordering::Acquire);
+                        btparse::completed_pairs(n, body, |handle, count| {
+                            if active != NO_HANDLE && handle == active && count > 0 {
+                                let _ = ACL_CREDITS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                    Some(cur.saturating_add(count).min(max_c))
+                                });
+                            }
+                        });
+                    }
+                    _ => {
+                        if SCANNING.load(Ordering::Relaxed) {
+                            (*addr_of_mut!(TABLE)).take(&ev);
+                        }
+                    }
+                },
             }
         });
         BAD.fetch_add(asm.dropped - before, Ordering::Relaxed);
     }
 }
 
+/// Enqueue a short ATT server/confirmation PDU from IRQ context for mainline `service()`.
+unsafe fn queue_att_srv_reply(pdu: &[u8]) {
+    if pdu.is_empty() || pdu.len() > 8 {
+        return;
+    }
+    let head = ATT_SRV_HEAD.load(Ordering::Acquire);
+    let tail = ATT_SRV_TAIL.load(Ordering::Relaxed);
+    if tail.wrapping_sub(head) >= ATT_SRV_CAP as u16 {
+        ATT_STRAY.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let idx = (tail as usize) & (ATT_SRV_CAP - 1);
+    let slot = &mut (*addr_of_mut!(ATT_SRV_Q))[idx];
+    slot.0[..pdu.len()].copy_from_slice(pdu);
+    slot.1 = pdu.len() as u8;
+    ATT_SRV_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+}
+
+/// One HCI ACL packet from the bulk-IN endpoint (xhci.rs, timer interrupt).
+pub fn acl_packet(pkt: &[u8]) {
+    ACL_RX_PKTS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: timer interrupt only; HOGP_MAP is written before HOGP_ACTIVE is published (Release/Acquire).
+    unsafe {
+        if CONN_HANDLE.load(Ordering::Acquire) == NO_HANDLE {
+            return;
+        }
+        let reasm = &mut *addr_of_mut!(REASM);
+        reasm.feed(pkt, &mut |cid, sdu| match cid {
+            bt_l2cap::CID_ATT => {
+                let Some(&op) = sdu.first() else {
+                    ATT_STRAY.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                if op == bt_gatt::ATT_HANDLE_VALUE_NTF {
+                    if let Ok(bt_gatt::AttPdu::Notification { handle, value }) = bt_gatt::parse_att(sdu) {
+                        if HOGP_ACTIVE.load(Ordering::Acquire) {
+                            let map = &*addr_of!(HOGP_MAP);
+                            if let Some(delta) = bt_gatt::decode_notification(map, handle, value) {
+                                HOGP_REPORTS.fetch_add(1, Ordering::Relaxed);
+                                if delta.wheel != 0 {
+                                    HOGP_WHEEL.fetch_add(delta.wheel.unsigned_abs() as u64, Ordering::Relaxed);
+                                    crate::uart::console_wheel(-delta.wheel);
+                                }
+                                let now = crate::timer::cycles();
+                                let hz = crate::timer::hz().max(1000);
+                                let ms = (now.wrapping_sub(BT_LAST_NS) / (hz / 1000).max(1)).clamp(1, 100) as u32;
+                                BT_LAST_NS = now;
+                                if ms == 100 {
+                                    BT_REM = (0, 0);
+                                }
+                                let (ax, ay, _) = crate::ps2::accelerate(delta.dx, delta.dy, ms, 16, &mut *addr_of_mut!(BT_REM));
+                                crate::xhci::pointer_input(delta.buttons, ax, ay);
+                            }
+                        }
+                    }
+                } else if bt_gatt::is_att_response(op) {
+                    if ATT_WAIT.load(Ordering::Acquire) && !ATT_REPLIED.load(Ordering::Relaxed) {
+                        let n = sdu.len().min(bt_l2cap::MAX_SDU);
+                        let r = &mut *addr_of_mut!(ATT_REPLY);
+                        r.0[..n].copy_from_slice(&sdu[..n]);
+                        r.1 = n;
+                        ATT_REPLIED.store(true, Ordering::Release);
+                    } else {
+                        ATT_STRAY.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    let mut rsp = [0u8; 8];
+                    if let Some(n) = bt_gatt::peer_att_reply(sdu, &mut rsp) {
+                        queue_att_srv_reply(&rsp[..n]);
+                    } else {
+                        ATT_STRAY.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            bt_l2cap::CID_LE_SIG => {
+                let mut rsp = [0u8; 16];
+                if let Some(n) = bt_l2cap::handle_le_sig(sdu, &mut rsp) {
+                    if !SIG_PENDING.load(Ordering::Acquire) {
+                        let slot = &mut *addr_of_mut!(SIG_BUF);
+                        slot.0[..n].copy_from_slice(&rsp[..n]);
+                        slot.1 = n;
+                        SIG_PENDING.store(true, Ordering::Release);
+                    }
+                }
+            }
+            bt_l2cap::CID_SMP => {
+                if bt_l2cap::handle_smp_slice1a(sdu).is_some() {
+                    SMP_REJECT_PENDING.store(true, Ordering::Release);
+                }
+            }
+            _ => {}
+        });
+    }
+}
+
+/// True while an L2CAP LE Signaling, SMP refusal, or peer ATT reply needs to be sent from mainline `service()`.
+pub fn has_pending() -> bool {
+    SIG_PENDING.load(Ordering::Acquire)
+        || SMP_REJECT_PENDING.load(Ordering::Acquire)
+        || ATT_SRV_HEAD.load(Ordering::Acquire) != ATT_SRV_TAIL.load(Ordering::Acquire)
+}
+
+/// True while an active BLE HOGP mouse is attached and dispatching pointer reports.
+pub fn hogp_active() -> bool {
+    HOGP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Non-blocking single-packet ACL transmit for `service()`: never waits, never calls `uart::getc()`.
+fn try_send_acl_nb(handle: u16, cid: u16, pdu: &[u8]) -> bool {
+    // SAFETY: INFO.acl.0 is written at start() before any connection can open.
+    let raw_mtu = unsafe { (*addr_of!(INFO)).acl.0 };
+    let acl_mtu = (raw_mtu as usize).clamp(27, 1021);
+    if 4 + pdu.len() > acl_mtu {
+        return false;
+    }
+    let mut pkt = [0u8; 4 + 4 + 32];
+    let Some(n) = bt_l2cap::encode_acl(handle, cid, pdu, &mut pkt) else {
+        return false;
+    };
+    if !crate::xhci::bt_acl_can_send() || !take_acl_credit() {
+        return false;
+    }
+    if !crate::xhci::bt_acl_send(&pkt[..n]) {
+        refund_acl_credit();
+        return false;
+    }
+    ACL_TX_PKTS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn service_inner() {
+    let handle = CONN_HANDLE.load(Ordering::Acquire);
+    if handle == NO_HANDLE {
+        SIG_PENDING.store(false, Ordering::Release);
+        SMP_REJECT_PENDING.store(false, Ordering::Release);
+        ATT_SRV_HEAD.store(ATT_SRV_TAIL.load(Ordering::Acquire), Ordering::Release);
+        return;
+    }
+    loop {
+        let head = ATT_SRV_HEAD.load(Ordering::Relaxed);
+        let tail = ATT_SRV_TAIL.load(Ordering::Acquire);
+        if head == tail {
+            break;
+        }
+        let idx = (head as usize) & (ATT_SRV_CAP - 1);
+        // SAFETY: only `service_inner()` advances ATT_SRV_HEAD (single consumer under IN_SERVICE).
+        let (buf, n) = unsafe { *addr_of!(ATT_SRV_Q[idx]) };
+        if !try_send_acl_nb(handle, bt_l2cap::CID_ATT, &buf[..n as usize]) {
+            break;
+        }
+        ATT_SRV_HEAD.store(head.wrapping_add(1), Ordering::Release);
+    }
+    if SIG_PENDING.load(Ordering::Acquire) {
+        // SAFETY: SIG_BUF is immutable while SIG_PENDING is true.
+        let (buf, n) = unsafe { *addr_of!(SIG_BUF) };
+        if try_send_acl_nb(handle, bt_l2cap::CID_LE_SIG, &buf[..n]) {
+            SIG_PENDING.store(false, Ordering::Release);
+        }
+    }
+    if SMP_REJECT_PENDING.swap(false, Ordering::AcqRel) {
+        let pdu = [bt_l2cap::SMP_PAIRING_FAILED, bt_l2cap::SMP_REASON_NOT_SUPPORTED];
+        if !try_send_acl_nb(handle, bt_l2cap::CID_SMP, &pdu) {
+            SMP_REJECT_PENDING.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Flush pending L2CAP Signaling / SMP rejections / peer ATT replies in mainline context (non-blocking, non-reentrant).
+pub fn service() {
+    if IN_SERVICE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    service_inner();
+    IN_SERVICE.store(false, Ordering::Release);
+}
+
 /// The controller went (unplugged): everything forgotten.
 pub fn gone() {
     SCANNING.store(false, Ordering::Relaxed);
     WAIT_OP.store(0, Ordering::Relaxed);
-    // SAFETY: the controller is gone, so no event packet arrives meanwhile.
+    CONN_WAIT.store(false, Ordering::Release);
+    CONN_DONE.store(false, Ordering::Release);
+    ATT_WAIT.store(false, Ordering::Release);
+    ATT_REPLIED.store(false, Ordering::Release);
+    HOGP_ACTIVE.store(false, Ordering::Release);
+    CONN_HANDLE.store(NO_HANDLE, Ordering::Release);
+    ACL_CREDITS.store(0, Ordering::Release);
+    ACL_MAX_CREDITS.store(0, Ordering::Release);
+    SIG_PENDING.store(false, Ordering::Release);
+    SMP_REJECT_PENDING.store(false, Ordering::Release);
+    ATT_SRV_HEAD.store(0, Ordering::Release);
+    ATT_SRV_TAIL.store(0, Ordering::Release);
+    DISCONN_DONE.store(true, Ordering::Release);
+    // SAFETY: the controller is gone (and xhci::service holds BUSY = true), so no event or ACL packet arrives meanwhile.
     unsafe {
         (*addr_of_mut!(ASM)).reset();
         (*addr_of_mut!(TABLE)).clear();
+        (*addr_of_mut!(REASM)).reset();
+        HOGP_MAP = HogpMap::EMPTY;
+        BT_REM = (0, 0);
         INFO.started = false;
+        INFO.acl = (0, 0);
         INFO.fw = "not started (type `bt`)";
         INFO.patched = None;
     }
@@ -280,6 +537,14 @@ fn start() -> bool {
             info.acl = (u16::from_le_bytes([r[0], r[1]]), u16::from_le_bytes([r[3], r[4]]));
         }
     }
+    if info.acl.0 == 0 || info.acl.1 == 0 {
+        if let Ok(n) = call(0x2002, &[], &mut r) {
+            if n >= 3 {
+                info.acl = (u16::from_le_bytes([r[0], r[1]]), r[2] as u16);
+            }
+        }
+    }
+    ACL_MAX_CREDITS.store(info.acl.1, Ordering::Release);
     let (vid, pid) = crate::xhci::bt_id();
     let intel = (vid == 0x8087 && INTEL_LEGACY.contains(&pid)) || (vid, pid) == TEST_ID;
     info.fw = "ROM (the controller's own)";
@@ -338,7 +603,7 @@ fn maker_name(m: u16) -> &'static str {
     }
 }
 
-/// `bt` (status), `bt scan [seconds] [active]`, `bt stats`.
+/// `bt` (status), `bt scan [seconds] [active]`, `bt connect <index|masked-prefix>`, `bt disconnect`, `bt stats`.
 pub fn command(arg: &str) {
     let mut words = arg.split_whitespace();
     match words.next() {
@@ -370,24 +635,447 @@ pub fn command(arg: &str) {
             if let Some(n) = i.patched {
                 crate::kprintln!("bt: patch file: {}", n);
             }
+            let h = CONN_HANDLE.load(Ordering::Acquire);
+            if h != NO_HANDLE {
+                // SAFETY: CONN_PEER_MASKED written only on connect in shell context.
+                let peer = unsafe { core::str::from_utf8(&*addr_of!(CONN_PEER_MASKED)).unwrap_or("?") };
+                crate::kprintln!(
+                    "bt: link handle {:#06x} to {}, HOGP {}",
+                    h, peer, if HOGP_ACTIVE.load(Ordering::Acquire) { "ready" } else { "idle" }
+                );
+            }
         }
         Some("scan") => scan(words),
+        Some("connect") => connect(words),
+        Some("disconnect") => disconnect(),
         Some("stats") => stats(),
-        _ => crate::kprintln!("bt: bt | bt scan [seconds, at most 30] [active] | bt stats"),
+        _ => crate::kprintln!("bt: bt | bt scan [seconds, at most 30] [active] | bt connect <index|masked-prefix> | bt disconnect | bt stats"),
     }
 }
 
 fn stats() {
-    // SAFETY: plain copies of counters the interrupt updates.
-    let (asm_ev, asm_drop, n, full, bad) = unsafe {
+    let flags: u64;
+    // SAFETY: save RFLAGS and mask interrupts on this core while reading ASM/TABLE/REASM so timer IRQ cannot alias them.
+    let (asm_ev, asm_drop, n, full, bad, l2_sdu, l2_drop) = unsafe {
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) flags);
         let a = &*addr_of!(ASM);
         let t = &*addr_of!(TABLE);
-        (a.events, a.dropped, t.n, t.full, t.bad)
+        let r = &*addr_of!(REASM);
+        let snap = (a.events, a.dropped, t.n, t.full, t.bad, r.sdus, r.dropped);
+        if flags & 0x200 != 0 {
+            crate::cpu::sti();
+        }
+        snap
     };
     crate::kprintln!(
         "bt stats: {} events, {} dropped (bad length {}), {} unasked answers; last scan: {} devices kept, {} not kept (table full), {} reports that did not fit",
         asm_ev, asm_drop, BAD.load(Ordering::Relaxed), STRAY.load(Ordering::Relaxed), n, full, bad
     );
+    let (px, py, pbtn, pclicks) = crate::xhci::pointer_state();
+    crate::kprintln!(
+        "bt acl: {} tx, {} rx packets, {} L2CAP SDUs ({} dropped, {} stray ATT), {}/{} credits; HOGP: {} reports, {} wheel notches, pointer at {},{}, buttons {:03b}, {} clicks",
+        ACL_TX_PKTS.load(Ordering::Relaxed),
+        ACL_RX_PKTS.load(Ordering::Relaxed),
+        l2_sdu,
+        l2_drop,
+        ATT_STRAY.load(Ordering::Relaxed),
+        ACL_CREDITS.load(Ordering::Acquire),
+        ACL_MAX_CREDITS.load(Ordering::Acquire),
+        HOGP_REPORTS.load(Ordering::Relaxed),
+        HOGP_WHEEL.load(Ordering::Relaxed),
+        px,
+        py,
+        pbtn,
+        pclicks
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WaitStop {
+    Timeout,
+    CtrlC,
+    Disconnected,
+}
+
+/// Wait up to `ms` milliseconds using `timer::cycles()` / `timer::hz()` and `cpu::wfi()`,
+/// checking Ctrl+C (`0x03`, when `allow_ctrlc`) and optionally active link loss.
+fn wait_cycles(ms: u64, check_link: bool, allow_ctrlc: bool, mut done: impl FnMut() -> bool) -> Result<(), WaitStop> {
+    let t0 = crate::timer::cycles();
+    let hz = crate::timer::hz();
+    let deadline = if hz > 0 { hz.saturating_mul(ms) / 1000 } else { 0 };
+    let mut spins = 0u64;
+    loop {
+        service();
+        if done() {
+            return Ok(());
+        }
+        if check_link && CONN_HANDLE.load(Ordering::Acquire) == NO_HANDLE {
+            return Err(WaitStop::Disconnected);
+        }
+        if allow_ctrlc && crate::uart::getc() == Some(0x03) {
+            return Err(WaitStop::CtrlC);
+        }
+        if deadline > 0 {
+            if crate::timer::cycles().wrapping_sub(t0) >= deadline {
+                return Err(WaitStop::Timeout);
+            }
+        } else {
+            spins += 1;
+            if spins > ms.saturating_mul(10_000) {
+                return Err(WaitStop::Timeout);
+            }
+        }
+        crate::cpu::wfi();
+    }
+}
+
+fn take_acl_credit() -> bool {
+    ACL_CREDITS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| if c > 0 { Some(c - 1) } else { None })
+        .is_ok()
+}
+
+fn refund_acl_credit() {
+    if CONN_HANDLE.load(Ordering::Acquire) == NO_HANDLE {
+        return;
+    }
+    let max_c = ACL_MAX_CREDITS.load(Ordering::Acquire);
+    let _ = ACL_CREDITS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_add(1).min(max_c))
+    });
+}
+
+fn send_acl(handle: u16, cid: u16, pdu: &[u8]) -> Result<(), &'static str> {
+    // SAFETY: shell context; INFO.acl.0 is set at start().
+    let acl_mtu = unsafe { (*addr_of!(INFO)).acl.0 as usize }.clamp(27, 1021);
+    let mut err: Option<&'static str> = None;
+    let ok = bt_l2cap::fragment_acl(handle, cid, pdu, acl_mtu, |pkt| {
+        match wait_cycles(2000, true, true, || crate::xhci::bt_acl_can_send() && take_acl_credit()) {
+            Ok(()) => {
+                if !crate::xhci::bt_acl_send(pkt) {
+                    refund_acl_credit();
+                    err = Some("the controller refused the ACL packet");
+                    false
+                } else {
+                    ACL_TX_PKTS.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+            }
+            Err(WaitStop::Disconnected) => {
+                err = Some("the peer disconnected");
+                false
+            }
+            Err(WaitStop::CtrlC) => {
+                err = Some("cancelled");
+                false
+            }
+            Err(WaitStop::Timeout) => {
+                err = Some("timed out waiting for controller ACL buffer credits");
+                false
+            }
+        }
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(err.unwrap_or("ACL send failed"))
+    }
+}
+
+fn disconnect_handle(handle: u16) {
+    HOGP_ACTIVE.store(false, Ordering::Release);
+    if handle == NO_HANDLE {
+        return;
+    }
+    DISCONN_DONE.store(false, Ordering::Release);
+    let mut r = [0u8; btparse::EVENT_MAX];
+    let mut p = [0u8; 3];
+    p[0..2].copy_from_slice(&handle.to_le_bytes());
+    p[2] = 0x13; // Remote User Terminated Connection
+    if call(0x0406, &p, &mut r).is_ok() {
+        let _ = wait_cycles(2000, false, false, || DISCONN_DONE.load(Ordering::Acquire));
+    }
+    CONN_HANDLE.store(NO_HANDLE, Ordering::Release);
+    ACL_CREDITS.store(0, Ordering::Release);
+    SIG_PENDING.store(false, Ordering::Release);
+    SMP_REJECT_PENDING.store(false, Ordering::Release);
+    // SAFETY: disconnected; timer IRQ no longer routes ACL for this handle.
+    unsafe {
+        (*addr_of_mut!(REASM)).reset();
+        HOGP_MAP = HogpMap::EMPTY;
+    }
+}
+
+fn disconnect() {
+    let h = CONN_HANDLE.load(Ordering::Acquire);
+    if h == NO_HANDLE {
+        crate::kprintln!("bt disconnect: not connected");
+        return;
+    }
+    disconnect_handle(h);
+    crate::kprintln!("bt: disconnected");
+}
+
+fn eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
+}
+
+fn print_scan_choices(t: &Table) {
+    for (idx, d) in t.dev[..t.n].iter().enumerate() {
+        if d.kind == 0 {
+            continue;
+        }
+        let mut m = [0u8; 17];
+        btparse::masked(&d.addr, &mut m);
+        crate::kprintln!(
+            "  [{}] {}  {}  appearance {:#08x}",
+            idx,
+            core::str::from_utf8(&m).unwrap_or("?"),
+            if d.kind == 1 { "LE public" } else { "LE random" },
+            d.class
+        );
+    }
+}
+
+fn connect<'a>(mut words: impl Iterator<Item = &'a str>) {
+    if !start() {
+        return;
+    }
+    if !crate::xhci::bt_acl_ready() {
+        crate::kprintln!("bt connect: controller has no bulk ACL endpoints");
+        return;
+    }
+    if CONN_HANDLE.load(Ordering::Acquire) != NO_HANDLE {
+        crate::kprintln!("bt connect: already connected (type `bt disconnect` first)");
+        return;
+    }
+    // SAFETY: SCANNING is off in shell context, so TABLE is quiescent.
+    let t = unsafe { &*addr_of!(TABLE) };
+    let Some(target) = words.next() else {
+        crate::kprintln!("bt connect: usage: bt connect <index|masked-prefix>");
+        print_scan_choices(t);
+        return;
+    };
+    if t.n == 0 {
+        crate::kprintln!("bt connect: scan table is empty (run `bt scan` first)");
+        return;
+    }
+    let chosen = if let Ok(idx) = target.parse::<usize>() {
+        if idx >= t.n {
+            crate::kprintln!("bt connect: index {} out of range (0..{})", idx, t.n);
+            return;
+        }
+        if t.dev[idx].kind == 0 {
+            crate::kprintln!("bt connect: device [{}] is classic BR/EDR; only BLE devices are supported", idx);
+            return;
+        }
+        t.dev[idx]
+    } else {
+        let tb = target.as_bytes();
+        let clean = tb.strip_suffix(b":--:--:--").unwrap_or(tb);
+        if clean.len() < 2 || clean.len() > 8 || !clean.iter().all(|&c| c.is_ascii_hexdigit() || c == b':') {
+            crate::kprintln!("bt connect: invalid masked prefix `{}`; pick an index or maker prefix (e.g. c0:b0:a0)", target);
+            return;
+        }
+        let mut matches = [0usize; btparse::TABLE_MAX];
+        let mut nmatch = 0usize;
+        for (idx, d) in t.dev[..t.n].iter().enumerate() {
+            if d.kind == 0 {
+                continue;
+            }
+            let mut m = [0u8; 17];
+            btparse::masked(&d.addr, &mut m);
+            if m.len() >= clean.len() && eq_ascii_ignore_case(&m[..clean.len()], clean) {
+                matches[nmatch] = idx;
+                nmatch += 1;
+            }
+        }
+        if nmatch == 0 {
+            crate::kprintln!("bt connect: no scanned LE device matches `{}`", target);
+            return;
+        }
+        if nmatch > 1 {
+            crate::kprintln!("bt connect: ambiguous prefix ({} scanned devices match); pick the scan index:", nmatch);
+            for &idx in &matches[..nmatch] {
+                let d = &t.dev[idx];
+                let mut m = [0u8; 17];
+                btparse::masked(&d.addr, &mut m);
+                crate::kprintln!(
+                    "  [{}] {}  {}  appearance {:#08x}",
+                    idx,
+                    core::str::from_utf8(&m).unwrap_or("?"),
+                    if d.kind == 1 { "LE public" } else { "LE random" },
+                    d.class
+                );
+            }
+            return;
+        }
+        t.dev[matches[0]]
+    };
+
+    let mut masked_peer = [0u8; 17];
+    btparse::masked(&chosen.addr, &mut masked_peer);
+    let masked_str = core::str::from_utf8(&masked_peer).unwrap_or("?");
+    let max_credits = ACL_MAX_CREDITS.load(Ordering::Acquire);
+    if max_credits == 0 {
+        crate::kprintln!("bt connect: controller reported 0 ACL buffer credits");
+        return;
+    }
+
+    let mut params = [0u8; 25];
+    params[0..2].copy_from_slice(&0x0060u16.to_le_bytes()); // LE_Scan_Interval (60 ms)
+    params[2..4].copy_from_slice(&0x0030u16.to_le_bytes()); // LE_Scan_Window (30 ms)
+    params[4] = 0x00; // Initiator_Filter_Policy
+    params[5] = if chosen.kind == 1 { 0x00 } else { 0x01 };
+    params[6..12].copy_from_slice(&chosen.addr);
+    params[12] = 0x00; // Own_Address_Type = Public
+    params[13..15].copy_from_slice(&0x0006u16.to_le_bytes()); // Conn_Interval_Min (7.5 ms)
+    params[15..17].copy_from_slice(&0x000Cu16.to_le_bytes()); // Conn_Interval_Max (15 ms)
+    params[17..19].copy_from_slice(&0x0000u16.to_le_bytes()); // Max_Latency
+    params[19..21].copy_from_slice(&0x00C8u16.to_le_bytes()); // Supervision_Timeout (2.0 s)
+
+    CONN_DONE.store(false, Ordering::Relaxed);
+    CONN_WAIT.store(true, Ordering::Release);
+    let mut r = [0u8; btparse::EVENT_MAX];
+    if let Err(why) = call(0x200D, &params, &mut r) {
+        CONN_WAIT.store(false, Ordering::Release);
+        crate::kprintln!("bt connect: LE Create Connection failed: {}", why);
+        return;
+    }
+    match wait_cycles(5000, false, true, || CONN_DONE.load(Ordering::Acquire)) {
+        Ok(()) => {}
+        Err(stop) => {
+            crate::kprintln!(
+                "bt connect: {} (cancelling 0x200e)",
+                if stop == WaitStop::CtrlC { "cancelled" } else { "timed out in 5 s" }
+            );
+            let _ = cmd(0x200E, &[], &mut r);
+            let _ = wait_cycles(2000, false, false, || CONN_DONE.load(Ordering::Acquire));
+            CONN_WAIT.store(false, Ordering::Release);
+            // SAFETY: CONN_DONE (if set) wrote CONN_RES before Release.
+            let (st, h, _, _) = unsafe { *addr_of!(CONN_RES) };
+            if CONN_DONE.load(Ordering::Acquire) && st == 0 && h <= 0x0EFF {
+                disconnect_handle(h);
+            }
+            return;
+        }
+    }
+    CONN_WAIT.store(false, Ordering::Release);
+    // SAFETY: CONN_DONE (Acquire) guarantees IRQ finished writing CONN_RES.
+    let (status, handle, _, _) = unsafe { *addr_of!(CONN_RES) };
+    if status != 0 || handle > 0x0EFF {
+        crate::kprintln!("bt connect: controller refused connection (status {:#04x})", status);
+        return;
+    }
+    // SAFETY: shell context while connected.
+    unsafe {
+        *addr_of_mut!(CONN_PEER_MASKED) = masked_peer;
+    }
+    // SAFETY: INFO.acl read after start().
+    let acl_sz = unsafe { (*addr_of!(INFO)).acl.0 };
+    crate::kprintln!(
+        "bt: LE connected to {} (handle {:#06x}, ACL {} bytes x {} credits)",
+        masked_str, handle, acl_sz, max_credits
+    );
+
+    let mut client = HogpClient::new();
+    let mut tx_buf = [0u8; 32];
+    let mut act = client.start(&mut tx_buf);
+    let mut map_published = false;
+    loop {
+        match act {
+            bt_gatt::Action::SendReq(n) => {
+                if !map_published && client.ready_for_notifications() {
+                    if let Some(m) = client.hogp_map() {
+                        // SAFETY: HOGP_ACTIVE is false until Release store below.
+                        unsafe {
+                            *addr_of_mut!(HOGP_MAP) = m;
+                            BT_LAST_NS = crate::timer::cycles();
+                            BT_REM = (0, 0);
+                        }
+                        HOGP_ACTIVE.store(true, Ordering::Release);
+                        map_published = true;
+                    }
+                }
+                ATT_REPLIED.store(false, Ordering::Relaxed);
+                ATT_WAIT.store(true, Ordering::Release);
+                if let Err(why) = send_acl(handle, bt_l2cap::CID_ATT, &tx_buf[..n]) {
+                    ATT_WAIT.store(false, Ordering::Release);
+                    crate::kprintln!("bt: GATT request failed: {}", why);
+                    disconnect_handle(handle);
+                    return;
+                }
+                match wait_cycles(5000, true, true, || ATT_REPLIED.load(Ordering::Acquire)) {
+                    Ok(()) => {
+                        ATT_WAIT.store(false, Ordering::Release);
+                        // SAFETY: ATT_REPLIED (Acquire) guarantees IRQ finished writing ATT_REPLY.
+                        let (buf, len) = unsafe { (&(*addr_of!(ATT_REPLY)).0, (*addr_of!(ATT_REPLY)).1) };
+                        act = client.on_att(&buf[..len], &mut tx_buf);
+                    }
+                    Err(stop) => {
+                        ATT_WAIT.store(false, Ordering::Release);
+                        let why = match stop {
+                            WaitStop::CtrlC => "cancelled",
+                            WaitStop::Disconnected => "peer disconnected",
+                            WaitStop::Timeout => "ATT request timed out in 5 s",
+                        };
+                        crate::kprintln!("bt: GATT aborted: {}", why);
+                        disconnect_handle(handle);
+                        return;
+                    }
+                }
+            }
+            bt_gatt::Action::SendCmd(n) => {
+                if !map_published && client.ready_for_notifications() {
+                    if let Some(m) = client.hogp_map() {
+                        // SAFETY: HOGP_ACTIVE is false until Release store below.
+                        unsafe {
+                            *addr_of_mut!(HOGP_MAP) = m;
+                            BT_LAST_NS = crate::timer::cycles();
+                            BT_REM = (0, 0);
+                        }
+                        HOGP_ACTIVE.store(true, Ordering::Release);
+                        map_published = true;
+                    }
+                }
+                if let Err(why) = send_acl(handle, bt_l2cap::CID_ATT, &tx_buf[..n]) {
+                    crate::kprintln!("bt: GATT command failed: {}", why);
+                    disconnect_handle(handle);
+                    return;
+                }
+                act = client.advance(&mut tx_buf);
+            }
+            bt_gatt::Action::Ready => {
+                if !map_published {
+                    if let Some(m) = client.hogp_map() {
+                        // SAFETY: HOGP_ACTIVE is false until Release store below.
+                        unsafe {
+                            *addr_of_mut!(HOGP_MAP) = m;
+                            BT_LAST_NS = crate::timer::cycles();
+                            BT_REM = (0, 0);
+                        }
+                        HOGP_ACTIVE.store(true, Ordering::Release);
+                    }
+                }
+                if let Some(rel) = client.rel() {
+                    crate::kprintln!(
+                        "bt: HOGP mouse ready (report id {}, {} buttons, x {} bits, y {} bits{})",
+                        rel.id,
+                        rel.nbtn,
+                        rel.x.size,
+                        rel.y.size,
+                        if rel.wheel.size > 0 { ", wheel" } else { "" }
+                    );
+                }
+                return;
+            }
+            bt_gatt::Action::Failed(msg) => {
+                crate::kprintln!("bt: {}", msg);
+                disconnect_handle(handle);
+                return;
+            }
+        }
+    }
 }
 
 /// Names to the serial line too only under the test rig.

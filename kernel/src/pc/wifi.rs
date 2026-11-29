@@ -87,15 +87,17 @@ pub fn show() {
     } else {
         crate::kprintln!("wifi: USB devices AfriSovera does not use: {}", n);
         for &(v, p, dc, ic) in &list[..n] {
-            match stick(v, p) {
-                Some((name, fam)) => {
-                    sticks += 1;
-                    crate::kprintln!("  usb {:04x}:{:04x} Wi-Fi stick: {}; {}", v, p, name, ufam_line(fam));
-                }
-                None => crate::kprintln!(
+            let cl = if dc != 0 { dc } else { ic };
+            if let Some((name, fam)) = stick(v, p) {
+                sticks += 1;
+                crate::kprintln!("  usb {:04x}:{:04x} Wi-Fi stick: {}; {}", v, p, name, ufam_line(fam));
+            } else if let Some(name) = crate::hwdb::biometric_gated(v, p, cl) {
+                crate::kprintln!("  usb {:04x}:{:04x} {}: off (biometric hardware, not a Wi-Fi stick)", v, p, name);
+            } else {
+                crate::kprintln!(
                     "  usb {:04x}:{:04x} (class {:02x}/{:02x}) not a Wi-Fi stick in AfriSovera's list; tell us this id if it is one",
                     v, p, dc, ic
-                ),
+                );
             }
         }
     }
@@ -181,9 +183,15 @@ pub fn lookup(arg: &str) {
         return;
     };
     if form == Some(true) {
-        match stick(v, d) {
-            Some((name, fam)) => crate::kprintln!("wifi: usb {:04x}:{:04x} is {} (USB Wi-Fi stick); {}", v, d, name, ufam_line(fam)),
-            None => crate::kprintln!("wifi: usb {:04x}:{:04x} is not in AfriSovera's list of USB Wi-Fi sticks; tell us this id", v, d),
+        if let Some((name, fam)) = stick(v, d) {
+            crate::kprintln!("wifi: usb {:04x}:{:04x} is {} (USB Wi-Fi stick); {}", v, d, name, ufam_line(fam));
+        } else if let Some(name) = crate::hwdb::biometric_gated(v, d, 0) {
+            crate::kprintln!(
+                "wifi: usb {:04x}:{:04x} is {} (biometric hardware, off: requires open spec and security review; not a Wi-Fi stick)",
+                v, d, name
+            );
+        } else {
+            crate::kprintln!("wifi: usb {:04x}:{:04x} is not in AfriSovera's list of USB Wi-Fi sticks; tell us this id", v, d);
         }
         return;
     }
@@ -194,6 +202,12 @@ pub fn lookup(arg: &str) {
         crate::kprintln!("wifi: {:04x}:{:04x} is {}, a wired Ethernet chip AfriSovera drives (a network cable works)", v, d, n);
     } else if let Some((name, fam)) = usb_stick {
         crate::kprintln!("wifi: usb {:04x}:{:04x} is {} (USB Wi-Fi stick); {}", v, d, name, ufam_line(fam));
+    } else if form.is_none() && crate::hwdb::biometric_gated(v, d, 0).is_some() {
+        let name = crate::hwdb::biometric_gated(v, d, 0).unwrap_or("biometric sensor");
+        crate::kprintln!(
+            "wifi: usb {:04x}:{:04x} is {} (biometric hardware, off: requires open spec and security review; not a Wi-Fi stick)",
+            v, d, name
+        );
     } else {
         crate::kprintln!("wifi: {:04x}:{:04x} is not in AfriSovera's list of network chips; tell us this id", v, d);
     }

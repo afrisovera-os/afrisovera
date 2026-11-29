@@ -4,7 +4,8 @@
 firmware/MANIFEST lists every firmware file AfriSovera may send to a device: name, size, sha256, licence file,
 vendor, version and where it comes from. The binaries are not kept in git: `fetch` makes the folder that goes into
 \\EFI\\afrisovera\\firmware\\ on the boot stick, downloading each file from its pinned source (or making it, for
-AfriSovera's own test file) and stopping on any wrong size or hash.
+AfriSovera's own test file) and stopping on any wrong size or hash. A linux-firmware file whose pinned address gives
+no file is fetched from the same commit in linux-firmware's GitLab repository, under the same checks.
 
     fwtool.py check              # every row has its licence text; fwdb.rs matches the MANIFEST; generated files hash right
     fwtool.py gen fwtest OUT     # write AfriSovera's own test file
@@ -126,6 +127,40 @@ def check():
     return bad == 0
 
 
+# The client name every download sends. git.kernel.org answers 403 to Python's default ("Python-urllib/3.x"), which
+# stopped the HP stick build on 22 Nov 2026; a plain, honest name of this tool is accepted.
+AGENT = "AfriSovera-fwtool/1"
+KERNEL_ORG = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/"
+GITLAB = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/"
+PINNED = re.compile(re.escape(KERNEL_ORG) + r"([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)\?id=([0-9a-f]{40})")
+
+
+def sources(src):
+    """The addresses a pinned file is fetched from, in order: its MANIFEST address, then, for a linux-firmware file,
+    the same commit and path in linux-firmware's GitLab repository. A second address cannot change what is
+    accepted: fetch checks the same size and sha256 whichever one answers."""
+    m = PINNED.fullmatch(src)
+    if not m or any(part in (".", "..") for part in m.group(1).split("/")):
+        return [src]
+    return [src, GITLAB + m.group(2) + "/" + m.group(1)]
+
+
+def download(name, src, size):
+    """The first answer from sources(src), at most size + 1 bytes (fetch checks it). A failed request (refused,
+    not found, no network) moves on to the next address; when none answers, the build stops."""
+    for url in sources(src):
+        host = url.split("/")[2]
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=60) as u:
+                b = u.read(size + 1)
+        except OSError as e:  # urllib's HTTPError and URLError, a timeout, a reset
+            print(f"fwtool: {name}: {host} gave no file ({e})")
+            continue
+        print(f"fwtool: {name}: fetched from {host}")
+        return b
+    sys.exit(f"fwtool: {name}: no source gave the file; the build stops")
+
+
 def fetch(dest, cache=None, real=False):
     os.makedirs(dest, exist_ok=True)
     for r in rows():
@@ -138,8 +173,8 @@ def fetch(dest, cache=None, real=False):
             if cached and os.path.isfile(cached):
                 b = open(cached, "rb").read()
             else:
-                with urllib.request.urlopen(r["source"], timeout=60) as u:
-                    b = u.read(r["size"] + 1)
+                b = download(r["name"], r["source"], r["size"])
+        # unchanged by the fallback: a file with the wrong size or sha256, from any address, stops the build
         if len(b) != r["size"] or hashlib.sha256(b).hexdigest() != r["sha256"]:
             sys.exit(f"fwtool: {r['name']}: wrong size or sha256 from {r['source']}; the build stops")
         if cache and r["source"] not in GENERATED:

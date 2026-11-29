@@ -12,6 +12,17 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
+// The PC kernel saves no SIMD state, so software-only mesh backends are mandatory on UEFI (ADR 0007, SC-1).
+#[cfg(all(
+    target_os = "uefi",
+    not(all(
+        poly1305_force_soft,
+        chacha20_force_soft,
+        curve25519_dalek_backend = "serial"
+    ))
+))]
+compile_error!("mesh crates for UEFI require poly1305_force_soft, chacha20_force_soft, and curve25519_dalek_backend=\"serial\" in .cargo/config.toml");
+
 use alloc::vec;
 use alloc::vec::Vec;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};

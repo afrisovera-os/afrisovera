@@ -193,7 +193,7 @@ fn show(rd: &mut dyn FnMut(u64, &mut [u8; 512]) -> bool, cap512: u64, bs: u64, w
         }
         return None;
     }
-    if &s[..8] == b"AFRIVFS1" {
+    if crate::vfs::is_ours(&s) {
         crate::kprintln!("  AfriSovera's own files (AFRIVFS1, whole disk)");
         if want > 0 {
             crate::kprintln!("  plan: already AfriSovera's; nothing to do");
@@ -595,7 +595,7 @@ fn table_runs(dk: Disk, cap512: u64, bs: u64) -> Result<([(u64, u64); 5], usize,
     if s.iter().all(|&b| b == 0) {
         return Err("blank, no partition table to back up");
     }
-    if &s[..8] == b"AFRIVFS1" {
+    if crate::vfs::is_ours(&s) {
         return Err("AfriSovera's own files, no partition table to back up");
     }
     if s[510] != 0x55 || s[511] != 0xAA {
@@ -1117,7 +1117,7 @@ pub fn restore(which: &str, given: Option<&str>) {
         crate::kprintln!("tablerestore: a read FAILED; nothing written");
         return;
     }
-    if &s[..8] == b"AFRIVFS1" {
+    if crate::vfs::is_ours(&s) {
         crate::kprintln!("tablerestore: {} now holds AfriSovera's own files (claimdisk), and the old table would break them; nothing written", name);
         return;
     }
@@ -1332,7 +1332,7 @@ pub fn format(which: &str, given: Option<&str>) {
             }
             return;
         }
-        Disk::Sata(_) | Disk::Emmc | Disk::Ide(_) if nv || sa.is_some() || id.is_some() || em || crate::sdhci::present() || crate::virtio_core::blk_present() => {
+        Disk::Sata(_) | Disk::Emmc | Disk::Ide(_) if nv || sa.is_some() || id.is_some() || em || crate::sdhci::present() || crate::rtsx::present() || crate::virtio_core::blk_present() => {
             // only one internal disk holds the files; formatting a second would be a disk nobody reads
             crate::kprintln!("formatpart: the shell's files are already kept on another internal disk; nothing written");
             return;
@@ -1623,6 +1623,10 @@ fn write_esp(w: &mut BlockWriter, start: u64, len: u64, bs: u64, file: &[u8]) ->
 /// `installdisk <nvme|sataN> [yes <code>]` (see above).
 pub fn install_disk(which: &str, given: Option<&str>) {
     let (ds, nd) = disks();
+    if which == "sd" {
+        crate::kprintln!("installdisk: REFUSED: SD cards are removable media and cannot be used for installdisk; nothing written");
+        return;
+    }
     if which == "sata" {
         crate::kprintln!("installdisk: say which SATA port, e.g. installdisk sata2 (see lsparts); nothing written");
         return;
@@ -1645,7 +1649,7 @@ pub fn install_disk(which: &str, given: Option<&str>) {
         Disk::Nvme => nv || crate::virtio_core::blk_present(),
         Disk::Sata(_) => nv || sa.is_some() || crate::virtio_core::blk_present(),
         // an SD card or the eMMC itself holding the files: one disk is read for them
-        Disk::Emmc => nv || sa.is_some() || crate::sdhci::present() || crate::virtio_core::blk_present(),
+        Disk::Emmc => nv || sa.is_some() || crate::sdhci::present() || crate::rtsx::present() || crate::virtio_core::blk_present(),
         // an IDE-mode disk comes after SATA in disk.rs, before a USB stick or an SD card
         Disk::Ide(_) => nv || sa.is_some() || crate::ide::present() || crate::virtio_core::blk_present(),
     };

@@ -21,12 +21,16 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
 pub mod check;
+mod maps;
+use maps::{BlkMap, NumMap, PairBlkMap, PairNumMap, U64Set};
+#[cfg(feature = "harness")]
 pub mod fuzzing;
+#[cfg(feature = "harness")]
 pub mod ramdisk;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -493,6 +497,10 @@ impl Root {
             || root.map_height > 2
             || root.map_height != map_height_for(area_blocks)
             || root.gen == 0
+            // a generation that cannot be incremented, or more inodes in use than numbers handed out, is damage: the
+            // next commit or create would overflow (found by the afrifs_image campaign, 15 Nov 2026)
+            || root.gen == u64::MAX
+            || root.inodes >= root.next_ino
             || root.next_ino < 2
             || root.next_ino > MAX_INODE
             || root.used > area_blocks
@@ -572,20 +580,22 @@ pub struct Fs<D: Disk> {
     /// answers Io until the volume is mounted again.
     poisoned: bool,
     // the open transaction
-    inode_dirty: BTreeMap<u64, Blk>,
-    data_dirty: BTreeMap<(u64, u64), Blk>,
-    early: BTreeMap<(u64, u64), u64>,
-    cut: BTreeMap<u64, u64>,
-    touched: BTreeSet<u64>,
+    // Every map and set below is one BTree type, keyed (u64, u64) (see maps.rs): the kernel carries one copy of
+    // alloc's BTree code, not seven (the performance engineer's V3 trim, 22 Nov 2026).
+    inode_dirty: BlkMap,
+    data_dirty: PairBlkMap,
+    early: PairNumMap,
+    cut: NumMap,
+    touched: U64Set,
     doomed: Vec<[Ptr; 11]>,
-    allocated: BTreeSet<u64>,
-    freed: BTreeSet<u64>,
+    allocated: U64Set,
+    freed: U64Set,
     pool: Vec<u64>,
     use_pool: bool,
     alloc_hint: u64,
     // committed state in RAM
-    map_cache: BTreeMap<u64, Blk>,
-    cache: BTreeMap<u64, Blk>,
+    map_cache: BlkMap,
+    cache: BlkMap,
     cache_order: VecDeque<u64>,
     /// The time stamped on changes (ns since 1970 UTC). The caller keeps it current.
     pub now_ns: u64,
@@ -770,19 +780,19 @@ impl<D: Disk> Fs<D> {
             next_ino: root.next_ino,
             read_only: label.ro_compat != 0,
             poisoned: false,
-            inode_dirty: BTreeMap::new(),
-            data_dirty: BTreeMap::new(),
-            early: BTreeMap::new(),
-            cut: BTreeMap::new(),
-            touched: BTreeSet::new(),
+            inode_dirty: BlkMap::new(),
+            data_dirty: PairBlkMap::new(),
+            early: PairNumMap::new(),
+            cut: NumMap::new(),
+            touched: U64Set::new(),
             doomed: Vec::new(),
-            allocated: BTreeSet::new(),
-            freed: BTreeSet::new(),
+            allocated: U64Set::new(),
+            freed: U64Set::new(),
             pool: Vec::new(),
             use_pool: false,
             alloc_hint: 2,
-            map_cache: BTreeMap::new(),
-            cache: BTreeMap::new(),
+            map_cache: BlkMap::new(),
+            cache: BlkMap::new(),
             cache_order: VecDeque::new(),
             now_ns: root.time,
             dirty_cap: DEFAULT_DIRTY_CAP,
@@ -814,6 +824,14 @@ impl<D: Disk> Fs<D> {
     }
     pub fn generation(&self) -> u64 {
         self.root.gen
+    }
+    /// From now on every change is refused with ReadOnly before anything is written (a U4 trial boot).
+    pub fn set_read_only(&mut self) {
+        self.read_only = true;
+    }
+    /// True when every change is refused (a U4 trial boot, or a volume mounted read-only).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     // --- block reads ----------------------------------------------------------------------------------------
@@ -991,7 +1009,7 @@ impl<D: Disk> Fs<D> {
     }
 
     /// Blocks a commit may need beyond the data (pointer blocks, inode blocks, bitmap blocks): a safe estimate.
-    fn meta_slack(&self) -> u64 {
+    pub fn meta_slack(&self) -> u64 {
         let files = self.touched.len() as u64;
         let data = self.data_dirty.len() as u64 + self.early.len() as u64;
         64 + 8 * files + 2 * self.inode_dirty.len() as u64 + 4 * (data / 256 + 1) + 2 * (data / BITS_PER_LEAF + 1)
@@ -1067,6 +1085,60 @@ impl<D: Disk> Fs<D> {
         }
     }
 
+    /// Reads file block `b` of inode `n` into `scratch` (`BLOCK` bytes) without inserting committed data blocks
+    /// into `self.cache`. Consults `data_dirty`, `early`, `cut`, and already-cached blocks so read-after-write
+    /// consistency always holds, while pointer blocks in `tree_get` remain cached.
+    fn fblock_uncached(&mut self, n: &Inode, b: u64, scratch: &mut [u8]) -> Result<()> {
+        if let Some(d) = self.data_dirty.get(&(n.ino, b)) {
+            scratch.copy_from_slice(d);
+            return Ok(());
+        }
+        if let Some(&e) = self.early.get(&(n.ino, b)) {
+            if !self.dev.read(AREA_START + e * SPB, scratch) {
+                return Err(Error::Io);
+            }
+            return Ok(());
+        }
+        if let Some(&c) = self.cut.get(&n.ino) {
+            if b >= c {
+                scratch.fill(0);
+                return Ok(());
+            }
+        }
+        let (slot, h, idx) = file_slot(b);
+        let p = if h == 0 {
+            let p = n.ptrs[slot];
+            if p.is_null() { None } else { Some(p) }
+        } else {
+            self.tree_get(n.ptrs[slot], h, idx)?
+        };
+        match p {
+            None => {
+                scratch.fill(0);
+                Ok(())
+            }
+            Some(p) => {
+                if p.blk < 2 || p.blk >= self.label.area_blocks {
+                    return Err(Error::Damaged);
+                }
+                if let Some(cached) = self.cache.get(&p.blk) {
+                    if crc32c(cached) == p.crc {
+                        scratch.copy_from_slice(cached);
+                        return Ok(());
+                    }
+                    return Err(Error::Damaged);
+                }
+                if !self.dev.read(AREA_START + p.blk * SPB, scratch) {
+                    return Err(Error::Io);
+                }
+                if crc32c(scratch) != p.crc {
+                    return Err(Error::Damaged);
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn set_dirty(&mut self, ino: u64, b: u64, data: Blk) -> Result<()> {
         self.data_dirty.insert((ino, b), data);
         self.touched.insert(ino);
@@ -1136,6 +1208,32 @@ impl<D: Disk> Fs<D> {
             let take = (BLOCK - within).min(len - done);
             let blk = self.fblock(&n, b)?;
             buf[done..done + take].copy_from_slice(&blk[within..within + take]);
+            done += take;
+        }
+        Ok(len)
+    }
+
+    /// Streams bytes from `ino` at `off` into `out` using a single 4 KiB heap scratch block without inserting
+    /// committed data blocks into `Fs::cache`. Keeps `data_dirty`, `early`, and resident `cache` coherent.
+    pub fn read_at_uncached(&mut self, ino: u64, off: u64, out: &mut [u8]) -> Result<usize> {
+        self.live()?;
+        let n = self.inode(ino)?;
+        if n.kind == KIND_FOLDER {
+            return Err(Error::IsFolder);
+        }
+        if off >= n.size || out.is_empty() {
+            return Ok(0);
+        }
+        let len = (out.len() as u64).min(n.size - off) as usize;
+        let mut scratch = zero_block();
+        let mut done = 0usize;
+        while done < len {
+            let pos = off + done as u64;
+            let b = pos / BLOCK as u64;
+            let within = (pos % BLOCK as u64) as usize;
+            let take = (BLOCK - within).min(len - done);
+            self.fblock_uncached(&n, b, &mut scratch)?;
+            out[done..done + take].copy_from_slice(&scratch[within..within + take]);
             done += take;
         }
         Ok(len)
@@ -1653,7 +1751,9 @@ impl<D: Disk> Fs<D> {
             Err(Error::BadHandle) => return Ok(()), // removed in this transaction
             Err(e) => return Err(e),
         };
-        let mut changes: BTreeMap<u64, Option<Ptr>> = BTreeMap::new();
+        // this inode's changed block indices: pushed once each, sorted below, then only looked up (a sorted Vec costs
+        // far less code than another BTree type; n = this inode's dirty and early blocks in the transaction)
+        let mut changes: Vec<(u64, Option<Ptr>)> = Vec::new();
         let dirty: Vec<u64> = self.data_dirty.range((ino, 0)..=(ino, u64::MAX)).map(|(k, _)| k.1).collect();
         for b in dirty {
             let data = self.data_dirty.remove(&(ino, b)).ok_or(Error::Io)?;
@@ -1666,21 +1766,22 @@ impl<D: Disk> Fs<D> {
                 }
                 None => self.put_new(&data, gen)?,
             };
-            changes.insert(b, Some(p));
+            changes.push((b, Some(p)));
         }
         let early: Vec<((u64, u64), u64)> = self.early.range((ino, 0)..=(ino, u64::MAX)).map(|(k, v)| (*k, *v)).collect();
         for ((_, b), blk) in early {
             self.early.remove(&(ino, b));
             let data = self.read_raw(blk)?;
-            changes.insert(b, Some(Ptr::to(blk, &data, gen)));
+            changes.push((b, Some(Ptr::to(blk, &data, gen))));
         }
+        changes.sort_unstable_by_key(|c| c.0); // keys are unique: data_dirty's loop removed each from early
         let cut = self.cut.remove(&ino).unwrap_or(u64::MAX);
         // the direct pointers
         for s in 0..DIRECT {
-            let new = match changes.get(&s) {
-                Some(c) => c.unwrap_or(Ptr::NULL),
-                None if s >= cut => Ptr::NULL,
-                None => continue,
+            let new = match changes.binary_search_by_key(&s, |c| c.0) {
+                Ok(i) => changes[i].1.unwrap_or(Ptr::NULL),
+                Err(_) if s >= cut => Ptr::NULL,
+                Err(_) => continue,
             };
             let old = n.ptrs[s as usize];
             if !old.is_null() && old.blk != new.blk {
@@ -1690,7 +1791,8 @@ impl<D: Disk> Fs<D> {
         }
         // the single, double and triple trees
         for (slot, h, lo, hi) in [(8usize, 1u32, DIRECT, SINGLE_END), (9, 2, SINGLE_END, DOUBLE_END), (10, 3, DOUBLE_END, u64::MAX)] {
-            let part: Vec<(u64, Option<Ptr>)> = changes.range(lo..hi).map(|(k, v)| (k - lo, *v)).collect();
+            let (a, z) = (changes.partition_point(|c| c.0 < lo), changes.partition_point(|c| c.0 < hi));
+            let part: Vec<(u64, Option<Ptr>)> = changes[a..z].iter().map(|&(k, v)| (k - lo, v)).collect();
             let rel_cut = if cut <= lo { 0 } else { cut - lo };
             if part.is_empty() && (cut >= hi || n.ptrs[slot].is_null()) {
                 continue;
@@ -1714,7 +1816,9 @@ impl<D: Disk> Fs<D> {
     }
 
     fn commit(&mut self) -> Result<()> {
-        let gen = self.root.gen + 1;
+        // mount refuses a generation of u64::MAX, and each commit adds one; checked anyway, so a volume that reached
+        // the end of its generations refuses to commit rather than overflowing
+        let gen = self.root.gen.checked_add(1).ok_or(Error::NoSpace)?;
         // removed files: their committed trees are freed
         let doomed = core::mem::take(&mut self.doomed);
         for ptrs in doomed.iter() {
@@ -1763,9 +1867,9 @@ impl<D: Disk> Fs<D> {
         // blocks that takes, then take those blocks, then write
         let mh = self.root.map_height as u32;
         let leaves_total = map_leaves(self.label.area_blocks);
-        let mut prepared: BTreeSet<u64> = BTreeSet::new();
+        let mut prepared = U64Set::new();
         loop {
-            let mut touched_leaves: BTreeSet<u64> = BTreeSet::new();
+            let mut touched_leaves = U64Set::new();
             for b in self.allocated.iter().chain(self.freed.iter()) {
                 touched_leaves.insert(b / BITS_PER_LEAF);
             }
@@ -1789,7 +1893,7 @@ impl<D: Disk> Fs<D> {
                 }
                 self.free(p.blk);
             }
-            let mids: BTreeSet<u64> = prepared.iter().map(|l| l / 256).collect();
+            let mids: U64Set = prepared.iter().map(|l| l / 256).collect();
             let ptr_blocks: u64 = match mh {
                 0 => 0,
                 1 => 1,
@@ -1816,7 +1920,7 @@ impl<D: Disk> Fs<D> {
             }
         }
         // new leaf contents: the last commit's bits, with this commit's blocks set and its freed blocks cleared
-        let mut new_leaves: BTreeMap<u64, Blk> = BTreeMap::new();
+        let mut new_leaves = BlkMap::new();
         for &l in prepared.iter() {
             if l < leaves_total {
                 new_leaves.insert(l, self.map_leaf(l)?);
@@ -1903,5 +2007,106 @@ impl<D: Disk> Fs<D> {
         self.cache_order.clear();
         self.alloc_hint = 2;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemDisk(Vec<u8>);
+
+    impl MemDisk {
+        fn new(mib: u64) -> Self {
+            Self(vec![0u8; (mib * 2048) as usize * SECTOR])
+        }
+    }
+
+    impl Disk for MemDisk {
+        fn sectors(&self) -> u64 {
+            (self.0.len() / SECTOR) as u64
+        }
+        fn read(&mut self, sector: u64, buf: &mut [u8]) -> bool {
+            let at = sector as usize * SECTOR;
+            if at + buf.len() > self.0.len() {
+                return false;
+            }
+            buf.copy_from_slice(&self.0[at..at + buf.len()]);
+            true
+        }
+        fn write(&mut self, sector: u64, buf: &[u8]) -> bool {
+            let at = sector as usize * SECTOR;
+            if at + buf.len() > self.0.len() {
+                return false;
+            }
+            self.0[at..at + buf.len()].copy_from_slice(buf);
+            true
+        }
+        fn flush(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn read_at_uncached_holes_extents_tail_and_cache() {
+        let mut fs = Fs::format(MemDisk::new(16), [9; 16], 1_763_078_400_000_000_000).unwrap();
+        let home = fs.lookup(ROOT_INO, b"home").unwrap();
+        let ino = fs.create(home, b"weights.afriw", KIND_FILE, true).unwrap();
+
+        // Write across direct (0..32 KiB), single-indirect (32 KiB..1056 KiB), and double-indirect (> 1056 KiB),
+        // leaving a sparse hole in the middle and an unaligned tail.
+        let head = [0xA5u8; 5000];
+        let mid_off = (SINGLE_END - 1) * BLOCK as u64 + 123; // crosses SINGLE_END (264th block) into double indirect
+        let mid = vec![0x5Au8; 9000];
+        let tail_off = mid_off + 200_000;
+        let tail = [0x3Cu8; 333];
+
+        fs.dirty_cap = 16;
+        fs.write_at(ino, 0, &head).unwrap();
+        fs.write_at(ino, mid_off, &mid).unwrap();
+        fs.write_at(ino, tail_off, &tail).unwrap();
+
+        // Resident data_dirty / early before sync: must read back identically.
+        let mut buf = vec![0u8; 10_000];
+        assert_eq!(fs.read_at_uncached(ino, 0, &mut buf[..5000]).unwrap(), 5000);
+        assert_eq!(&buf[..5000], &head[..]);
+        // Sparse hole before mid_off
+        let hole_off = 100_000u64;
+        assert_eq!(fs.read_at_uncached(ino, hole_off, &mut buf[..4096]).unwrap(), 4096);
+        assert!(buf[..4096].iter().all(|&b| b == 0));
+        // Extent boundary across SINGLE_END
+        assert_eq!(fs.read_at_uncached(ino, mid_off, &mut buf[..9000]).unwrap(), 9000);
+        assert_eq!(&buf[..9000], &mid[..]);
+        // Tail clamping past EOF
+        let total = tail_off + tail.len() as u64;
+        assert_eq!(fs.read_at_uncached(ino, tail_off, &mut buf[..1000]).unwrap(), tail.len());
+        assert_eq!(&buf[..tail.len()], &tail[..]);
+        assert_eq!(fs.read_at_uncached(ino, total, &mut buf[..64]).unwrap(), 0);
+
+        fs.sync().unwrap();
+        fs.dirty_cap = DEFAULT_DIRTY_CAP;
+
+        // Warm one committed block in Fs::cache via cached read_at, then overwrite in open tx to verify
+        // dirty > cache precedence, and verify uncached streaming reads do not evict or fill Fs::cache.
+        let mut one = [0u8; 64];
+        assert_eq!(fs.read_at(ino, 0, &mut one).unwrap(), 64);
+        assert_eq!(&one[..], &head[..64]);
+        let cache_before = fs.cache.len();
+
+        let mut big_chunk = [0u8; 16384];
+        let mut off = 0u64;
+        while off < total {
+            let n = fs.read_at_uncached(ino, off, &mut big_chunk).unwrap();
+            assert!(n > 0);
+            off += n as u64;
+        }
+        // Only pointer blocks (tree_get) may be added, never the hundreds of data blocks.
+        assert!(fs.cache.len() <= cache_before + 8, "cache grew from {} to {}", cache_before, fs.cache.len());
+
+        // Modify block 0 in RAM (uncommitted) while old block 0 is cached: uncached read must see new dirty byte.
+        fs.write_at(ino, 10, b"NEW").unwrap();
+        let mut check = [0u8; 32];
+        assert_eq!(fs.read_at_uncached(ino, 0, &mut check).unwrap(), 32);
+        assert_eq!(&check[10..13], b"NEW");
     }
 }

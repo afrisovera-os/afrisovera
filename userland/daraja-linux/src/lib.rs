@@ -2,10 +2,11 @@
 //!
 //! The parts here need no kernel and are tested on the host:
 //! - [`bundle`]: the bundle's 48-byte header, checked before anything else (DARAJA02);
-//! - [`calls`]: the Linux calls of stage 0 over a `Host` (the kernel, or a fake one in the tests);
+//! - [`calls`]: the Linux calls of stage 0 and L1 over a `Host` (the kernel, or a fake one in the tests);
 //! - [`cpio`]: the bundle (the program and its files, read-only), a cpio "newc" archive;
+//! - [`fs`]: the writable 8 MiB VMO folder (`/tmp`, `/work`) for L1.2;
 //! - [`limit`]: a per-number limit on a repeated console line (`[daraja] unknown call`);
-//! - [`mem`]: the program's memory calls (brk, mmap, munmap, mprotect) over the kernel's fproc calls (L1.1);
+//! - [`mem`]: the program's memory calls (brk, mmap, munmap, mprotect) over the kernel's fproc calls (L1.1/L1.2);
 //! - [`stack`]: the stack a Linux program finds at its entry point (argc, argv, envp, the auxiliary vector).
 
 #![no_std]
@@ -14,6 +15,7 @@
 pub mod bundle;
 pub mod calls;
 pub mod cpio;
+pub mod fs;
 pub mod limit;
 pub mod mem;
 pub mod stack;

@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | **Partly implemented**: §4 to §7 and `updatecheck` (§8.1) Implemented; staging, trial and keep (§8.2 to §8.5) **Designed** |
-| **Version** | 0.1 (2026-11-13) |
+| **Status** | **Implemented on the PC**: §4 to §9 (check, stage, try, trial, keep, back, the data-format guard). The lasting trial mark (§8.4) is on a branch. The ARM phone track and delivery over the network are not designed yet |
+| **Version** | 0.2 (2026-11-22): the status brought up to date with master; 0.1 (2026-11-13) |
 | **Editor** | Reliability engineer, reviewed by the chief architect (ARCHITECT_REVIEWS.md, 13 Nov 2026 night) |
-| **Code** | `kernel/src/pc/update.rs`, `kernel/src/pc/compat/shell_pc.rs` (`updatecheck`), `scripts/make-update.py` |
-| **Suites** | `pc-updatecheck` |
+| **Code** | `kernel/src/pc/update.rs` (`updatecheck`, `updatestage`), `kernel/src/pc/esp/stage.rs` (the FAT writer), `kernel/src/pc/bootent.rs` (boot entries), `kernel/src/pc/trial.rs` (`updatetry`, the trial, `updatekeep`, `updateback`, `updatesetting`, the format guard), `kernel/src/pc/disk.rs`, `kernel/src/pc/gpt.rs` and `kernel/src/pc/xhci.rs` (the read-only gates), `kernel/src/pc/compat/shell_pc.rs`, `scripts/make-update.py` |
+| **Suites** | `pc-updatecheck`, `pc-releaseguard`, `pc-updatestage` (and `-refuse`, `-poweroff`, `-nvme4k`, `-recfirst`, `-dual`), `pc-updatetry` (and `-fail`, `-more`, `-keepcut`, `-nvme4k`, `-recfirst`, `-dual`, `-fmt`) |
 | **Vectors** | `docs/spec/vectors/afr0010_vectors.py` (demo release key only) |
 | **Depends on** | AFR-0008 (boot file, `bootcopy`, `bootentry`, `bootnext`); G7 step 1 (strict Ed25519 verify) |
 | **Replaces** | AFR-0008 §9 "A/B system partitions" |
@@ -104,7 +104,7 @@ Reads `UPDATE.AFU` in the top folder of a FAT32 USB stick (the whole stick, the 
 or GPT entry 1; 512-byte sectors), runs §5, prints the version, size, the first 16 hex digits of the boot file's
 SHA-256 and the verdict. Nothing is written.
 
-### 8.2 `updatestage [remove]` (Designed; architect merge review before code)
+### 8.2 `updatestage [remove]` (Implemented)
 1. Run §5 again. Find the main entry and the spare slot (§3). Refuse if the running system is not the one the
    main entry names (on trial, started from a stick, or a hand-made entry). Never write the main entry's file.
 2. The ESP is shared with Windows: check free space first and leave at least 2 MiB free after the copy; never
@@ -114,11 +114,21 @@ SHA-256 and the verdict. Nothing is written.
    stick's bytes is not enough.
 5. Add the trial entry at the END of BootOrder. The running system and the main entry are not touched.
 
-### 8.3 `updatetry` (Designed)
+As built: an update file over 32 MiB is refused (the format allows 64 MiB). The directory entries are written
+first marked deleted, then the clusters, both FATs and FSInfo, then the entries go live in one sector write, so a
+power cut at any point leaves either no file or the whole file. A chain a cut left behind is found by checking
+every reference in the partition and freed on the next stage, with FSInfo set exact. `updatestage remove` takes
+out the staged file and the trial entry.
+
+### 8.3 `updatetry` (Implemented)
 Writes BootNext = the trial entry, on the owner's code. The firmware starts the new system once and deletes
 BootNext as it does so.
 
-### 8.4 On trial (Designed)
+As built: refused on a trial, when nothing is staged, when the trial entry does not name the spare file, or when the
+staged file no longer matches what `updatestage` read back and recorded. BootNext is read back before the restart.
+When the main entry is not first in BootOrder, the owner is told which version starts if the new one fails.
+
+### 8.4 On trial (Implemented)
 - The owner's data partition is mounted READ ONLY, and the person is told plainly that changes are not saved
   until the new version is kept.
 - Self-tests run (Ed25519, SHA, heap, the desk, the data partition's check).
@@ -128,17 +138,35 @@ BootNext as it does so.
 - Kept automatically when the self-tests pass, the desk has run 2 minutes AND the person has used it (a key or
   pointer event). A machine nobody touches stays on trial. A setting can require `updatekeep` instead.
 
-### 8.5 Keep and back (Designed)
+As built: on trial the data disks refuse every write (`disk.rs`, the gpt and xHCI writers) and `blk_flush` answers
+false, so nothing reports "saved". The files are loaded first, so the person sees all of them and only cannot save.
+A crashed trial is named on the next main boot and its trial entry taken out; the staged file stays. The AfriUpdate
+record (a firmware variable under AfriSovera's GUID) keeps each slot's version, data format and SHA, the trial's
+state (Started, Ran, Kept, FailedSelfTest) and the setting (`updatesetting auto` or `ask`). The lasting trial mark,
+an ochre band on the Spine while a trial runs, is built on `claude/safe-updates-trialmark` and not yet merged.
+
+### 8.5 Keep and back (Implemented)
 - Keep: first the main entry is rewritten to name the new slot, then the trial entry is removed. A power cut
   between the two leaves a harmless extra entry, which the next boot removes.
 - One notice after keeping: "updated to version N; `updateback` returns to version M".
 - The old slot file stays as the way back (`updateback`).
+
+As built: the main entry is rewritten and read back (restored on failure) before the trial entry is removed, then
+the record is written, then the read-only gate lifts and the files are saved once. A test build proves a restart
+between the two writes heals (`pc-updatetry-keepcut`). `updateback` is refused on a trial, when the other slot's
+version is not recorded, when that file is no longer the version kept, and by the data format rule (§9).
 
 ## 9. The data format rule (normative)
 
 An update MUST NOT change the data partition's format in a way the previous version cannot read, until a
 format-version plan exists. Otherwise `updateback` and the automatic rollback would bring back a system that
 cannot read the owner's data. A new format takes a new magic (AFR-0008 §10).
+
+As built (the format guard): `updateback` compares the other version's data format with the format actually on the
+disks, read raw (every internal disk's sector 0 and the first sector of AfriSovera's partition: AFRIVFS1 is format
+1, or 2 when its byte 13 is 2; AFRIVFS2 is format 3), never with the running system's own number alone. A version
+that cannot read it is refused: "this disk now holds the new file system, which version N cannot read; nothing
+written". Suite: `pc-updatetry-fmt`.
 
 ## 10. Limits
 
@@ -152,4 +180,8 @@ cannot read the owner's data. A new format takes a new magic (AFR-0008 §10).
 |---|---|
 | Header layout, context string, key id, demo key, deterministic signature | `afr0010_vectors.py` |
 | §5 every refusal, both table kinds, no writes, demo boot line | `pc-updatecheck` (13 boots) |
-| §8.2 to §8.5 | `pc-updatestage`, `pc-updatetry` (SATA, NVMe 4K, recovery-first, dual-boot), Designed |
+| §8.2 | `pc-updatestage` (SATA), `-refuse`, `-poweroff` (a power cut in the middle of a stage), `-nvme4k`, `-recfirst`, `-dual` |
+| §8.3 to §8.5 | `pc-updatetry`, `-fail` (self-test failure and a triple fault), `-more`, `-keepcut`, `-nvme4k`, `-recfirst`, `-dual` |
+| §8.4 read only, `blk_flush` | `pc-updatetry` (its eighth boot) |
+| §9 | `pc-updatetry-fmt` |
+| §7 release guard | `pc-releaseguard` |

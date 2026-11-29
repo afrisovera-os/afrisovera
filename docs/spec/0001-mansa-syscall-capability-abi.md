@@ -336,8 +336,8 @@ on them changes. PC first (ring 3, `pc/proc.rs`); ARM with its own plan.
 **Entry and errors.** The v0 entry (§4.1, §4.2: `int 0x80`, `rax`, `rdi rsi rdx rcx r8 r9`). The calls below return
 the v1 errors of §7.2 (signed; `-4095..=-1`), never v0's `EPERM`. The v0 calls keep v0's single error.
 
-**Handles.** v0.5 widens the v0 capability record (§6.1) to a handle table of 8 entries per process, each entry an
-object kind (`ENDPOINT`, `VMO`, `CELL`, `NET`, `CONN`, `RANDOM`, `TIME`) and v1 rights (§7.4). Handle numbers stay table indexes.
+**Handles.** v0.5 initially widened the v0 capability record (§6.1) to a handle table of 8 entries per process, and `SC-8b` widens the PC handle table (`N_CAPS`, §7.9) to **16 entries (`0..15`)** per process, each entry an
+object kind (`ENDPOINT`, `VMO`, `CELL`, `NET`, `CONN`, `TCP_LISTENER`, `SRV_CONN`, `UDP_SOCK`, `VFS_SCOPE`, `RANDOM`, `TIME`) and v1 rights (§7.4). Handle numbers stay table indexes.
 Only the kernel grants a handle at spawn, as in v0, apart from those a call below returns (a `VMO`, a `CONN`). v1
 adds `handle_close`, `handle_dup`, transfer and channels on the same table. **v0.5 has no `handle_close`:** number 8
 is `SYS_GETPID` on the PC in v0 (§5.2), and §9 never reuses a number within a version, so in v0.5 a `VMO` handle is
@@ -440,14 +440,18 @@ marks and "Close anyway" are the desk's; the title of a process spawned by the `
 set by the kernel from the spawn, never by the process.
 
 **The network (S3), service calls of v0.5.** In v1 a network service owns these over a channel; same rule as above.
-A `NET` handle carries the classes it may reach: bit 0 public, bit 1 private networks, bit 2 link-local, bit 3 this
-machine (127/8). No handle reaches 0/8, 224/3 or 255.255.255.255, whatever its bits.
+A `NET` handle carries the address classes it may reach (`ip_class`): bit 0 public (`"public"`), bit 1 private networks
+(`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `"private network"`), bit 2 link-local (`169.254.0.0/16`, `"link-local"`),
+bit 3 this machine (`127.0.0.0/8`, `"this machine"`), and bit 4 carrier-grade NAT (`100.64.0.0/10`, RFC 6598, `"carrier nat"`,
+added in `SC-10a` on x86-64 PC). No handle reaches `0/8`, `224/3`, or `255.255.255.255`, whatever its bits. `Dira` and
+`FullWan` grants include bit 4 (`1 << 4`) so applications behind Starlink or cellular CGNAT still reach ISP resolvers and
+portals, while `LanOnly` grants only bits `1 | 2` (`0b00110`) and denies `100.64.0.0/10` with `E_PERM`.
 
 | # | Name | Arguments | Result | Errors |
 |---|---|---|---|---|
 | 72 | `tcp_dial` | net h, IPv4 (u32, big-endian), port, timeout_ms | `CONN` handle | `E_PERM` the class is not on the handle, or never allowed; `E_WOULDBLOCK` the process has a connection open (one at a time); `E_PEERCLOSED` refused or no answer in time; `E_NOROUTE` no route on the local network |
-| 73 | `tcp_send` | conn h, ptr, len (at most 512) | bytes sent | `E_FAULT`; `E_INVAL`; `E_PEERCLOSED` |
-| 74 | `tcp_recv` | conn h, ptr, cap, timeout_ms | bytes received; 0 = the peer closed | `E_FAULT`; `E_WOULDBLOCK` nothing in time; `E_TOOBIG` past 4 MiB on this connection (it is then closed) |
+| 73 | `tcp_send` | conn h, ptr, len (at most 512 on ARM and single-conn; up to 4,096 on PC `S3`/`SrvConn`, segmented to `<= MSS`) | bytes sent | `E_FAULT`; `E_INVAL`; `E_PEERCLOSED` |
+| 74 | `tcp_recv` | conn h, ptr, cap, timeout_ms | bytes received; 0 = the peer closed | `E_FAULT`; `E_WOULDBLOCK` nothing in time; `E_TOOBIG` past 4 MiB on single-connection `Grant::Net` (lifted for `Grant::NetMulti` / `NetRelay` once bytes are delivered to ring 3) |
 | 75 | `tcp_close` | conn h, how (bit 0: reset at once, for a load the person stopped; 0: FIN, then a reset after at most 200 ms) | 0 | `E_BADHANDLE` |
 | 76 | `dns_a` | net h, name_ptr, name_len, timeout_ms | the IPv4 address (u32, big-endian, as a non-negative value) | `E_FAULT`; `E_INVAL` not a name; `E_PEERCLOSED` no checked answer (pc/dnscheck.rs); `E_NOROUTE` no route to the name server |
 
@@ -529,7 +533,7 @@ reset on exit, the `[net]` line; a close request while `tcp_recv` waits on a ser
 within 100 ms and the connection reset (in the capture); the same for `tcp_dial` and `dns_a`; pc-dira-net and dira
 against the process.
 
-### 7.7 v0.5: the Daraja subset (Designed, 14 Nov 2026; amended for stage L1.1, 21 Nov 2026)
+### 7.7 v0.5: the Daraja subset (Designed, 14 Nov 2026; amended for stage L1.1, 21 Nov 2026; amended for stage L1.3, 26 Nov 2026; amended for stage L2b, 28 Nov 2026; amended for stage L2c, 28 Nov 2026)
 
 The calls and rules a compatibility bridge (Daraja, docs/06) needs to run one foreign program, taken from v1 or added
 beside it, so that a bridge built on them does not change when v1 lands. The plan is COMPAT_STAGE0_PLAN.md; the
@@ -544,8 +548,8 @@ vector), the AMD64 APM vol. 2 (SYSCALL, MSRs, IST), the ELF specification, and t
 |---|---|---|
 | 0 | `NATIVE` | every process before this section; the Mansa call table |
 | 1 | `LINUX_X86_64` | v0.5 |
-| 2 | `WINDOWS_X86_64` | reserved; the kernel refuses to spawn it until its own plan |
-| 3 | `DARWIN_X86_64` | reserved; as 2 |
+| 2 | `WINDOWS_X86_64` | v0.5 (stage W0, §7.8) |
+| 3 | `DARWIN_X86_64` | reserved; the kernel refuses to spawn it until its own plan |
 
 The kernel never reads a foreign program's file (ELF, PE, Mach-O). The bridge loads it with the calls below.
 
@@ -577,11 +581,12 @@ preemptible) and its bridge, a native program, with exactly these handles:
 | 0 | `FPROC` | READ, WRITE, MAP, EXECUTE, SIGNAL | that one foreign process; this handle exists only in its bridge |
 | 1 | `CHANNEL` (kernel-peered) | READ, WRITE, WAIT | the foreign process's call channel; the kernel is the other end |
 | 2 | `VMO` | READ, MAP | the bundle: a header (below), then a cpio "newc" archive of the program and its files |
+| 3 | `TIME` | READ | the real-time clock (`time_now`, call 78) |
+| 4 | `RANDOM` | READ | the kernel DRBG secret output (`random_fill`, call 77) |
 
-The clock (the architect's verdict on CLOCK_PLAN, 21 Nov 2026): the bridge reads call 79 with no handle. Its
-realtime is a base read once at its start plus the monotonic time since, so it never steps back within a run. Once
-`time_now` (78) is in the kernel, the bridge also gets handle 3, `TIME` with READ, for that base; until then the base
-is v0's `SYS_TIME` (seconds). The foreign process holds no handles either way.
+Handle slots `5..7` remain free (`N_CAPS = 8`), so `VmoArena` can claim one lazy VMO handle on first write. The foreign process keeps zero handles, and `grant_private` remains `false` for every bridge grant.
+
+The clock and entropy (CLOCK_PLAN, 21 Nov 2026; updated for L1.3, 26 Nov 2026): the bridge reads `time_now` (call 78, handle `3`) once at its start for its real-time base and `clock_monotonic` (call 79, no handle) for elapsed time, so real time moves smoothly and never steps back within a run. Linux `getrandom(2)` (`318`) calls `random_fill` (call 77, handle `4`) in chunks up to `256` bytes and fails closed on `E_NOSOURCE` (`-EAGAIN` when `GRND_NONBLOCK` is set, else `-EIO`) without falling back to any weak PRNG. The foreign process holds no handles either way.
 
 The bundle header is per spawn, 48 bytes (the architect's layout, 15 Nov 2026): bytes 0..8 magic `DARAJA02`; 8..16
 the archive's length in bytes, little-endian, written by the kernel from the bytes it copied, never from the archive;
@@ -720,6 +725,255 @@ list.
   exactly as before.
 - End to end: `mprot0` (rights only removed) gives the same output as Linux; `mprot1` (rights added after the start)
   is refused with EACCES on all three tries through the bridge, and allowed on Linux, each side graded on its own.
+
+**Stage L2b: pre-sealed multi-`.so` `DT_NEEDED` contract (28 Nov 2026, `0` kernel changes).**
+- **ELF dynamic table parsing (`afri-elf::dynamic_needed`):** parses bounded `PT_DYNAMIC` entries (`MAX_DYN_ENTRIES = 256`, `16` bytes per `Elf64_Dyn`), locates `DT_STRTAB` (`5`) and `DT_STRSZ` (`10`) strictly inside a file-backed `PT_LOAD` segment via checked `vaddr`-to-`offset` translation (refusing missing, overflowing, or out-of-file string tables when `DT_NEEDED` is present with `Error::BadDynamic`), and extracts up to `MAX_NEEDED = 16` `DT_NEEDED` (`1`) NUL-terminated sonames. Any `DT_NEEDED` soname that is empty, unterminated within `DT_STRSZ`, or contains `'/'`, `'\\'`, `".."`, NUL, or control/non-ASCII bytes (`0x00..=0x1F`, `>= 0x7F`) is refused with `Error::BadDynamic`.
+- **Pre-entry breadth-first resolution (`daraja-linux`):** before `fproc_start`, walks `DT_NEEDED` breadth-first starting from the main executable and optional `PT_INTERP` (`MAX_SHARED_LIBS = 16`, `MAX_SO_DEPTH = 4`, with visited-soname deduplication breaking `DT_NEEDED` cycles). Each bare `<soname>` is resolved strictly as `lib/<soname>` inside the sealed `DARAJA02` bundle; `"ld-musl-x86_64.so.1"`, `"libc.musl-x86_64.so.1"`, and `"libc.so"` alias directly to the already-mapped `PT_INTERP` at `INTERP_BIAS`. Every loaded `.so` MUST be `ET_DYN` without `PT_INTERP`. Any violation or missing library stops with `fproc_kill(127)` before `fproc_start`.
+- **Pre-entry bias placement, `MAX_MAPS`, & `W^X` seal:** `daraja-linux` tracks up to `MAX_MAPS = 128` ranges (matching `foreign.rs` `RANGES_PER = 128`). Shared libraries advance dynamically from `SO_BIAS_BASE = USER_BASE + 0x2200_0000` (`align_up(prev_so_end + PAGE, 0x20_0000)`, verifying `end_page <= mmap_floor`) and all `PF_X` pages are sealed `PROT_RX` (and read-only segments `PROT_R`) via `fproc_protect` strictly before `fproc_start`.
+- **Post-start `--rosegment` `mmap` reconciliation:** `PreloadedLibs` records each pre-loaded `/lib/<soname>` (`fd` opened read-only) with its `so_base`, total span, and sealed segment layout. On the initial `addr == 0, offset == 0` reservation `mmap` for a pre-loaded `/lib/<soname>` `fd`, `daraja-linux` matches whether `prot` is `PROT_READ` (`-z separate-code` / `--rosegment` `PT_LOAD[0]`) or `PROT_READ | PROT_EXEC` (verifying `len` covers the library span and returning `so_base`). On subsequent `MAP_FIXED` slices, `PROT_R` and `PROT_RX` slices verify exact `(addr, len, offset, prot)` alignment with the pre-sealed segment without mutating executable permissions, while `PROT_RW` `.data`/`.bss` slices remap fresh writable pages so `ld-musl` performs GOT/PLT relocations and `PT_GNU_RELRO` `mprotect(RW -> R)` sealing cleanly. Any post-start anonymous, non-preloaded, or mismatched `PROT_EXEC` `mmap` and any `mprotect` adding `PROT_EXEC` or `PROT_WRITE` returns `-EACCES`.
+
+**Stage L2c: Persistent Scoped `/work` VFS and Single-Threaded Polyglot Syscalls (28 Nov 2026).**
+- **Per-cell kernel-bound `ScopeKind::AppWork { app: [u8; 32], app_len: u8 }`:** when a Daraja `L2c` bridge runs for an app cell `<cell>` (validated at spawn to `1..=32` bytes of `[a-z0-9_-]`), slot `5` in its capability table (`N_CAPS = 16`) holds `Grant::VfsScope { scope: ScopeKind::AppWork { app, app_len } }` (`R_READ | R_WRITE`, `grant_private = true`). Ring-0 `vfs.rs` binds every `work` operation strictly under `/srv/apps/<app>/work` on mounted `afrifs` V3, enforcing trial read-only refusal (`E_ROFS`), `heap_ok`, the mandatory `25%` free-space floor (`E_NOSPC`), zero symlinks/hardlinks, and `fs.sync()` CoW durability.
+- **Guest path confinement (`daraja-linux`):** every path-taking Linux syscall normalizes paths via `cpio::normalise` before dispatching. Only `tmp/*` (`8 MiB` ephemeral `VmoArena`), `work/*` (routed to `ScopeKind::AppWork` via calls `85`, `86`, `89`, `90`, `91`, `92`, `93` when `AppWork` is granted, or ephemeral `VmoArena` when ungranted in standalone `compat0` tests), and read-only bundle `data/*` / `lib/*` are reachable. Any normalized path resolving to `/system`, `/etc`, `/srv`, `daraja/*`, or other ungranted roots returns `-EACCES` immediately without calling `vfs_stat` (`0` existence leak). `O_APPEND`, `O_CREAT`, `O_TRUNC`, and `O_EXCL` preserve Linux byte parity on `/work`. `linkat` and `symlinkat` are refused (`-EPERM` / `-ENOSYS`).
+- **Single-threaded polyglot runtime syscalls (`daraja-linux`, binary cap `<= 65,536` B):** `set_tid_address` (`218`) stores `tidptr` and returns `1`; `rt_sigprocmask` (`14`) maintains a `u64` `sigmask` (`SIG_BLOCK = 0`, `SIG_UNBLOCK = 1`, `SIG_SETMASK = 2`) validating `sigsetsize == 8` (`-EINVAL` otherwise); `futex` (`202`) strips `FUTEX_PRIVATE_FLAG (128) | FUTEX_CLOCK_REALTIME (256)` to decode `WAIT (0)` / `WAKE (1)`, validates 4-byte alignment and readability of `uaddr` (`-EINVAL` / `-EFAULT`) and optional `timespec`, returns `-EAGAIN` when `*uaddr != val`, returns `-ETIMEDOUT` (zero timeout) or `-EDEADLK` (non-zero/infinite single-threaded self-wait) cleanly without hanging, returns `0` on `WAKE`, and refuses PI/other ops with `-ENOSYS`.
+
+### 7.8 v0.5: Daraja Personality 2 (Windows x86-64, stages W0, W1a, and W1b, Designed 26 Nov 2026; amended 28 Nov 2026)
+
+Stages `W0` and `W1a` (`Daraja-Dirisha`) run relocatable 64-bit PE32+ console executables under Personality 2
+(`PERS_WINDOWS_X86_64 = 2`) using the Stage 0 `SYSCALL` hook (`0` new kernel system calls). Written from: Microsoft
+Learn PE/COFF format specification, Microsoft x64 ABI calling convention, and Win32 / C runtime API public documentation
+(`GetStdHandle`, `WriteFile`, `CreateFileW`, `ReadFile`, `CloseHandle`, `GetCommandLineW`, `GetLastError`, `ExitProcess`,
+`GetProcessHeap`, `HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`, `VirtualAlloc`, `VirtualProtect`, `VirtualFree`,
+`VirtualQuery`, `GetEnvironmentStringsW`, `FreeEnvironmentStringsW`, `GetEnvironmentVariableW`, `SetFilePointerEx`,
+`DeleteFileW`, `GetFileAttributesW`, `TlsAlloc`/`TlsGetValue`/`TlsSetValue`/`TlsFree`, and `msvcrt.dll` startup/CRT
+contracts). No Wine, ReactOS, Darling, or Windows SDK source or binary disassembly was read.
+
+**Kernel Contract.**
+- `spawn_pair` and `spawn_as` accept `PERS_WINDOWS_X86_64 = 2` while continuing to refuse `3` (`DARWIN_X86_64`),
+  unknown personalities, and any foreign handle, grant, or start block.
+- Every `CALL`, `FAULT`, and `EXITED` message emitted on the call channel (including kernel-initiated termination via
+  `fproc_kill` or `REPLY_EXIT`) carries `msg[4..6] = 2`.
+- `fproc_set_tls(1, teb_va)` binds `GS` base for the foreign process; `CR4.FSGSBASE` stays off.
+- `W1a` uses the existing `TIME` (`3`), `RANDOM` (`4`), and `clock_monotonic` (`79`) capabilities granted to the bridge
+  with zero kernel changes (`32 MiB` `VMO_PROC_PAGES` pair cap and `128` `RANGES_PER` cap unchanged).
+
+**Foreign Address-Space Layout and Guard Rules (`daraja-win`, `<= 65,536` bytes).**
+- **PE32+ image area (`PE_AREA`):** `0x0000_0100_0000_0000..0x0000_0100_2FFF_F000`. The page `0x0000_0100_2FFF_F000..0x0000_0100_3000_0000`
+  is left unmapped as a guard page so a 2-byte `syscall` (`0F 05`) cannot sit across the `STUB_DLL_RANGE` lower boundary.
+- **Sealed stub DLL area (`STUB_DLL_RANGE`):** `0x0000_0100_3000_0000..0x0000_0100_3010_0000`.
+  - **Code pages (`<= 64 KiB` at `0x0000_0100_3000_0000..0x0000_0100_3001_0000`):** mapped `PROT_RW` during load,
+    populated with clean-room `kernel32.dll` / `ntdll.dll` / `msvcrt.dll` trampolines and entry trampoline, and sealed
+    one-way to `PROT_RX` before `fproc_start`. On every `KIND_CALL`, `daraja-win` verifies `rip >= STUB_DLL_RANGE.start + 2 && rip <= stub_code_end`
+    AND `rip == common_ret_va` (because `SYSCALL` delivers `insn_addr + 2` in `rcx` / `msg.rip`). Any `syscall` outside
+    `common_ret_va` is refused immediately with `fproc_kill(127)` and `[daraja-win] raw syscall refused outside stub DLLs`.
+  - **Synthetic DLL data page (`STUB_DLL_DATA_VA = 0x0000_0100_3008_0000`, `4 KiB`, `PROT_RW`):** holds writable
+    `msvcrt.dll` data exports (`_commode`, `_fmode`, `__initenv`, `_environ`, `__argc`, `__argv`, `_errno`, `localeconv`
+    table, synthetic `FILE` descriptors, and default `.tls` pointer slot) under strict `W^X` (never executable).
+- **Split `TEB` and `PEB`:** Writable `TEB` sits at `0x0000_0100_3010_0000` (`PROT_RW`, bound to `GS`, holding `+0x08`
+  `NtTib.StackBase`, `+0x10` `NtTib.StackLimit`, `+0x30` `NtTib.Self`, `+0x58` `ThreadLocalStoragePointer`, `+0x60` `PEB`
+  pointer, and `+0x68` `LastErrorValue: u32`). Read-only `PEB`, `RTL_USER_PROCESS_PARAMETERS`, UTF-16LE `CommandLine`
+  (`PEB_VA + 0x200`), and ANSI `CommandLineA` (`PEB_VA + 0x800`) sit on a separate page at `0x0000_0100_3010_1000` sealed
+  `PROT_R` before `fproc_start` (`PEB + 0x10` `ImageBaseAddress`, `PEB + 0x30` `ProcessHeap = 0x0001_0000`,
+  `ProcessParameters + 0x80` `Environment = ENV_VA`). `daraja-win` tracks authoritative state in its own stack memory
+  and never trusts pointers read back from writable `TEB` or guest-writable pages.
+- **Environment block (`ENV_VA`):** `0x0000_0100_3010_2000..0x0000_0100_3010_4000` (`8 KiB`, sealed `PROT_R` before
+  `fproc_start`). Page 0 (`0x100_3010_2000`) holds the UTF-16LE double-NUL environment block (`KEY=VAL\0...\0\0`) parsed
+  from bundle `daraja/env` (or empty `\0\0`). Page 1 (`0x100_3010_3000`) holds the matching ANSI/UTF-8 environment
+  strings and `char *envp[]` / `char *argv[]` pointer arrays (`MAX_ENV = 63` at `ENVP_OFF = 0xC00`, `MAX_ARGS = 63` at `ARGV_OFF = 0xE00`, reserving slot `64` for the terminating `NULL` pointer) for `mingw-w64` CRT startup (`__getmainargs`, `getenv`).
+- **Dynamic guest allocation area (`WIN_ALLOC_AREA`):** `0x0000_0100_3020_0000..0x0000_0100_3FE0_0000`:
+  - **`ProcessHeap` (`0x100_3020_0000..0x100_3220_0000`):** grows contiguously upward in `PROT_RW` page chunks so
+    `foreign.rs` merges adjacent heap pages into `1` range entry (preserving `RANGES_PER = 128` for `VirtualAlloc` /
+    `VirtualProtect` splits). **Bridge-side metadata rule:** ALL heap block headers, allocation tables, and free lists
+    live exclusively inside `daraja-win` bridge memory, never inside guest-writable pages, so a guest buffer overflow
+    cannot corrupt allocator metadata.
+  - **`VirtualAlloc` region (`0x100_3220_0000..0x100_3FE0_0000`):** `64 KiB`-aligned VA reservations (`MEM_RESERVE`
+    allocates `0` physical frames until `MEM_COMMIT`), `4 KiB`-granular commits (`MEM_COMMIT`), `E_NOMEM` translated cleanly
+    to `NULL` (`0`) with `ERROR_NOT_ENOUGH_MEMORY` (`8`).
+  - **Strict Post-Start `W^X` Rule (`VirtualAlloc` / `VirtualProtect`):** Because `VirtualAlloc` and `VirtualProtect`
+    execute after `fproc_start` (`foreign.rs` refuses `PROT_RX` with `E_PERM`), `VirtualAlloc` and `VirtualProtect` MUST
+    refuse ALL executable protections (`PAGE_EXECUTE = 0x10`, `PAGE_EXECUTE_READ = 0x20`, `PAGE_EXECUTE_READWRITE = 0x40`,
+    `PAGE_EXECUTE_WRITECOPY = 0x80`), returning `NULL` (`0`) / `FALSE` (`0`) and setting `LastError = ERROR_ACCESS_DENIED (5)`.
+    Only `PAGE_NOACCESS (0x01)`, `PAGE_READONLY (0x02)`, and `PAGE_READWRITE (0x04)` are permitted, and `VirtualProtect`
+    enforces one-way removal-only sealing (`PAGE_READWRITE` -> `PAGE_READONLY` or `PAGE_NOACCESS`, `PAGE_READONLY` ->
+    `PAGE_NOACCESS`; attempting to re-add `WRITE` or `READ` returns `0` with `ERROR_ACCESS_DENIED = 5`).
+- **Stack + Guard:** `1 MiB` `PROT_RW` stack at `0x100_3FEF_F000..0x100_3FFF_F000` with a `4 KiB` unmapped guard page below.
+- **Microsoft x64 ABI trampolines:** Export stubs save and restore callee-saved `rdi` and `rsi` in the caller's 32-byte
+  shadow space (`[rsp + 0x08]`, `[rsp + 0x10]`) without modifying `rsp`, keeping stack arguments `[rsp + 0x28]` (arg 5),
+  `[rsp + 0x30]` (arg 6), and `msg.rsp + 0x38` (arg 7) at exact offsets while forwarding arguments `(rcx, rdx, r8, r9, [rsp + 0x28], [rsp + 0x30])`
+  into `(rdi, rsi, rdx, r10, r8, r9)` with `rax = win_nr`. Varargs stubs (`printf`, `fprintf`, `sprintf`, `snprintf`)
+  spill volatile register arguments into the caller's shadow space so `daraja-win` reads a contiguous `va_list` from the
+  guest stack.
+
+**Personality 2 `W0` Calls (`kernel32.dll`).**
+
+| `win_nr` | Win32 Export | Behavior and Error Rules |
+|---|---|---|
+| `0x2001` | `GetStdHandle` | Maps `-10` -> `1`, `-11` -> `2`, `-12` -> `3`; other inputs return `INVALID_HANDLE_VALUE` (`-1`) with `ERROR_INVALID_PARAMETER` (`87`). |
+| `0x2002` | `WriteFile` | Non-null `lpOverlapped` fails (`0`, `87`). Stdout/stderr emit `[daraja] out1/out2 <hex>`; `/tmp` and `/work` files write atomically within the `8 MiB` cap (`ERROR_DISK_FULL = 112` on overflow). |
+| `0x2003` | `CreateFileW` | Validates `hTemplateFile == 0` at `msg.rsp + 0x38` (`87` otherwise). Decodes UTF-16LE strictly (rejecting unpaired surrogates with `ERROR_INVALID_NAME = 123`), rejects drive letters (`:`), UNC/device prefixes (`\\`), control bytes `0x01..=0x1F`, `< > " \| ? *`, and embedded NULs, converts `\` to `/` before `cpio::normalise` (`ERROR_PATH_NOT_FOUND = 3` on `..` escape, `ERROR_ACCESS_DENIED = 5` on bundle writes), and supports `CREATE_NEW` (`1`), `CREATE_ALWAYS` (`2`), `OPEN_EXISTING` (`3`), `OPEN_ALWAYS` (`4`), and `TRUNCATE_EXISTING` (`5`). |
+| `0x2004` | `ReadFile` | Non-null `lpOverlapped` fails (`0`, `87`). Synchronous EOF on a file or `daraja/stdin` returns `1` (`TRUE`) with `*lpNumberOfBytesRead = 0`. |
+| `0x2005` | `CloseHandle` | Closes handle `>= 4` (`ERROR_INVALID_HANDLE = 6` if invalid); standard handles return `1`. |
+| Stub | `GetCommandLineW` | Returns the read-only UTF-16LE `CommandLine` address inside the `PEB` page (`CMDLINE_VA`). |
+| `0x2007` | `ExitProcess` | Emits `[daraja] exit <code & 0xFF>` and ends the foreign process via `REPLY_EXIT`. |
+| Stub | `GetLastError` | Reads `gs:[0x68]` (`LastErrorValue`). Succeeding calls leave `LastErrorValue` untouched except `CreateFileW` `CREATE_ALWAYS`/`OPEN_ALWAYS` (`ERROR_ALREADY_EXISTS = 183` on existing, `0` on new). |
+
+**Personality 2 `W1a` Calls (`kernel32.dll`, `0x2008..0x2015` and CRT Runtime Support).**
+
+| `win_nr` | Win32 / CRT Export | Behavior and Error Rules |
+|---|---|---|
+| `0x2008` | `GetProcessHeap` | Returns `PROCESS_HEAP_HANDLE = 0x0001_0000` (also recorded at `PEB + 0x30`). |
+| `0x2009` | `HeapAlloc(hHeap, dwFlags, dwBytes)` | Validates `hHeap == PROCESS_HEAP_HANDLE` (`0` + `87` otherwise); aligns block to `16` B in bridge-tracked `HEAP_BASE` contiguous `PROT_RW` chunks; zeroes when `HEAP_ZERO_MEMORY` (`0x08`) is set; returns `0` (`ERROR_NOT_ENOUGH_MEMORY = 8`) on `E_NOMEM` or table cap. |
+| `0x200A` | `HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)` | Supports `lpMem == 0` (alloc), `HEAP_REALLOC_IN_PLACE_ONLY` (`0x10`), in-place shrink/tail grow, and copy-grow + zero tail (`HEAP_ZERO_MEMORY`). |
+| `0x200B` | `HeapFree(hHeap, dwFlags, lpMem)` | Validates `lpMem` against bridge-side block table (`lpMem == 0` returns `1`; unknown pointer returns `0` + `87`); zeroes freed payload, coalesces adjacent free blocks, and returns `1`. |
+| `0x200C` | `HeapSize(hHeap, dwFlags, lpMem)` | Returns exact allocated byte count or `usize::MAX` (`-1`) with `ERROR_INVALID_PARAMETER` (`87`). |
+| `0x200D` | `VirtualAlloc(lpAddr, dwSize, flAllocType, flProtect)` | Supports `MEM_COMMIT` (`0x1000`), `MEM_RESERVE` (`0x2000`), and `MEM_COMMIT \| MEM_RESERVE` (`0x3000`). **Strict `W^X`:** refuses `PAGE_EXECUTE*` (`0x10`, `0x20`, `0x40`, `0x80`) returning `0` with `ERROR_ACCESS_DENIED` (`5`). Accepts `PAGE_NOACCESS` (`0x01`), `PAGE_READONLY` (`0x02`), and `PAGE_READWRITE` (`0x04`). `MEM_RESERVE` reserves `64 KiB`-aligned VA (`0` frames); `MEM_COMMIT` maps `4 KiB`-rounded pages via `fproc_map` (`E_NOMEM` -> `0` + `ERROR_NOT_ENOUGH_MEMORY = 8`). |
+| `0x200E` | `VirtualProtect(lpAddr, dwSize, flNewProtect, lpflOldProtect)` | Refuses `PAGE_EXECUTE*` (`0x10`, `0x20`, `0x40`, `0x80`) and any attempt to re-add `WRITE` or `READ` (`0`, `ERROR_ACCESS_DENIED = 5`). Enforces one-way removal-only sealing via `fproc_protect` and writes previous `PAGE_*` mask to `*lpflOldProtect`. |
+| `0x200F` | `VirtualFree(lpAddr, dwSize, dwFreeType)` | `MEM_RELEASE` (`0x8000`) requires `dwSize == 0` and exact reservation base (`0`, `87` otherwise), unmapping all committed pages via `fproc_unmap`; `MEM_DECOMMIT` (`0x4000`) unmaps committed pages in the run while preserving the VA reservation. |
+| `0x2010` / Stub | `GetEnvironmentStringsW` | Returns `ENV_VA` (`PROT_R` UTF-16LE `KEY=VAL\0...\0\0`). |
+| `0x2011` / Stub | `FreeEnvironmentStringsW` | Validates pointer `== ENV_VA` (`1` on match, `0` + `87` otherwise). |
+| `0x2012` | `GetEnvironmentVariableW(lpName, lpBuffer, nSize)` | Searches `ENV_VA` case-insensitively on ASCII keys; returns char count excluding NUL, or required buffer size in chars including NUL if too small, or `0` (`ERROR_ENVVAR_NOT_FOUND = 203`). |
+| `0x2013` | `SetFilePointerEx(hFile, liDist, lpNewFilePointer, dwMoveMethod)` | Validates `dwMoveMethod` in `0..=2` (`FILE_BEGIN`, `FILE_CURRENT`, `FILE_END`), rejects negative target position (`0`, `131` `ERROR_NEGATIVE_SEEK`), updates `OpenFile.pos`, and writes `i64` result if `lpNewFilePointer != 0`. |
+| `0x2014` | `DeleteFileW(lpFileName)` | Normalizes UTF-16LE via `winpath::normalise_utf16`; refuses read-only bundle paths (`ERROR_ACCESS_DENIED = 5`); deletes `/tmp` or `/work` file (`ERROR_FILE_NOT_FOUND = 2` if absent; `ERROR_SHARING_VIOLATION = 32` or deferred unlink if open handle remains). |
+| `0x2015` | `GetFileAttributesW(lpFileName)` | Returns `FILE_ATTRIBUTE_READONLY` (`0x01`) / `FILE_ATTRIBUTE_DIRECTORY` (`0x10`) for bundle entries, `FILE_ATTRIBUTE_NORMAL` (`0x80`) / `0x10` for `/tmp`/`/work`, or `INVALID_FILE_ATTRIBUTES` (`0xFFFF_FFFF`, `ERROR_FILE_NOT_FOUND = 2`). |
+| `0x2016..0x202A` / Stubs | `kernel32.dll` CRT runtime (`VirtualQuery`, `GetEnvironmentVariableA`, `GetCommandLineA`, `SetLastError`, `TlsAlloc`/`TlsGetValue`/`TlsSetValue`/`TlsFree`, `GetModuleHandleW`/`A`, `GetModuleFileNameW`/`A`, `QueryPerformanceCounter`/`Frequency`, `GetSystemTimeAsFileTime`, `GetTickCount64`, `Sleep`, `MultiByteToWideChar`, `WideCharToMultiByte`, `GetFileType`, `CreateFileA`, `DeleteFileA`, `GetFileAttributesA`, critical section no-ops, `EncodePointer`/`DecodePointer`, `SetUnhandledExceptionFilter`, `IsDebuggerPresent`) | Clean-room runtime support backed by `clock_monotonic` (`79`), `time_now` (`78`), `SYS_SLEEP` (`15`), bridge-held `64`-slot TLS table, and sandboxed file/env helpers. |
+| `0x202B` | `GetFileSizeEx(hFile, lpFileSize)` | Validates writable `8`-byte `LARGE_INTEGER` at `lpFileSize` (`0` + `ERROR_INVALID_PARAMETER = 87` on null/unwritable pointer); rejects standard handles (`1..=3`) and invalid handle `0` or closed handles with `0` (`FALSE`) + `ERROR_INVALID_HANDLE = 6`; writes exact `i64` byte length of open bundle, `/tmp`, `/work`, or capability-scoped VFS file and returns `1` (`TRUE`). |
+| `0x2030..0x204E` / Stubs | `msvcrt.dll` CRT startup & stdio/stdlib (`__getmainargs`, `__iob_func`, `malloc`, `calloc`, `realloc`, `free`, `exit`, `_exit`, `_amsg_exit`, `abort`, `getenv`, `fopen`, `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `fflush`, `fputc`, `fputs`, `puts`, `printf`, `vprintf`, `fprintf`, `vfprintf`, `sprintf`, `snprintf`, `vsnprintf`, `remove`, `strerror`, `feof`, `ferror`, `fgets`, `_initterm`, `_initterm_e`, `_onexit`, `_cexit`, `_errno`, `localeconv`, `___lc_codepage_func`, `___mb_cur_max_func`, `__C_specific_handler`, `memcpy`/`memmove`/`memset`/`memcmp`/`strlen`/`strcmp`/`strncmp`/`strcpy`/`strncpy`/`wcslen`) | Bridges `mingw-w64` C console binaries without `-nostdlib` onto `ProcessHeap`, `ENV_VA`, `Files` / `VmoArena`, and `[daraja] out1/out2` streams; writable CRT globals (`_commode`, `_fmode`, `__initenv`, `_environ`, `__argc`, `__argv`) live in `STUB_DLL_DATA_VA` (`PROT_RW`). |
+
+**Personality 2 `W1b` Capability-Scoped Path & File Confinement Rules (28 Nov 2026).**
+- **Win32/CRT Path Normalization (`winpath::normalise_utf16` / `normalise_utf8`):** enforced across all path-taking Win32 and CRT calls (`CreateFileW`, `CreateFileA`, `DeleteFileW`, `DeleteFileA`, `GetFileAttributesW`, `GetFileAttributesA`, `fopen`, `remove`). Embedded NULs, control chars `0x01..=0x1F`, drive letters or ADS colons (`:`), UNC or device prefixes (`\\`, `//`), `< > " | ? *`, and unpaired UTF-16 surrogates return failure (`INVALID_HANDLE_VALUE` / `0` / `INVALID_FILE_ATTRIBUTES`) with `ERROR_INVALID_NAME = 123`. Any `..` root-escape traversal returns failure with `ERROR_PATH_NOT_FOUND = 3`.
+- **Capability Namespace Allowlist (checked BEFORE bundle/VFS lookup):** allowed normalized roots are strictly `tmp` (`tmp/<rel>`), `work` (`work/<rel>`), any explicitly granted app scope root, and read-only bundle data (`data` / `data/<rel>`, excluding `daraja/<rel>` control files). Any normalized path outside the granted roots (such as `/system/secret`, `/etc/<path>`, `/srv/<path>`, sibling app folders, or `daraja/<rel>`), as well as any write, create, or truncate flags against a read-only bundle entry, deterministically returns `INVALID_HANDLE_VALUE` (`-1`) / `FALSE` (`0`) with `ERROR_ACCESS_DENIED = 5` without probing or leaking path existence via `ERROR_FILE_NOT_FOUND = 2`.
+
+### 7.9 v0.5: AfriHost Inbound Server Sockets and Scoped VFS (`SC-8a`, Designed 26 Nov 2026; `SC-8b`, Designed 28 Nov 2026; `L2c / AfriGate`, Designed 28 Nov 2026)
+
+Stage `SC-8a` adds unprivileged ring-3 inbound server socket and scoped read-only VFS capabilities on x86-64 PC so
+`userland/afri-httpd` (HTTP/1.1 + ACME HTTP-01) and `userland/afri-dns` (authoritative-only UDP DNS) execute outside
+ring 0. Stage `SC-8b` widens the PC handle table (`N_CAPS = 16`, slots `0..15`), adds ring-3 TLS 1.3 termination (`:443`)
+alongside `:80` (`SRV_MAX_LISTENERS >= 4`, `SRV_MAX_CONNS >= 8`), and adds capability-scoped `afri-drive` object storage
+over `afrifs` V3. HTTP/1.1 parsing, URL canonicalization, ACME challenge validation, WebDAV/REST `/drive/` parsing, DNS
+wire decoding, and zone lookup run strictly in ring 3 (`#![forbid(unsafe_code)]` protocol crates); ring 0 never parses
+HTTP, WebDAV, TLS, or DNS wire bytes.
+
+**Error Codes (using §7.2 file error range `-32 to -63`, mapped from AFR-0011 §11.6 `-(31 + c)`).**
+- `-32` (`E_NOENT`): requested path does not exist inside the granted VFS scope.
+- `-33` (`E_NOTFILE`): target is a directory or non-regular entry rather than `KIND_FILE`.
+- `-37` (`E_NOSPC`): `afrifs` volume free blocks or mandatory `25%` free-space floor exhausted.
+- `-39` (`E_ROFS`): read-only volume, trial boot (`vfs::is_trial_ro() || trial::on_trial()`), or read-only file/scope.
+- `-41` (`E_IO`): disk or filesystem I/O failure during VFS operation or `fs.sync()`.
+
+**Inbound Port-Scoped `Grant::Net`, `EgressPolicy`, and `AfriWall` (`SC-8a` + `SC-10a`).**
+- `Grant::Net` carries outbound address-class bits (`classes: u8`, as §7.6 including bit 4 for `100.64.0.0/10` CGNAT)
+  alongside explicit inbound permissions: `listen_ports: [u16; 4]` (authorized TCP listening ports such as `443`,
+  `80`, `4401`, `0` for unused slots) and `udp_port: u16` (authorized UDP bound port, `0` for none).
+- `Grant::NetMulti` (and `NetRelay`) permit concurrent multi-socket S3 connections, lift the `4 MiB` `CONN_MAX_IN`
+  cumulative byte cutoff on long-lived multiplexed streams (preserving the `4 MiB` cap on single-connection `Grant::Net`),
+  and allow `tcp_send` (`73`) buffers up to `4,096` bytes, segmented on the wire to `<= MSS` (`1,460` B, or
+  `<= 1,452` B when `afrilink_is_pppoe(out_if)` is active) inside interrupt-open `srv_wait`/`net_wait`.
+- `EgressPolicy` (`Offline`, `LanOnly`, `AllowlistCidrs`, `FullWan`) composes with `Grant::Net` at both the syscall
+  capability boundary (`tcp_dial` call `72`, `dns_a` call `76`, `udp_send_to` call `84`) and the `AfriWall` L3/L4
+  forwarder (`kernel/src/pc/afriwall.rs`):
+  - `Offline`: `classes == 0`; refuses `tcp_dial` and `dns_a` with `E_PERM` and drops L3/L4 egress.
+  - `LanOnly`: permits private (`10/8`, `172.16/12`, `192.168/16`) and link-local (`169.254/16`) destinations only
+    (`classes = 0b00110`), refusing `100.64.0.0/10` CGNAT (bit 4) and public WAN (bit 0) with `E_PERM`.
+  - `AllowlistCidrs`: permits only explicitly listed `(CidrV4, port_min..=port_max, proto_mask)` destinations;
+    all other outbound destinations return `E_PERM`.
+  - `FullWan`: permits LAN, CGNAT (`100.64.0.0/10`, bit 4), and public WAN (`classes` includes `0b1_0111`), creating
+    stateful outbound conntrack entries.
+- Outbound operations (`tcp_dial` call `72` and `dns_a` call `76`) require `classes != 0` and an `EgressPolicy` match
+  (and for `tcp_dial`, the destination IP class bit present in `classes`). An inbound-only server daemon granted
+  `classes == 0` MUST be refused both `tcp_dial` and `dns_a` with `E_PERM`.
+- Inbound TCP listening (`tcp_listen`, call `80`) requires `port != 0` and `listen_ports.contains(&port)` (`E_PERM`
+  otherwise). Inbound UDP binding (`udp_bind`, call `82`) requires `port != 0 && port == udp_port` (`E_PERM` otherwise).
+  When `AfriWall` is active on `Zone::Wan`, unsolicited inbound frames are denied by default except established/related
+  conntrack replies, capability-registered local `SrvListener`/`SrvUdpSock`/`4401` ports, and explicit `DNAT` rules,
+  with BCP 38 anti-spoofing, RFC 1858 tiny-fragment refusal, `802.1Q` single-tag parsing (dropping nested QinQ tags),
+  per-source token-bucket rate limiting, fail-closed `SipHash-2-4` SYN-cookies keyed from `rng::fill_secret`, bounded
+  O(1) conntrack (`MAX_CONNTRACK = 4096`, `<= 8` probes per packet, lazy allocation), and `AfriRoute` SNAT/DNAT/Hairpin
+  NAT (`192.168.50.1` gateway rewrite on separate-host `DNAT`, `PassLocal` on local listeners, UDP `0x0000` to `0xFFFF`
+  fold, and `ttl <= 1` drop before decrement).
+- `Grant::VfsScope { scope }` grants access strictly confined to one kernel-mapped directory root on mounted `afrifs` V3 (`v1()`):
+  - `ScopeKind::Www`: read-only (`R_READ`, `grant_private = false`) `/srv/www`.
+  - `ScopeKind::AcmeChallenge`: read-only (`R_READ`, `grant_private = false`) `/srv/acme-challenge` (for `afri-httpd`).
+  - `ScopeKind::AcmeWrite`: read/write (`R_READ | R_WRITE`, `grant_private = false`) `/srv/acme-challenge` (held only by the ACME controller/provisioner, never by `afri-httpd`).
+  - `ScopeKind::Zones`: read-only (`R_READ`, `grant_private = false`) `/etc/afrihost/zones`.
+  - `ScopeKind::TlsKeys`: read-only (`R_READ`, `grant_private = true`) `/etc/afrihost/tls` (domain leaf certificate chain and private key; never reachable from `/srv/www` or `/srv/drive`).
+  - `ScopeKind::Drive`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/drive` (bucket paths `/srv/drive/<bucket>/...`, subject to the mandatory `25%` free-space floor and trial-boot read-only refusal).
+  - `ScopeKind::Mail`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/mail` (per-domain/user Maildir tree `<domain>/<user>/{tmp,new,cur}/<msg_id>`, subject to the mandatory `25%` free-space floor, trial-boot read-only refusal, and `fs.sync()` on delivery and `EXPUNGE`).
+  - `ScopeKind::MailKeys`: read-only (`R_READ`, `grant_private = true`) `/etc/afrihost/mail` (mail TLS chain/key, DKIM `Ed25519` seed, domain config, and salted iterated HMAC-SHA256 `users.auth` verifiers). `vfs_list` (`91`) MUST refuse `ScopeKind::TlsKeys`, `ScopeKind::MailKeys`, and `ScopeKind::Relay` with `E_PERM` (`-1`).
+  - `ScopeKind::AppWork { app: [u8; 32], app_len: u8 }`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/apps/<app>/work` (`<app>` validated to `1..=32` bytes of `[a-z0-9_-]`), subject to trial-boot read-only refusal, `heap_ok`, the mandatory `25%` free-space floor, zero symlinks/hardlinks, and `fs.sync()` durability.
+  No symlink traversal or `..` escape exists. On normal/release boots without `opt/afrisovera/test-grants`, an unmounted `v1()` MUST return `E_NOENT` (compiled-in fallback fixtures are restricted to `test-grants` boots).
+
+**Handle Kinds.**
+- `TcpListener { id: u32, port: u16 }` (`READ | WRITE | WAIT`, created by `tcp_listen`, closed by `tcp_close`).
+- `UdpSock { id: u32, port: u16 }` (`READ | WRITE | WAIT`, created by `udp_bind`, closed by `tcp_close`).
+- `VfsScope { scope }` (`READ` or `READ | WRITE`, granted at spawn only).
+- `GateSpawn` (`EXECUTE | WAIT`, granted at spawn only to `afri-httpd`, authorizing `SYS_AFRIGATE_CALL` `95`).
+- Accepted connections from `tcp_accept` produce `Kind::Conn { id }` (`READ | WRITE | WAIT`), compatible with `tcp_send`,
+  `tcp_recv`, and `tcp_close`. Closing a `TcpListener`, `UdpSock`, or `Conn` via `tcp_close` (call `75`) releases its
+  kernel socket slot and clears the process handle entry; exiting or faulting releases all kernel sockets held by `pid`.
+
+**Calls (`80..=86`).**
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 80 | `tcp_listen` | `net_h, port, backlog` | `listener_h` | `E_BADHANDLE`; `E_PERM` (`net_h` wrong kind/rights or `port` not in `listen_ports`); `E_INVAL` (`port == 0` or `port > 65535` or `backlog == 0`); `E_WOULDBLOCK` (port already bound); `E_NOMEM` (handle or listener table full) |
+| 81 | `tcp_accept` | `listener_h, peer_out_ptr, timeout_ms` | `conn_h` | `E_BADHANDLE`; `E_PERM` (wrong kind/rights); `E_FAULT` (`peer_out_ptr` 8-byte range not writable user memory); `E_WOULDBLOCK` (deadline expired); `E_CANCELED` (window close requested); `E_NOMEM` (handle table full); `E_NOROUTE` (no active NIC/lease). Writes `[ipv4: [u8; 4], port_be: [u8; 2], 0, 0]` to `peer_out_ptr` via `uaccess` and yields with interrupts enabled while waiting |
+| 82 | `udp_bind` | `net_h, port` | `udp_h` | `E_BADHANDLE`; `E_PERM` (`net_h` wrong kind/rights or `port != udp_port`); `E_INVAL` (`port == 0` or `port > 65535`); `E_WOULDBLOCK` (port already bound); `E_NOMEM` |
+| 83 | `udp_recv_from` | `udp_h, buf_ptr, cap, addr_out_ptr, timeout_ms` | `nbytes` | `E_BADHANDLE`; `E_PERM`; `E_INVAL` (`cap == 0`); `E_FAULT` (`buf_ptr[..min(cap, 512)]` or `addr_out_ptr[..8]` not writable user memory, checked before wait); `E_TOOBIG` (datagram exceeds `cap`); `E_WOULDBLOCK` (timeout); `E_CANCELED`; `E_NOROUTE`. Writes `[src_ip: [u8; 4], src_port_be: [u8; 2], 0, 0]` and payload via `uaccess` |
+| 84 | `udp_send_to` | `udp_h, buf_ptr, len, addr_ptr` | `nbytes` | `E_BADHANDLE`; `E_PERM`; `E_INVAL` (`len == 0`, `len > 512`, or `dst_port == 0`); `E_FAULT` (`buf_ptr[..len]` or `addr_ptr[..8]` not readable user memory); `E_NOROUTE` (no NIC/ARP). Reads `[dst_ip: [u8; 4], dst_port_be: [u8; 2], 0, 0]` and payload via `uaccess` |
+| 85 | `vfs_stat` | `scope_h, rel_ptr, rel_len, size_out_ptr` | `0` | `E_BADHANDLE`; `E_PERM` (`scope_h` not `VfsScope` with `READ`); `E_INVAL` (`rel_len == 0 || rel_len > 128`, non-UTF-8, NUL, `\`, control bytes, leading/trailing `/`, `.` or `..` segments); `E_FAULT` (`rel_ptr` not readable or `size_out_ptr[..8]` not writable); `E_NOENT`; `E_NOTFILE`. Writes exact `u64` little-endian file size via `uaccess` |
+| 86 | `vfs_read` | `scope_h, rel_ptr, rel_len, offset, buf_ptr, cap` | `nbytes` | `E_BADHANDLE`; `E_PERM`; `E_INVAL` (bad relative path or `cap == 0 || cap > 4096`); `E_FAULT` (`rel_ptr` not readable or `buf_ptr[..cap]` not writable); `E_NOENT`; `E_NOTFILE`. Streams `<= 4096` bytes via uncached storage read (`Fs::read_at_uncached`) and copies via `uaccess` |
+
+Every pointer passed to `81`, `83`, `84`, `85`, `86`, `87`, `88`, `89`, `90`, `91`, `92`, `93`, `94`, and `95` MUST be validated with `user_range` and `user_pages_ok` and
+copied through `pc/uaccess.rs` inside SMAP bounds, and MUST be covered in `proc_prog_uptr` and `scripts/pc-userptr-test.sh`.
+
+**Narrow LAN DHCPv4 and Router Advertisement Capability (`Grant::LanDhcpRa`, `SC-11b`, Designed 27 Nov 2026).**
+- `Grant::LanDhcpRa` spawns ring-3 `userland/afri-dhcpd` with a scoped `Kind::Net` handle (`classes = 0`,
+  `listen_ports = [0, 0]`, `udp_port = 67`, `egress = EgressPolicy::Offline`, `lan_dhcp_ra = true`).
+- **Zero raw WAN access and zero ambient filesystem authority:** `tcp_dial` (`72`), `dns_a` (`76`), and `tcp_listen`
+  (`80`) MUST return `E_PERM`; `udp_bind` (`82`) permits only port `67` (`E_PERM` otherwise) and accepts client
+  requests exclusively from `Zone::Lan`, `Zone::Guest`, and `Zone::IoT` (or tagged `802.1Q` VLANs on LAN trunk
+  interfaces, never `Zone::Wan`).
+- `udp_recv_from` (`83`) writes `[src_ip: [u8; 4], src_port_be: [u8; 2], vlan_id_be: [u8; 2]]` to `addr_out_ptr`
+  when the socket was bound from `Grant::LanDhcpRa` (`vlan_id == 0` for untagged LAN; non-zero for `802.1Q` VID).
+- `udp_send_to` (`84`) reads `[dst_ip: [u8; 4], dst_port_be: [u8; 2], vlan_id_be: [u8; 2]]`, permits only
+  `dst_port == 68` (or `546`) and `dst_ip == 255.255.255.255` or RFC 1918 LAN/VLAN targets (`E_PERM` for WAN,
+  CGNAT `100.64.0.0/10`, `127/8`, or `0/8`), and transmits strictly on LAN/VLAN interfaces (tagged `0x8100` when
+  `vlan_id > 1`, never on `Zone::Wan`).
+- Additional calls for `Grant::LanDhcpRa`:
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 87 | `lan_ra_send` | `net_h, vlan_id, ra_ptr, ra_len` | `0` | `E_BADHANDLE`; `E_PERM` (`net_h` not `Grant::LanDhcpRa`); `E_INVAL` (`vlan_id > 4094`, `ra_len < 16 || ra_len > 512`, or payload not ICMPv6 `type == 134, code == 0`); `E_FAULT` (`ra_ptr[..ra_len]` not readable user memory); `E_NOROUTE` (no LAN interface). Sends an IPv6 link-local (`fe80::1 -> ff02::1`, hop limit `255`) ICMPv6 Router Advertisement onto LAN/VLAN interfaces only |
+| 88 | `lan_pd_get` | `net_h, out_ptr` | `0` | `E_BADHANDLE`; `E_PERM` (`net_h` not `Grant::LanDhcpRa`); `E_FAULT` (`out_ptr[..24]` not writable user memory). Writes `[pd_prefix: [u8; 16], pd_len: u8, active: u8, reserved: [u8; 2], dns_ip: [u8; 4]]` via `uaccess` from the active `AfriLink` `/56` `DHCPv6 IA_PD` state and LAN DNS IP |
+
+**Scoped Write, Delete, and List Calls (`89..=91`, `SC-8b`, Designed 28 Nov 2026).**
+- Calls `89` and `90` require a `VfsScope` handle with `R_WRITE` (`ScopeKind::Drive` or `ScopeKind::AcmeWrite`), refuse trial boots (`vfs::is_trial_ro() || trial::on_trial() || fs.is_read_only()`) with `E_ROFS` (`-39`), enforce the mandatory `25%` `afrifs` V3 free-space floor (`info.free_blocks * 4 > info.area_blocks` plus `vfs::heap_ok`, returning `E_NOSPC` `-37`), and call `fs.sync()` on committed mutations for power-cut CoW durability.
+- Call `91` (`vfs_list`) requires `R_READ` on `VfsScope`, accepts `rel_len == 0` (scope root) or `1..=128` (subdirectory), and writes newline-delimited `F\t<name>\t<size>\n` or `D\t<name>\t0\n` records via `uaccess`.
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 89 | `vfs_write_at` | `scope_h, rel_ptr, rel_len, offset, buf_ptr, len` | `nbytes` | `E_BADHANDLE`; `E_PERM` (not `VfsScope` with `R_WRITE`); `E_INVAL` (bad relative path, `len > 4096`, `len == 0 && offset != 0`, or `offset + len > 16 MiB`); `E_FAULT` (`rel_ptr` or `buf_ptr[..len]` not readable user memory); `E_ROFS`; `E_NOSPC`; `E_NOTFILE`; `E_IO`. Offset `0` creates missing parent folders inside scope and truncates/creates the file before writing `len` bytes and calling `fs.sync()`; `offset > 0` writes at `offset <= size` and calls `fs.sync()` |
+| 90 | `vfs_delete` | `scope_h, rel_ptr, rel_len` | `0` | `E_BADHANDLE`; `E_PERM` (not `VfsScope` with `R_WRITE`); `E_INVAL` (bad relative path); `E_FAULT` (`rel_ptr` not readable user memory); `E_ROFS`; `E_NOENT`; `E_NOTFILE`; `E_IO`. Unlinks regular file inside scope and calls `fs.sync()` |
+| 91 | `vfs_list` | `scope_h, rel_ptr, rel_len, buf_ptr, cap` | `nbytes` | `E_BADHANDLE`; `E_PERM` (not `VfsScope` with `R_READ`, or `ScopeKind::TlsKeys` / `ScopeKind::MailKeys` / `ScopeKind::Relay`); `E_INVAL` (`rel_len > 128`, bad relative path, or `cap == 0 || cap > 4096`); `E_FAULT` (`rel_ptr` not readable when `rel_len > 0`, or `buf_ptr[..cap]` not writable user memory); `E_NOENT`; `E_NOTFILE` |
+
+**AfriHost SC-8c Mail Directory, Atomic Rename, and DNS MX Calls (`92..=94`, Designed 28 Nov 2026).**
+- `SRV_MAX_LISTENERS` is widened from `4` to `8` and `SRV_MAX_CONNS` from `12` to `16` so `afri-httpd` (`:80`, `:443`) and `afri-mail` (`:25` SMTP+`STARTTLS`, `:465` SMTPS, `:993` IMAPS) co-host concurrently inside `afrihost_run`.
+- Every pointer passed to `92`, `93`, and `94` MUST pass `user_range` and `uaccess::user_pages_ok` / `from_user` / `to_user` (`pc-userptr` and `uaccess-audit.sh`).
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 92 | `vfs_mkdir` | `scope_h, rel_ptr, rel_len` | `0` | `E_BADHANDLE`; `E_PERM` (not `VfsScope` with `R_WRITE`); `E_INVAL` (`rel_len == 0 \|\| rel_len > 128` or bad relative path); `E_FAULT` (`rel_ptr` not readable user memory); `E_ROFS` (`is_trial_ro()`); `E_NOSPC` (`heap_ok` or `25%` free-space floor); `E_NOTFILE`; `E_IO`. Creates missing parent folders and target directory inside scope (idempotent if directory already exists) and commits via `fs.sync()` |
+| 93 | `vfs_rename` | `scope_h, old_ptr, old_len, new_ptr, new_len` | `0` | `E_BADHANDLE`; `E_PERM` (not `VfsScope` with `R_WRITE`); `E_INVAL` (bad relative paths or `old == new`); `E_FAULT` (`old_ptr` or `new_ptr` not readable user memory); `E_ROFS`; `E_NOSPC`; `E_NOENT`; `E_NOTFILE`; `E_NOTEMPTY` (`-36` on non-empty target directory overwrite); `E_IO`. Atomically moves a file or empty directory within the same `VfsScope` and commits via `fs.sync()` |
+| 94 | `dns_mx` | `net_h, name_ptr, name_len, out_ptr, out_cap, timeout_ms` | `nbytes` | `E_BADHANDLE`; `E_PERM` (not `Kind::Net`, `classes == 0`, or `EgressPolicy` denies DNS/`Offline`); `E_INVAL` (`name_len == 0 \|\| name_len > 253`, invalid DNS hostname, or `out_cap == 0`); `E_FAULT` (`name_ptr` not readable or `out_ptr[..min(out_cap, 253)]` not writable user memory); `E_TOOBIG` (selected MX hostname exceeds `out_cap`); `E_WOULDBLOCK` (existing single-socket `Grant::Net` open); `E_CANCELED`; `E_NOROUTE`; `E_PEERCLOSED`. Queries UDP `53` `QTYPE = MX (15)`, checks reply via `pc/dnscheck.rs`, and writes the lowest-preference valid ASCII MX target hostname (`<= 253` B) into `out_ptr` via `uaccess` |
+
+**AfriGate Dynamic App Execution (`95`, `L2c`, Designed 28 Nov 2026).**
+- `Grant::GateSpawn` (slot `7` in `afri-httpd`'s handle table, `grant_private = false`) authorizes `SYS_AFRIGATE_CALL` (`95`).
+- Non-reentrant execution contract: `SYS_AFRIGATE_CALL` validates `req_ptr[..req_len]` (`<= 8 KiB`) and `resp_ptr[..resp_cap]` (`<= 16 KiB`, writable via `user_pages_ok(..., true)`) before loading `/srv/apps/<cell>/` via `on_vfs` (returning to the caller's `KSTACK` with `NET_ON == false` prior to spawning). For Daraja `L2c` cells (`DARAJA02` bundle), the kernel checks `foreign::pair().is_none()` (`E_WOULDBLOCK` if busy), spawns `(bridge_slot, foreign_slot)` inside the widened `8`-slot `PROCS` table (`N = 8`, with `ps` preserving `6` slots when extra slots `5..8` are `Free`) with `ScopeKind::AppWork { app, app_len }` and `0` `Grant::Net` (`EgressPolicy::Offline`, `32 MiB` memory cap), redirects worker `fd 1` stdout into a heap-boxed `GateJob` (`<= 16 KiB`), transitions the caller to `State::WaitGate`, and yields via `switch(f)` in the top-level `run_all()` loop. For `.nia` WASM cells, the kernel runs the bounded interpreter with interrupts open (`<= 32 MiB` cap, `timeout_ms.clamp(1, 5000)`).
+- On worker completion or deadline expiry (`monotonic_ns() >= GateJob.deadline_ns` or `Ctrl+C`), the kernel immediately terminates and reaps ONLY `(foreign_slot, bridge_slot)` (freeing `CR3`, frames, `VMO_RESERVED`, `KSTACKS`, and `foreign::forget`), switches to the caller's `root` (`mmu::switch_to`) to copy `GateJob.stdout_buf` into `resp_ptr` via `uaccess::to_user` (or `E_WOULDBLOCK` on timeout), volatile-wipes `GateJob` via `drbg::wipe`, writes `procs()[caller_pid].frame.rax`, and transitions the caller back to `State::Runnable`.
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 95 | `afrigate_call` | `gate_h, req_ptr, req_len, resp_ptr, resp_cap, timeout_ms` | `resp_len` | `E_BADHANDLE`; `E_PERM` (`gate_h` not `GateSpawn`); `E_INVAL` (`req_len == 0 || req_len > 8192`, `resp_cap == 0 || resp_cap > 16384`, bad serialized header/cell name); `E_FAULT` (`req_ptr[..req_len]` not readable or `resp_ptr[..resp_cap]` not writable user memory); `E_NOENT` (unknown `<cell>` under `/srv/apps/<cell>/`); `E_WOULDBLOCK` (worker pair busy or `timeout_ms.clamp(1, 5000)` deadline exceeded); `E_NOMEM` (slot/frame/VMO exhaustion); `E_IO` |
 
 ## 8. Security considerations
 

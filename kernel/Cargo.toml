@@ -40,23 +40,32 @@ releaseguard-plant = ["release"]
 # Test images only: the bundled test apps tone.wasm (sound, N-A1a) and filetest.wasm (files, A2). The suites that
 # use them build into target/test-apps; a shipped image never carries them (the architect, A2 change 2).
 test-apps = []
+# Bench images only (wasmbench): the bench apps in kernel/src/bench (Ngoma's two, Hesabu's eight; about 116 KiB). Built
+# into target/bench-apps by wasm-bench; a release build refuses the feature (pc/update.rs), and a normal build leaves
+# them out, so no image hashes or carries them (the architect, 22 Nov).
+bench-apps = []
 # Test images only (Daraja stage 0 step 3, suite pc-compat0): the Linux bridge program and three bundles (hello0, fault0,
 # bench0), built by the cloud job and found through DARAJA_BRIDGE_BIN and DARAJA_BUNDLE_DIR at compile time; the shell
 # command `linux <name>` runs one. A shipped image never carries them.
 compat0 = []
+# Test images only (Daraja stage W0, suite pc-win0): the Windows bridge program and W0 test bundles, built by the
+# cloud job and found through DARAJA_WIN_BRIDGE_BIN and DARAJA_WIN_BUNDLE_DIR at compile time; the shell command
+# `win <name>` runs one. A shipped image never carries them.
+win0 = []
 # The PC test image for Wi-Fi (W4b, suite pc-wifi-sim): a pretend radio and access point (pc/wifisim.rs) over the
 # e1000 uplink, so `wifi scan`, `wifi connect`, DHCP and traffic run in QEMU. Never in a normal or release build.
 wifi-sim = []
 
 [dependencies]
+# AFR-0011 V3: the file system (format 3, AFRIVFS2), our own path crate with no dependencies and no unsafe code, on
+# both kernels. Without its `harness` feature, so the kernel carries neither the RAM disk nor the fuzz entry points.
+afrifs = { path = "../afrifs", default-features = false }
 # ADR 0007 (kernel dependencies): third-party crates for CRYPTOGRAPHIC PRIMITIVES only, exact `=` pins, no
 # default features, confined to kernel/src/mesh/. They arrive through our own path crates, which hold the pins:
 # mesh-noise / mesh-hpke -> x25519-dalek =2.0.1, ed25519-dalek =2.1.1, chacha20poly1305 =0.10.1. Protocol
 # logic (Noise state machine, HPKE key schedule, AFR-0009 framing) is ours. Cargo.lock is committed.
-#
-# ARM only: the mesh module is in the ARM kernel only (Phase 0), and the PC kernel's x86_64-unknown-uefi target
-# cannot build poly1305's x86 SIMD backend (measured in the cloud, 10 Nov 2026). The PC binary links none of them.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+# Both aarch64-unknown-none and x86_64-unknown-uefi link them (UEFI builds with software-only cfg flags in
+# .cargo/config.toml and sha2 force-soft in mesh-hpke, checked by scripts/pc-nosimd-check.sh).
 mesh-crypto = { path = "../mesh-crypto" }
 mesh-noise = { path = "../mesh-noise" }
 mesh-hpke = { path = "../mesh-hpke" }

@@ -20,6 +20,10 @@ mod html;
 mod http;
 #[path = "../../../kernel/src/dira/url.rs"]
 mod url;
+// M2 (HTTPS): Dira's heap and its TLS 1.3 crypto provider (DIRA_M2_BUILD_PLAN.md)
+extern crate alloc;
+mod heap;
+mod tls;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
@@ -124,8 +128,8 @@ impl Num {
 // --------------------------------------------------------------------------------------- the kernel's block --
 
 const USER_BASE: u64 = 0x100_0000_0000;
-const DATA_VA: u64 = USER_BASE + 0x2_0000;
-const FILE_VA: u64 = USER_BASE + 0x2_4000;
+const DATA_VA: u64 = USER_BASE + 0x10_0000;
+const FILE_VA: u64 = USER_BASE + 0x10_4000;
 const BLOCK_MAGIC: u32 = 0x4E50_5344; // "DSPN"
 const MODE_TEXT: u8 = 1;
 /// The kernel was started by the test rig (fw_cfg opt/afrisovera/test-grants): the two test addresses below work.
@@ -142,14 +146,15 @@ struct Block {
     mode: u8,
     cell_h: u8,
     net_h: u8,
-    _r0: u8,
+    rand_h: u8,
     arg_len: u32,
     file_len: u32,
     tsc_hz: u64,
     /// written by the kernel when it ends a wait with E_CANCELED: the TSC when it saw the stop, and which stop
     stop_tsc: u64,
     stop_kind: u32,
-    _r1: [u8; 28],
+    time_h: u8,
+    _r1: [u8; 27],
     arg: [u8; 512],
 }
 
@@ -292,9 +297,101 @@ extern "C" fn dira_main() -> ! {
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
+    // SAFETY: Dira is one thread; the allocator sets the flag before it returns null, and nothing clears it.
+    if unsafe { (*heap_slot()).out_of_memory } {
+        // the architect's condition 1c (b): the line, then one exit; nothing restarts Dira by itself
+        out(&[b"dira: Dira ran out of memory loading this page; it has closed"]);
+        exit(71);
+    }
     out(&[b"dira: Dira stopped on an internal error (a check in its code failed)"]);
     exit(70);
 }
+
+// ---------------------------------------------------------------------------------------------- the heap --
+
+/// The heap's arena: one memory object, mapped at the first allocation (M2; the measured high-water mark is printed in
+/// Dira's diag line, and the free-heap check before an https load keeps this from running out).
+const HEAP_BYTES: u64 = 512 * 1024;
+const HEAP_SLOT_VA: u64 = DATA_VA + 4032;
+
+#[repr(C)]
+struct HeapSlot {
+    heap: Option<heap::Heap<'static>>,
+    base: usize,
+    failed: bool,
+    out_of_memory: bool,
+}
+
+unsafe fn heap_slot() -> *mut HeapSlot {
+    HEAP_SLOT_VA as *mut HeapSlot
+}
+
+/// The heap, mapped on first use; None if the kernel gave no memory (then every allocation fails, plainly).
+fn heap() -> Option<&'static mut heap::Heap<'static>> {
+    // SAFETY: Dira is one thread and never allocates from an interrupt; HEAP_SLOT_VA is at the top of the zeroed
+    // read-write data page, and the arena is mapped read-write for HEAP_BYTES.
+    unsafe {
+        let hs = &mut *heap_slot();
+        if hs.heap.is_none() && !hs.failed {
+            let h = sys(SYS_VMO_CREATE, HEAP_BYTES, 0, 0, 0, 0);
+            let at = if h >= 0 { sys(SYS_VMO_MAP, h as u64, 0, HEAP_BYTES, 3, 0) } else { h };
+            if at <= 0 {
+                hs.failed = true;
+                return None;
+            }
+            hs.base = at as usize;
+            let mem = core::slice::from_raw_parts_mut(at as *mut u8, HEAP_BYTES as usize);
+            hs.heap = Some(heap::Heap::new(mem));
+        }
+        hs.heap.as_mut()
+    }
+}
+
+/// Free heap an https load needs before it starts (condition 1c (a)): rustls joins handshake messages up to its own
+/// fixed 64 KiB limit, plus tls.rs's two buffers and the connection's own state. A floor from rustls's limits, until
+/// the high-water mark measured on real sites (+25%) replaces it where that is larger.
+const HTTPS_HEAP_NEED: usize = 64 * 1024 + tls::IN_MAX + tls::OUT_MAX + 64 * 1024;
+
+fn heap_room_for_https() -> bool {
+    heap().map_or(false, |h| h.largest_free() >= HTTPS_HEAP_NEED)
+}
+
+struct DiraAlloc;
+
+// SAFETY: every pointer handed out is hs.base plus an offset heap.rs gave for at least `size` bytes at `align`
+// (up to a page), in the arena, never overlapping another live one (heap.rs's model test); dealloc and realloc only
+// take pointers this allocator gave.
+unsafe impl core::alloc::GlobalAlloc for DiraAlloc {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        let hs = &mut *heap_slot();
+        match heap().and_then(|h| h.alloc(l.size(), l.align())) {
+            Some(off) => (hs.base + off) as *mut u8,
+            None => {
+                hs.out_of_memory = true;
+                core::ptr::null_mut()
+            }
+        }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
+        let base = (*heap_slot()).base;
+        if let Some(h) = heap() {
+            h.free(p as usize - base);
+        }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: core::alloc::Layout, new: usize) -> *mut u8 {
+        let hs = &mut *heap_slot();
+        match heap().and_then(|h| h.realloc(p as usize - hs.base, new, l.align())) {
+            Some(off) => (hs.base + off) as *mut u8,
+            None => {
+                hs.out_of_memory = true;
+                core::ptr::null_mut()
+            }
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOC: DiraAlloc = DiraAlloc;
 
 // ------------------------------------------------------------------------------------------------- the pages --
 
@@ -517,13 +614,13 @@ fn load(start: Loc) {
     let mut hops: Buf<72> = Buf::new();
     for hop in 0..=5 {
         s.loc = Some(Loc::Net(u));
-        if u.https {
+        // condition 1c (a): a secure page starts only with room for all of it, never to run out half way
+        if u.https && !heap_room_for_https() {
             message_page(&[
-                b"Secure pages (https://) are not supported yet.",
-                b"They come when Dira runs as its own protected program, outside the system's core.",
-                b"If the site also answers on plain http://, type that address with g.",
+                b"There is not enough free memory to open a secure page now.",
+                b"Close Dira and start it again, then open the page.",
             ]);
-            return set_status(&[b"https is not supported yet"]);
+            return set_status(&[b"not enough memory for a secure page"]);
         }
         if block().net_h == NONE_H {
             message_page(&[b"This device has no network card Dira can use."]);
@@ -577,44 +674,107 @@ fn load(start: Loc) {
         let conn = c as u64;
         s.resp.reset();
         s.page.reset();
-        let sent = sys(SYS_TCP_SEND, conn, req.as_ptr() as u64, n as u64, 0, 0);
         let mut started = false;
-        let mut err: i64 = if sent < 0 { sent } else { 0 };
-        let mut seg = [0u8; SEG];
-        let until = t0 + WAIT_MS;
-        while err == 0 {
-            let r = sys(SYS_TCP_RECV, conn, seg.as_mut_ptr() as u64, SEG as u64, 50, 0);
-            if r == 0 {
-                break; // the server closed: the page is all here
-            }
-            if r == E_WOULDBLOCK {
-                if keys_say_stop() {
-                    break;
+        let mut err: i64 = 0;
+        let mut tls_fail: Option<tls::TlsFail> = None;
+        if u.https {
+            // M2: the same dial, the same request and the same page sink, through TLS 1.3 (tls.rs)
+            let until = t0 + WAIT_MS;
+            let net_err = core::cell::Cell::new(0i64);
+            let host_s = core::str::from_utf8(host).unwrap_or("");
+            let send = |b: &[u8]| -> bool {
+                for ch in b.chunks(REQ_MAX) {
+                    let r = sys(SYS_TCP_SEND, conn, ch.as_ptr() as u64, ch.len() as u64, 0, 0);
+                    if r != ch.len() as i64 {
+                        if r < 0 {
+                            net_err.set(r);
+                        }
+                        return false;
+                    }
                 }
-                if ms_now() >= until {
-                    break;
-                }
-                continue;
-            }
-            if r < 0 {
-                err = r;
-                break;
-            }
-            let (resp, html, page) = (&mut s.resp, &mut s.html, &mut s.page);
-            let mut full = false;
-            let mut sink = |rr: &Resp, bytes: &[u8]| {
-                if !started {
-                    html.start(rr.kind == Kind::Text, rr.latin1);
-                    started = true;
-                }
-                html.feed(page, bytes);
-                if page.cut {
-                    full = true;
+                true
+            };
+            let recv = |b: &mut [u8]| -> Option<usize> {
+                loop {
+                    let want = b.len().min(SEG);
+                    let r = sys(SYS_TCP_RECV, conn, b.as_mut_ptr() as u64, want as u64, 50, 0);
+                    if r == E_WOULDBLOCK {
+                        if keys_say_stop() || ms_now() >= until {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if r < 0 {
+                        net_err.set(r);
+                        return None;
+                    }
+                    return Some(r as usize);
                 }
             };
-            let more = resp.feed(&seg[..r as usize], &mut sink);
-            if !more || full {
-                break; // the answer is complete, or the page holds all it can: read no more
+            let began = core::cell::Cell::new(false);
+            let (resp, html, page) = (&mut s.resp, &mut s.html, &mut s.page);
+            let sink = |bytes: &[u8]| -> bool {
+                let mut full = false;
+                let mut each = |rr: &Resp, b2: &[u8]| {
+                    if !began.get() {
+                        html.start(rr.kind == Kind::Text, rr.latin1);
+                        began.set(true);
+                    }
+                    html.feed(page, b2);
+                    if page.cut {
+                        full = true;
+                    }
+                };
+                let more = resp.feed(bytes, &mut each);
+                more && !full
+            };
+            if let Err(f) = tls::https_get(host_s, &req[..n], send, recv, sink) {
+                // a connection that broke mid-page goes the plain way below (what arrived stays, with the reason)
+                if f != tls::TlsFail::Network {
+                    tls_fail = Some(f);
+                }
+            }
+            started = began.get();
+            err = net_err.get();
+        } else {
+            let sent = sys(SYS_TCP_SEND, conn, req.as_ptr() as u64, n as u64, 0, 0);
+            err = if sent < 0 { sent } else { 0 };
+            let mut seg = [0u8; SEG];
+            let until = t0 + WAIT_MS;
+            while err == 0 {
+                let r = sys(SYS_TCP_RECV, conn, seg.as_mut_ptr() as u64, SEG as u64, 50, 0);
+                if r == 0 {
+                    break; // the server closed: the page is all here
+                }
+                if r == E_WOULDBLOCK {
+                    if keys_say_stop() {
+                        break;
+                    }
+                    if ms_now() >= until {
+                        break;
+                    }
+                    continue;
+                }
+                if r < 0 {
+                    err = r;
+                    break;
+                }
+                let (resp, html, page) = (&mut s.resp, &mut s.html, &mut s.page);
+                let mut full = false;
+                let mut sink = |rr: &Resp, bytes: &[u8]| {
+                    if !started {
+                        html.start(rr.kind == Kind::Text, rr.latin1);
+                        started = true;
+                    }
+                    html.feed(page, bytes);
+                    if page.cut {
+                        full = true;
+                    }
+                };
+                let more = resp.feed(&seg[..r as usize], &mut sink);
+                if !more || full {
+                    break; // the answer is complete, or the page holds all it can: read no more
+                }
             }
         }
         // close it at once: a page Dira stopped reading must not hold the shell (DIRA_OPEN_SLOW_CLOSE.md); a load the
@@ -622,6 +782,10 @@ fn load(start: Loc) {
         let how = if s.stop != Stop::No { 1 } else { 0 };
         sys(SYS_TCP_CLOSE, conn, how, 0, 0, 0);
         s.resp.closed();
+        if let Some(f) = tls_fail {
+            message_page(&[f.text()]);
+            return set_status(&[b"secure page refused"]);
+        }
         if err == E_CANCELED {
             canceled();
         }
@@ -651,7 +815,19 @@ fn load(start: Loc) {
                 return set_status(&[b"too many redirects"]);
             }
             match url::resolve(&u, s.resp.location.get()) {
-                Ok(Some(next)) if !next.https => {
+                // a secure page never takes Dira to a page that is not secure by itself (M2: no silent downgrade)
+                Ok(Some(next)) if u.https && !next.https => {
+                    let mut shown = Shown::new();
+                    url::show(&next, &mut shown);
+                    message_page(&[
+                        b"The secure page sent Dira to a page that is not secure (http://), and Dira did not go there by itself:",
+                        shown.get(),
+                        b"If you trust it, follow it as link 1 (type 1, then Enter).",
+                    ]);
+                    s.page.add_link(shown.get());
+                    return set_status(&[b"redirect to a page that is not secure not followed"]);
+                }
+                Ok(Some(next)) => {
                     from = Some(ip);
                     u = next;
                     continue;
@@ -763,6 +939,49 @@ fn parse_loc(arg: &[u8]) -> Result<Loc, &'static str> {
         return Ok(Loc::File(n));
     }
     url::parse(a).map(Loc::Net)
+}
+
+fn parse_bar_input(arg: &[u8]) -> Result<Loc, &'static str> {
+    let a = arg.trim_ascii();
+    if a.is_empty() {
+        return parse_loc(a);
+    }
+    let has_scheme = (a.len() >= 7 && a[..7].eq_ignore_ascii_case(b"http://"))
+        || (a.len() >= 8 && a[..8].eq_ignore_ascii_case(b"https://"))
+        || a.starts_with(b"file:")
+        || a.starts_with(b"dira:")
+        || a.contains(&b':');
+    if has_scheme {
+        return parse_loc(a);
+    }
+    let mut full: Buf<{ url::PATH_MAX }> = Buf::new();
+    let is_search = a.contains(&b' ') || !a.contains(&b'.');
+    if is_search {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        if !full.push(b"https://lite.duckduckgo.com/lite/?q=") {
+            return Err("the search query is too long");
+        }
+        for &ch in a {
+            let ok = if ch == b' ' {
+                full.push_byte(b'+')
+            } else if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' || ch == b'.' {
+                full.push_byte(ch)
+            } else {
+                full.push(&[b'%', HEX[(ch >> 4) as usize], HEX[(ch & 15) as usize]])
+            };
+            if !ok {
+                return Err("the search query is too long");
+            }
+        }
+        return parse_loc(full.get());
+    }
+    if a.iter().all(|c| c.is_ascii_digit() || *c == b'.') {
+        return parse_loc(a);
+    }
+    if !full.push(b"https://") || !full.push(a) {
+        return Err("the address is too long");
+    }
+    parse_loc(full.get())
 }
 
 /// The test rig's two addresses (suite pc-dira-proc), refused as addresses anywhere else: `dira:crash` runs an invalid
@@ -903,12 +1122,22 @@ fn draw_bar(w: &Win) {
     }
     r.put(b" ", A_BAR);
     r.put(shown.get(), A_BAR); // the address Dira built and checked; nothing from the page reaches row 0
-    if matches!(s.loc, Some(Loc::Net(_))) {
-        let note = b"plain HTTP, not private ";
-        if r.n + note.len() + 2 <= w.cols {
-            r.n = w.cols - note.len();
-            r.put(note, A_BAR_DIM);
+    let (hint, alt_hint): (&[u8], &[u8]) = match &s.loc {
+        Some(Loc::Net(u)) => {
+            if u.https {
+                (b"TLS 1.3 | Click or g: Go ", b"secure (TLS 1.3) ")
+            } else {
+                (b"HTTP | Click or g: Go ", b"plain HTTP, not private ")
+            }
         }
+        Some(Loc::File(_)) | None => (b"Click bar or press g: Go ", b"g: Go "),
+    };
+    if r.n + hint.len() + 2 <= w.cols {
+        r.n = w.cols - hint.len();
+        r.put(hint, A_BAR_DIM);
+    } else if r.n + alt_hint.len() + 2 <= w.cols {
+        r.n = w.cols - alt_hint.len();
+        r.put(alt_hint, A_BAR_DIM);
     }
     r.show(0);
     cursor(0, 0, 0);
@@ -923,11 +1152,10 @@ fn draw_foot(w: &Win) {
             r.put(s.typed.get(), A_FOOT_HOT);
             r.put(b"   Enter goes, Esc cancels", A_FOOT);
         }
-        Mode::Address => r.put(b" Type an address. Enter goes, Esc cancels", A_FOOT),
+        Mode::Address => r.put(b" Type site (bbc.co.uk) or search words. Enter goes, Esc cancels", A_FOOT),
         Mode::Browse => {
-            r.put(b" ", A_FOOT);
+            r.put(b" g:Go/Search  1-9+Enter:link  j/k:scroll  h:back  q:quit | ", A_FOOT);
             r.put(s.status.get(), A_FOOT_HOT);
-            r.put(b"   Space/b j/k  N Enter link  g go  h back  r reload  q quit", A_FOOT);
         }
     }
     r.show(w.rows.saturating_sub(1));
@@ -985,6 +1213,12 @@ fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
     set_status(&[b"Loading ", shown.get()]);
     draw_all(w);
     load(to);
+    if s.resp.status == 200 && s.resp.kind == Kind::Html && s.page.n < 40 && s.page.nlinks == 0 {
+        s.page.note(
+            b"[Dira M3: this page is mainly a script or input form. Click the top bar or press g to type any site or search words, or press h to go back.]",
+            html::R_DIM,
+        );
+    }
     rewrap(w);
     let mut shown = Shown::new();
     if let Some(l) = &s.loc {
@@ -1107,7 +1341,7 @@ fn key(w: &mut Win, k: u32) -> bool {
                 t.push(s.typed.get());
                 s.typed.clear();
                 w.mode = Mode::Browse;
-                match parse_loc(t.get()) {
+                match parse_bar_input(t.get()) {
                     Ok(l) => return go(w, l, true),
                     Err(e) => {
                         set_status(&[e.as_bytes()]);
@@ -1124,7 +1358,12 @@ fn key(w: &mut Win, k: u32) -> bool {
             }
         }
         Mode::Number => {
-            if enter {
+            if k == 0x0C {
+                w.mode = Mode::Address;
+                s.typed.clear();
+                draw_bar(w);
+                draw_foot(w);
+            } else if enter {
                 let n = s.typed.get().iter().fold(0usize, |a, &d| a.saturating_mul(10).saturating_add((d - b'0') as usize));
                 s.typed.clear();
                 w.mode = Mode::Browse;
@@ -1155,7 +1394,7 @@ fn key(w: &mut Win, k: u32) -> bool {
                     s.stop = Stop::Quit;
                     return false;
                 }
-                0x67 => {
+                0x67 | 0x2F | 0x0C => {
                     w.mode = Mode::Address;
                     s.typed.clear();
                     draw_bar(w);

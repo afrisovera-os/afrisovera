@@ -13,7 +13,6 @@ use crate::pci::cfg_read32 as cfg32;
 
 /// One thing a driver binds to. Plain data, as the v1 manifest's `binds`.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // the ACPI form is declared for the standard (ACPI devices use AcpiV, below)
 pub enum Bind {
     /// A PCI vendor and device id; `mask` picks the device-id bits that must be equal (0xFFFF for one
     /// device), `min_rev` is the lowest revision taken (0 for any).
@@ -58,6 +57,10 @@ pub const fn usb_class(class: u8, sub: u8, proto: u8, mask: u8, name: &'static s
 /// One USB vendor and product id (0xFFFF product: any product of that vendor).
 pub const fn usb_id(vendor: u16, product: u16, name: &'static str) -> Part {
     Part { bind: Bind::UsbId { vendor, product }, name }
+}
+/// An ACPI `_HID` or `_CID`.
+pub const fn acpi(id: &'static str, name: &'static str) -> Part {
+    Part { bind: Bind::Acpi(id), name }
 }
 
 /// The part of a USB driver's `parts` that takes an interface of class `cls` (class, subclass, protocol) on a
@@ -114,6 +117,8 @@ pub enum How {
     /// From its own BINDS of USB classes and ids, which the xHCI driver's descriptor walk asks (`usb_part`) as
     /// the device is enumerated. A device a table matches but the driver refuses is a `class` verdict.
     Usb(&'static [Part]),
+    /// From its own BINDS of ACPI `_HID`/`_CID` identifiers and ACPI `_CRS`/`_DSM` discovery.
+    Acpi(&'static [Part]),
     /// At a fixed place the CPU or the firmware gives (legacy ports, the firmware's framebuffer, the CPU's
     /// own timer and interrupt controller, memory): no bus id.
     Platform,
@@ -127,10 +132,15 @@ pub const DRIVERS: &[(&str, How)] = &[
     ("ide-disk", How::Pci(crate::ide::BINDS)),
     ("intel-e1000", How::Pci(crate::e1000::BINDS)),
     ("realtek-nic", How::Pci(crate::rtl8169::BINDS)),
+    ("intel-wifi", How::Pci(crate::iwm::BINDS)),
+    ("intel-gfx", How::Pci(crate::intel_gfx::BINDS)),
     ("sd-card", How::Pci(crate::sdhci::BINDS)),
+    ("rtsx-sd", How::Pci(crate::rtsx::BINDS)),
     ("intel-hda", How::Pci(crate::hda::BINDS)),
     ("usb-host (xhci)", How::Pci(crate::xhci::BINDS)),
+    ("lpss-i2c", How::Pci(crate::lpss_i2c::BINDS)),
     ("virtio", How::Pci(VIRTIO_BINDS)),
+    ("i2c-hid", How::Acpi(crate::i2c_hid::BINDS)),
     ("usb-storage", How::Usb(crate::xhci::MSC_BINDS)),
     ("usb-ethernet", How::Usb(crate::xhci::NET_BINDS)),
     ("usb-keyboard", How::Usb(crate::xhci::KBD_BINDS)),
@@ -348,6 +358,25 @@ pub fn stick(v: u16, p: u16) -> Option<(&'static str, UFam)> {
     STICKS.iter().find(|c| c.0 == v && c.1 == p).map(|c| (c.2, c.3))
 }
 
+/// Known privacy-gated USB biometric sensors: (vendor, product, required interface/device class, name).
+/// Slice 6 precision guard: NEVER wildcard `0x06cb` (Synaptics makes standard `0x03` HID touchpads).
+/// Match ONLY exact verified biometric VID/PID pairs requiring vendor-specific class `0xFF`.
+pub const BIOMETRIC_GATED: &[(u16, u16, Option<u8>, &'static str)] = &[
+    (0x138A, 0x0050, Some(0xFF), "Validity/Synaptics fingerprint sensor"),
+];
+
+/// Return the device name if `(v, p)` with USB class `cls` (`0` when only VID:PID is queried) is a
+/// privacy-gated biometric sensor. Non-biometric `06cb` class `0x03` HID touchpads always return `None`.
+pub fn biometric_gated(v: u16, p: u16, cls: u8) -> Option<&'static str> {
+    BIOMETRIC_GATED.iter().find_map(|&(vid, pid, req_cls, name)| {
+        if vid == v && pid == p && req_cls.map_or(true, |c| cls == 0 || c == cls) {
+            Some(name)
+        } else {
+            None
+        }
+    })
+}
+
 pub fn chip(v: u16, d: u16) -> Option<(&'static str, Fam)> {
     CHIPS.iter().find(|c| c.0 == v && c.1 == d).map(|c| (c.2, c.3))
 }
@@ -485,8 +514,8 @@ pub const ACPI_IDS: &[(&str, &str, AcpiV)] = &[
     ("PNP0C09", "embedded controller", AcpiV::Asks(crate::battery::claim_ec)),
     ("PNP0C14", "WMI (the maker's own controls)", AcpiV::Missing),
     ("ACPI0008", "ambient light sensor", AcpiV::Missing),
-    ("PNP0C50", "HID over I2C (touchpad, touchscreen or keyboard)", AcpiV::Missing),
-    ("ACPI0C50", "HID over I2C (touchpad, touchscreen or keyboard)", AcpiV::Missing),
+    ("PNP0C50", "HID over I2C (touchpad, touchscreen or keyboard)", AcpiV::Asks(crate::i2c_hid::claim)),
+    ("ACPI0C50", "HID over I2C (touchpad, touchscreen or keyboard)", AcpiV::Asks(crate::i2c_hid::claim)),
     ("MSFT0101", "TPM 2.0 security chip", AcpiV::Asks(crate::tpm::claim)),
     ("MSFT0001", "keyboard (Microsoft id)", AcpiV::Ours("ps2-keyboard")),
     ("PNP0700", "floppy controller", AcpiV::Missing),

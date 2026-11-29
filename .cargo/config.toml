@@ -17,12 +17,18 @@ runner = "qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 256M -nographic 
 #     -s mesh-link/Cargo.toml -s drbg-host/Cargo.toml -s fuzz-host/Cargo.toml -s fuzz-host/fuzz/Cargo.toml \
 #     -s wlan-crypto/Cargo.toml vendor
 
-# The PC kernel (x86_64-unknown-uefi) saves no SIMD state, so RustCrypto's `aes` must use its portable software
-# backend there, never AES-NI (ADR 0007 row "Wi-Fi primitives", architect 14 Nov 2026). wlan-crypto refuses to build
-# for UEFI without this cfg; scripts/wifi-crypto-test.sh disassembles the image to prove it. A RUSTFLAGS environment
-# variable replaces these flags, so never set one for a PC build (wlan-crypto's compile_error then stops it).
+# The PC kernel (x86_64-unknown-uefi) saves no SIMD state, so RustCrypto's `aes`, `poly1305`, `chacha20`, and
+# `curve25519-dalek` must use their portable software backends there, never SSE/AVX/AES-NI/cpuid (ADR 0007,
+# Wi-Fi primitives 14 Nov 2026 and SC-1 mesh primitives 26 Nov 2026). wlan-crypto, mesh-noise, and mesh-hpke
+# refuse to build for UEFI without these cfgs; scripts/pc-nosimd-check.sh disassembles the image to prove it.
+# A RUSTFLAGS environment variable replaces these flags, so never set one for a PC build.
 [target.x86_64-unknown-uefi]
-rustflags = ["--cfg", "aes_force_soft"]
+rustflags = [
+    "--cfg", "aes_force_soft",
+    "--cfg", "poly1305_force_soft",
+    "--cfg", "chacha20_force_soft",
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]
 
 [source.crates-io]
 replace-with = "vendored-sources"

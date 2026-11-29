@@ -295,7 +295,12 @@ fn load(start: Loc, window: bool) {
         Loc::File(name) => {
             nav().loc = Some(start);
             let n = core::str::from_utf8(name.get()).unwrap_or("");
-            match crate::vfs::read_full(n) {
+            let built_in: Option<&[u8]> = if n == "home.html" {
+                Some(b"<h1>Dira - AfriSovera Browser</h1><p>Press g to enter a web address.</p>\n")
+            } else {
+                None
+            };
+            match crate::vfs::read_full(n).or(built_in) {
                 None => message_page(&[b"There is no file by that name in the store.", b"The Files window lists the files there."]),
                 Some(bytes) => {
                     s.page.reset();

@@ -194,6 +194,13 @@ pub fn free(pa: usize) {
     }
 }
 
+/// A frame `alloc` just gave, lent to the heap (heap.rs `donate`): the address the heap uses for it. On ARM the
+/// kernel maps RAM 1:1, so it is the same address; the PC's pool (pc/shims.rs) also remembers the frame as
+/// CPU-only memory for its DMA check (C2 step 1a).
+pub fn to_heap(pa: usize) -> usize {
+    pa
+}
+
 /// Total number of frames under management.
 pub fn total_frames() -> usize {
     // SAFETY: read-only scalar.

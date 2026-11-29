@@ -1,0 +1,22 @@
+# userland/afri-dns: unprivileged ring-3 authoritative-only DNS daemon (AfriHost SC-8a).
+# Zero crates.io dependencies; uses #![forbid(unsafe_code)] afri-dns-proto for all wire parsing.
+[package]
+name = "afri-dns"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+afri-dns-proto = { path = "../afri-dns-proto" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+debug = false
+codegen-units = 1
+incremental = false
+
+[workspace]

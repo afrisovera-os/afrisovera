@@ -14,7 +14,7 @@
 //! test script on either kernel.
 
 use crate::framebuffer as fb;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, AtomicI32};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 #[path = "lang.rs"]
 mod lang; // the desk's words by id, in each language (LANGUAGES_PLAN.md; afriui.md section 27)
@@ -119,6 +119,9 @@ struct Snap {
     clock24: bool,
     size: (i32, i32),
     ghost: Option<Rect>,
+    wifi: (u64, bool, bool, bool),
+    adviser: (bool, u8, u8, u16),
+    cloud: (bool, bool, bool, u8, u64, bool, bool, bool, bool, u8),
 }
 
 fn snap() -> Snap {
@@ -145,6 +148,20 @@ fn snap() -> Snap {
         clock24: s.clock24,
         size: (W(), H()),
         ghost: ghost(),
+        wifi: (s.wifi_gen, wifi_present(), wifi_ready(), running_app_name().is_some()),
+        adviser: (s.adviser_open, s.adviser_btn, s.adviser_shown_ram, s.adviser_shown_ms),
+        cloud: (
+            s.cloud_open,
+            s.cloud_enabled,
+            s.cloud_ai_worker,
+            s.cloud_peers,
+            s.cloud_gen,
+            cloud_host_active(),
+            cloud_wall_active(),
+            cloud_link_active(),
+            s.cloud_setup_open,
+            s.cloud_setup_state,
+        ),
     }
 }
 
@@ -196,6 +213,9 @@ fn diff(a: &Snap, b: &Snap) -> bool {
     if a.files_sel != b.files_sel && b.wins[App::Files as usize].0 {
         damage(b.wins[App::Files as usize].1);
     }
+    if (a.wifi != b.wifi || a.cloud != b.cloud) && b.wins[App::Settings as usize].0 {
+        damage(b.wins[App::Settings as usize].1);
+    }
     if a.clock24 != b.clock24 {
         damage(spine);
     }
@@ -205,11 +225,14 @@ fn diff(a: &Snap, b: &Snap) -> bool {
             damage(grow(g, 2));
         }
     }
+    if a.adviser != b.adviser {
+        damage(paint::panel_box(adviser_rect_geom()));
+    }
     true
 }
 
 /// The network state the desktop last showed (settle redraws its places when it changes).
-static mut LAST_NET: Option<(bool, [u8; 4])> = None;
+static mut LAST_NET: Option<(bool, [u8; 4], bool, bool)> = None;
 
 /// Draw what is waiting: the whole desktop, or only the damaged boxes.
 fn frame(want: bool) {
@@ -222,16 +245,27 @@ fn frame(want: bool) {
     let n = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(NDMG_USED), 0) };
     // SAFETY: mainline only.
     unsafe { FRAME_ROWS = 0 };
-    if FULL.swap(false, Ordering::Relaxed) || (want && n == 0) {
+    let (us, whole) = if FULL.swap(false, Ordering::Relaxed) || (want && n == 0) {
         paint::draw();
         // SAFETY: as above.
-        unsafe { FRAME_ROWS = H().max(0) as u64 };
+        (unsafe { FRAME_ROWS = H().max(0) as u64; paint::DRAW_US.0 }, true)
     } else if n > 0 {
         // SAFETY: mainline only; a copy, so the static is not borrowed while paint runs.
         let boxes: [Rect; NDMG] = unsafe { DMG };
         paint::draw_damage(&boxes[..n]);
         // SAFETY: as above.
-        unsafe { FRAME_ROWS = boxes[..n].iter().map(|b| b.3.max(0) as u64).sum() };
+        (unsafe { FRAME_ROWS = boxes[..n].iter().map(|b| b.3.max(0) as u64).sum(); paint::PART_US.0 }, false)
+    } else {
+        return;
+    };
+    let us32 = us.min(u32::MAX as u64) as u32;
+    LAST_FRAME_US.store(us32, Ordering::Relaxed);
+    if whole {
+        if ADVISER_ARMED.load(Ordering::Relaxed) && us32 > 16_000 {
+            SLOW_FRAME_STREAK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            SLOW_FRAME_STREAK.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -246,6 +280,9 @@ static mut ROWS_NOW: [u64; crate::canvas::MAX_H] = [0; crate::canvas::MAX_H];
 fn row_hashes(out: &mut [u64]) {
     let (cw, ch) = (crate::canvas::width(), crate::canvas::height());
     let px = crate::canvas::pixels();
+    if !crate::canvas::ready() {
+        return;
+    }
     for (y, h) in out.iter_mut().enumerate().take(ch) {
         let mut v: u64 = 0xcbf2_9ce4_8422_2325;
         for x in 0..cw {
@@ -298,25 +335,115 @@ enum App {
 /// Super+1..4 show only the first NTILES (the architect's split, 13 Nov).
 const NWIN: usize = 5;
 const NTILES: usize = 4;
+/// The narrowest logical width the desk lays out (the architect, 22 Nov): a phone held upright, 360 px; landscape and
+/// the pointer profile keep 640. The PC's canvas holds the same number (canvas::MIN_PORTRAIT_W).
+pub(super) const MIN_LOGICAL_W: i32 = 360;
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(MIN_LOGICAL_W as usize == crate::canvas::MIN_PORTRAIT_W);
+/// Narrower than this, the lying bar stacks network and power in one column by the bell, and its app tiles give way
+/// from the right (the Circle holds every app). 482 = the four tiles (to 286) + 6 + the wide right group (190).
+const BAR_WIDE: i32 = 482;
+/// The trial strip above the lying bar when the phrase does not fit beside the bell (the designer: 24 px, a touch
+/// target at the screen's foot with room round the 8 px cap).
+pub(super) const TRIAL_STRIP_H: i32 = 24;
+/// The gap between the trial mark's phrase on the lying bar and the network glyph: the bar's own gap between tiles
+/// (the desk designer, 22 Nov).
+pub(super) const TRIAL_GLYPH_GAP: i32 = 10;
 
 /// Bundled apps with a Circle tile after the system apps (afriui.md section 32): (the bundled name, the tile's label,
 /// the line the shell takes). Compiled in; nothing on disk adds a tile. The line is this constant, never built from a
 /// file name or a title (the architect, 14 Nov). A label is the app's own name, the same in every language.
-const CIRCLE_APPS: [(&str, &[u8], &str); 1] = [("andika.wasm", b"Andika", "nia andika.wasm")];
-/// The line a tile asked for: 0 none, else CIRCLE_APPS index + 1. Taken only by the shell's prompt (`launch_take`).
+const CIRCLE_APPS: [(&str, &[u8], &str); 3] = [
+    ("andika.wasm", b"Andika", "nia andika.wasm"),
+    ("hati.wasm", b"Hati", "nia hati.wasm"),
+    ("hesabu.wasm", b"Hesabu", "nia hesabu.wasm"),
+];
+/// Open with (OPEN_WITH_PLAN.md section 5; the architect's verdict, 22 Nov): a file's ending and the bundled app that
+/// opens it. Compiled in; nothing on disk adds a row. Files' Open and the per-file grant read this one table, and an
+/// ending is matched byte for byte (".MD" is not ".md"). Nothing opens with a guess.
+pub const OPEN_WITH: [(&[u8], &str); 3] = [(b".md", "hati.wasm"), (b".csv", "hesabu.wasm"), (b".txt", "andika.wasm")];
+/// Sidecars: `<name><suffix>` belongs to `<name>` (Hesabu's formats). Not listed in Files while `<name>` is there,
+/// never opened, deleted with `<name>`; once `<name>` is gone it shows dimmed as "left over", so it can be deleted.
+/// An app that adds a sidecar adds its suffix here, nowhere else.
+pub const SIDECARS: [&[u8]; 1] = [b".fmt"];
+/// The file Files' Open chose for the app it starts (OPEN_WITH_PLAN.md section 2): the name's bytes, their length and
+/// the CIRCLE_APPS index + 1 (0: none). Set only by Files' Open, with the tile's line; dropped with that line
+/// (`launch_drop`) and by a tile's start; taken once when an app starts (`open_take`). Never on disk.
+static mut OPEN_REC: ([u8; 24], usize, usize) = ([0; 24], 0, 0);
+
+/// The name Files opened `app` with, taken (cleared) so it can never reach a later run: its length, the name in
+/// `out`; 0 when `app` was started without one (a tile, the shell). Any start clears the record. Mainline only.
+pub fn open_take(app: &str, out: &mut [u8; 24]) -> usize {
+    // SAFETY: mainline only (Files' Open, a tile, an app's start).
+    let r = unsafe { &mut *core::ptr::addr_of_mut!(OPEN_REC) };
+    let n = if r.2 > 0 && CIRCLE_APPS[r.2 - 1].0 == app {
+        out[..r.1].copy_from_slice(&r.0[..r.1]);
+        r.1
+    } else {
+        0
+    };
+    *r = ([0; 24], 0, 0);
+    n
+}
+
+fn open_clear() {
+    // SAFETY: mainline only.
+    unsafe { *core::ptr::addr_of_mut!(OPEN_REC) = ([0; 24], 0, 0) };
+}
+/// The line a tile or Files asked for: 0 none, 1..=CIRCLE_APPS.len() for CIRCLE_APPS,
+/// DIRA_LAUNCH for Browser (Dira), WASM_LAUNCH for a bundled `.wasm` launched from Files.
 static LAUNCH: AtomicUsize = AtomicUsize::new(0);
+const DIRA_LAUNCH: usize = 0x1000;
+const DIRA_LIVE_LAUNCH: usize = 0x1001;
+const WASM_LAUNCH: usize = 0x2000;
+/// Command line `"nia <name>"` for `WASM_LAUNCH` (mainline only, same as `OPEN_REC`).
+static mut WASM_CMD: ([u8; 32], usize) = ([0; 32], 0);
 
 /// The shell's prompt takes a tile's line (shell.rs `prompt_getc`).
 pub fn launch_take() -> Option<&'static str> {
     match LAUNCH.swap(0, Ordering::Relaxed) {
         0 => None,
-        k => Some(CIRCLE_APPS[k - 1].2),
+        DIRA_LAUNCH => Some("dira file home.html"),
+        DIRA_LIVE_LAUNCH => Some("dira file home.html"),
+        WASM_LAUNCH => {
+            // SAFETY: mainline only; written before `WASM_LAUNCH` is stored.
+            let (buf, len) = unsafe { &*core::ptr::addr_of!(WASM_CMD) };
+            core::str::from_utf8(&buf[..(*len).min(buf.len())]).ok()
+        }
+        k if k <= CIRCLE_APPS.len() => Some(CIRCLE_APPS[k - 1].2),
+        _ => None,
     }
+}
+
+/// Start Dira (the browser) from the Circle's Browser button.
+fn launch_dira() {
+    st().launcher = false;
+    if circle_busy() {
+        notify_msg(lang::Msg::CircleBusy);
+        crate::kprintln!("[desk] circle: dira not started, the shell is busy");
+        return;
+    }
+    open_clear();
+    LAUNCH.store(DIRA_LAUNCH, Ordering::Relaxed);
+    crate::kprintln!("[desk] circle: start dira");
+}
+
+/// Auto-open live DuckDuckGo Lite in Dira after Wi-Fi acquires an IP lease.
+#[cfg(target_arch = "x86_64")]
+fn launch_dira_live() {
+    if cell_owned() || circle_busy() {
+        return;
+    }
+    st().launcher = false;
+    open_clear();
+    LAUNCH.store(DIRA_LIVE_LAUNCH, Ordering::Relaxed);
+    crate::kprintln!("[desk] wifi: launch dira live");
 }
 
 /// A key came first: the tile's line is dropped.
 pub fn launch_drop() {
     LAUNCH.store(0, Ordering::Relaxed);
+    open_clear(); // the file goes with the line
 }
 
 /// The Circle's tiles: the system apps, then the bundled apps of CIRCLE_APPS that passed the boot check.
@@ -351,6 +478,7 @@ fn circle_start(k: usize) {
         crate::kprintln!("[desk] circle: {} not started, the shell is busy", CIRCLE_APPS[k].0);
         return;
     }
+    open_clear(); // a tile starts its app with no file
     LAUNCH.store(k + 1, Ordering::Relaxed);
     crate::kprintln!("[desk] circle: start {}", CIRCLE_APPS[k].0);
 }
@@ -428,6 +556,13 @@ fn home(a: usize) -> (i32, i32, i32, i32) {
 const NNOTE: usize = 8;
 const NOTE_LEN: usize = 44;
 
+pub(super) const WIFI_MAX: usize = 20;
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(WIFI_MAX == crate::wifinet::MAX_GUI_SSIDS);
+
+pub(super) const PERF_PEAK: u8 = 0;
+pub(super) const PERF_TOGETHER: u8 = 1;
+
 struct State {
     shown: bool,
     touch: bool,
@@ -464,6 +599,15 @@ struct State {
     /// The half an edge drag would snap to on release (shown as an outline while dragging).
     snap_hint: Fit,
     files_sel: Option<usize>,
+    /// Files' status line: a catalogue id and the bytes its gap shows (a name, an ending, an app).
+    files_note: Option<lang::Msg>,
+    files_arg: [u8; 96],
+    files_arg_n: usize,
+    /// The file a first Delete asked about (its slot and its name): a second Delete on the same slot holding the same
+    /// name deletes it; any other key or click forgets it.
+    files_del: Option<(usize, [u8; 24], usize)>,
+    /// The last press on a Files row: the slot and when (ms); a second within 400 ms opens it (pointer only).
+    files_last: (usize, u64),
     wallpaper: bool,
     clock24: bool,
     hover_close: Option<usize>,
@@ -479,6 +623,39 @@ struct State {
     welcomed: bool,
     sel: usize, // the app chosen in the Circle by the keyboard walk
     motion: bool, // motion on (afriui.md section 7 and 17); Settings and `desk motion` switch it
+    wifi_open: bool,
+    wifi_show_pass: bool,
+    wifi_ssids: [([u8; 32], usize, i16, bool, u8); WIFI_MAX],
+    wifi_n: usize,
+    wifi_page: usize,
+    wifi_sel: Option<usize>,
+    wifi_pass: [u8; 64],
+    wifi_pass_n: usize,
+    wifi_diag_edit: bool,
+    wifi_diag_ip: [u8; 24],
+    wifi_diag_ip_n: usize,
+    wifi_msg: &'static str,
+    wifi_gen: u64,
+    perf_mode: u8,
+    adviser_open: bool,
+    adviser_suppressed: bool,
+    adviser_parked: bool,
+    adviser_btn: u8,
+    settings_speed_sel: bool,
+    adviser_sim_ram: u8,
+    adviser_sim_ms: u16,
+    adviser_ram_pct: u8,
+    adviser_parked_apps: u8,
+    adviser_shown_ram: u8,
+    adviser_shown_ms: u16,
+    adviser_slow_latched: bool,
+    cloud_open: bool,
+    cloud_enabled: bool,
+    cloud_ai_worker: bool,
+    cloud_peers: u8,
+    cloud_gen: u64,
+    cloud_setup_open: bool,
+    cloud_setup_state: u8, // 0=idle, 1=preview, 2=applied, 3=rolled_back, 4=refused
 }
 
 static mut S: State = State {
@@ -506,6 +683,11 @@ static mut S: State = State {
     resize_to: (0, 0),
     snap_hint: Fit::Normal,
     files_sel: None,
+    files_note: None,
+    files_arg: [0; 96],
+    files_arg_n: 0,
+    files_del: None,
+    files_last: (usize::MAX, 0),
     wallpaper: true,
     clock24: true,
     hover_close: None,
@@ -521,7 +703,323 @@ static mut S: State = State {
     welcomed: false,
     sel: 0,
     motion: true,
+    wifi_open: false,
+    wifi_show_pass: false,
+    wifi_ssids: [([0; 32], 0, 0, false, 0); WIFI_MAX],
+    wifi_n: 0,
+    wifi_page: 0,
+    wifi_sel: None,
+    wifi_pass: [0; 64],
+    wifi_pass_n: 0,
+    wifi_diag_edit: false,
+    wifi_diag_ip: [0; 24],
+    wifi_diag_ip_n: 0,
+    wifi_msg: "",
+    wifi_gen: 0,
+    perf_mode: PERF_PEAK,
+    adviser_open: false,
+    adviser_suppressed: false,
+    adviser_parked: false,
+    adviser_btn: 0,
+    settings_speed_sel: false,
+    adviser_sim_ram: 0,
+    adviser_sim_ms: 0,
+    adviser_ram_pct: 0,
+    adviser_parked_apps: 0,
+    adviser_shown_ram: 0,
+    adviser_shown_ms: 0,
+    adviser_slow_latched: false,
+    cloud_open: false,
+    cloud_enabled: false,
+    cloud_ai_worker: false,
+    cloud_peers: 0,
+    cloud_gen: 0,
+    cloud_setup_open: false,
+    cloud_setup_state: 0,
 };
+
+static LAST_FRAME_US: AtomicU32 = AtomicU32::new(0);
+static SLOW_FRAME_STREAK: AtomicU32 = AtomicU32::new(0);
+static ADVISER_ARMED: AtomicBool = AtomicBool::new(false);
+static CELL_PARKED: AtomicBool = AtomicBool::new(false);
+
+static WIFI_SCAN_REQ: AtomicBool = AtomicBool::new(false);
+static WIFI_CONN_REQ: AtomicBool = AtomicBool::new(false);
+static WIFI_SAVE_REQ: AtomicBool = AtomicBool::new(false);
+static WIFI_DIAG_SEND_REQ: AtomicBool = AtomicBool::new(false);
+
+fn touch_wifi(s: &mut State) {
+    s.wifi_gen = s.wifi_gen.wrapping_add(1);
+}
+
+fn touch_cloud(s: &mut State) {
+    s.cloud_gen = s.cloud_gen.wrapping_add(1);
+}
+
+pub(super) fn cloud_setup_summary() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::afriadmin::ui_summary().unwrap_or("")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ""
+    }
+}
+
+fn cloud_setup_open(s: &mut State) {
+    s.cloud_open = true;
+    s.cloud_setup_open = true;
+    #[cfg(target_arch = "x86_64")]
+    {
+        match crate::afriadmin::ui_stage_preset() {
+            Ok(()) => s.cloud_setup_state = 1,
+            Err(_) => s.cloud_setup_state = 4,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        s.cloud_setup_state = 1;
+    }
+    touch_cloud(s);
+}
+
+fn cloud_setup_confirm(s: &mut State) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::afriadmin::ui_confirm().is_ok() {
+            s.cloud_setup_state = 2;
+        } else {
+            s.cloud_setup_state = 4;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        s.cloud_setup_state = 4;
+    }
+    touch_cloud(s);
+}
+
+fn cloud_setup_rollback(s: &mut State) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::afriadmin::ui_rollback().is_ok() {
+            s.cloud_setup_state = 3;
+        } else {
+            s.cloud_setup_state = 4;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        s.cloud_setup_state = 4;
+    }
+    touch_cloud(s);
+}
+
+pub(super) fn cloud_host_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::proc::afrihost_active()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn cloud_wall_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::virtio::afriwall_enabled()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn cloud_link_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::virtio::afrilink_enabled()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn cloud_trigger_rect(bw: i32, has_app: bool) -> Rect {
+    let cx = if has_app { bw - 182 } else { bw - 106 };
+    (cx, 216, 92, 18)
+}
+
+#[allow(dead_code)]
+pub fn cloud_enabled() -> bool {
+    st().cloud_enabled
+}
+
+#[allow(dead_code)]
+pub fn cloud_ai_worker() -> bool {
+    st().cloud_ai_worker
+}
+
+fn cloud_sync_peers(s: &mut State) {
+    s.cloud_peers = if s.cloud_enabled && (crate::virtio::net_present() || cloud_host_active()) {
+        1
+    } else {
+        0
+    };
+}
+
+pub(super) fn wifi_ready() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::wifinet::radio_ready()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn wifi_present() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::wifinet::radio_ready() || crate::iwm::present()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn wifi_last_step() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::iwm::last_step()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ""
+    }
+}
+
+pub(super) fn wifi_rows_for(bh: i32) -> usize {
+    ((bh - 150) / 22).clamp(5, WIFI_MAX as i32) as usize
+}
+
+pub(super) fn wifi_uk_kb() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::ps2::uk_layout()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn wifi_wipe() {
+    let s = st();
+    #[cfg(target_arch = "x86_64")]
+    crate::wlan::crypto::wipe(&mut s.wifi_pass);
+    #[cfg(not(target_arch = "x86_64"))]
+    s.wifi_pass.fill(0);
+    s.wifi_pass_n = 0;
+}
+
+fn wifi_refresh() {
+    let s = st();
+    #[cfg(target_arch = "x86_64")]
+    {
+        s.wifi_n = crate::wifinet::gui_ssids(&mut s.wifi_ssids);
+        let (_, _, _, sh) = win_rect(App::Settings as usize);
+        let rows = wifi_rows_for(sh - title_h() - 2);
+        if s.wifi_n == 0 || s.wifi_page * rows >= s.wifi_n {
+            s.wifi_page = 0;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        s.wifi_n = 0;
+        s.wifi_page = 0;
+    }
+}
+
+pub(super) fn wifi_is_saved(idx: usize) -> bool {
+    let s = st();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if idx < s.wifi_n {
+            let slen = s.wifi_ssids[idx].1.min(32);
+            return crate::wifinet::has_saved(&s.wifi_ssids[idx].0[..slen]);
+        }
+        false
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (s, idx);
+        false
+    }
+}
+
+fn wifi_forget_selected() -> bool {
+    let s = st();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(idx) = s.wifi_sel.filter(|&i| i < s.wifi_n) {
+            let slen = s.wifi_ssids[idx].1.min(32);
+            return crate::wifinet::forget_saved(&s.wifi_ssids[idx].0[..slen]);
+        }
+        false
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = s;
+        false
+    }
+}
+
+static WIFI_TYPING: AtomicBool = AtomicBool::new(false);
+static TERM_FOCUSED: AtomicBool = AtomicBool::new(false);
+static TERM_OPEN: AtomicBool = AtomicBool::new(false);
+static CELL_FOCUSED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static LAST_WIFI_POLL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+static LAST_WIFI_SCAN_POLL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn wifi_typing() -> bool {
+    let s = st();
+    s.shown && !s.launcher && s.wifi_open && (s.wifi_sel.is_some() || s.wifi_diag_edit) && focused() == Some(App::Settings as usize)
+}
+
+/// True while Settings -> Wi-Fi has a selected network and owns keyboard typing for the passphrase.
+pub fn wifi_typing_active() -> bool {
+    SHOWN.load(Ordering::Relaxed) && WIFI_TYPING.load(Ordering::Relaxed)
+}
+
+/// Whether the background shell prompt should accept typed keys right now.
+/// In console mode (`!shown()`) or under a serial test rig (`uart::present()`), yes (unless typing a Wi-Fi passphrase);
+/// on a real laptop desktop (`shown() && !uart::present()`), allow Terminal whenever it is focused or open without
+/// an active Cell window holding focus.
+pub fn shell_takes_keys() -> bool {
+    if !SHOWN.load(Ordering::Relaxed) {
+        return true;
+    }
+    if WIFI_TYPING.load(Ordering::Relaxed) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !crate::uart::present() {
+        return !WALK.load(Ordering::Relaxed)
+            && !FILES_FOCUS.load(Ordering::Relaxed)
+            && (TERM_FOCUSED.load(Ordering::Relaxed)
+                || (TERM_OPEN.load(Ordering::Relaxed) && !(cell_owned() && CELL_FOCUSED.load(Ordering::Relaxed))));
+    }
+    true
+}
 
 /// SAFETY: the desktop state is touched only in mainline context (shell commands and
 /// `idle`); interrupt handlers reach it only through the atomic event ring below.
@@ -722,13 +1220,28 @@ pub const KEY_DOWN: u32 = 10;
 pub const KEY_LEFT: u32 = 11;
 pub const KEY_RIGHT: u32 = 12;
 pub const KEY_ENTER: u32 = 13;
+/// Delete: Files deletes the selected file (a second press confirms).
+pub const KEY_DELETE: u32 = 14;
 pub const KEY_SUPER_1: u32 = 16;
 
 /// The Circle is open, so the keyboard drivers send arrows and Enter here, not to the shell.
 static WALK: AtomicBool = AtomicBool::new(false);
 /// True while arrows and Enter belong to the desktop (read by the keyboard interrupt handlers).
 pub fn walking() -> bool {
-    WALK.load(Ordering::Relaxed) && SHOWN.load(Ordering::Relaxed)
+    SHOWN.load(Ordering::Relaxed) && (WALK.load(Ordering::Relaxed) || FILES_FOCUS.load(Ordering::Relaxed) && shell_idle())
+}
+/// Files has the focus with the Circle, the language list and the power panel closed (set each desk pass).
+static FILES_FOCUS: AtomicBool = AtomicBool::new(false);
+
+/// The shell waits at its prompt with nothing typed and nothing queued: only then do Enter, the arrows and Delete go to
+/// Files. A person typing a command keeps them, whichever window has the focus (read live, from the keyboard's
+/// interrupt too, so a key typed right after a letter still goes to the shell).
+fn shell_idle() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let queued = !crate::uart::rx_empty();
+    #[cfg(not(target_arch = "x86_64"))]
+    let queued = false;
+    crate::shell::at_prompt() && !crate::shell::has_partial_line() && !queued
 }
 
 const RING: usize = 128;
@@ -1034,6 +1547,40 @@ fn bar_h() -> i32 {
     }
 }
 
+/// What the screen's foot takes from the free space: the lying bar, and the trial strip above it while one shows.
+/// Every place that stops above the bar (windows, snapping, the Circle, the notification list, the power panel, a
+/// toast) reads this, so nothing is drawn under the strip or opened behind it.
+fn foot_h() -> i32 {
+    bar_h() + paint::trial_strip_h()
+}
+
+/// Tile i's x on the lying bar: in a row, a gap after the Circle button (the bar is touch only, so its tiles are
+/// TILE_T).
+fn lying_tile_x(i: usize) -> i32 {
+    8 + i as i32 * (TILE_T + 10) + if i > 0 { 12 } else { 0 }
+}
+
+/// Where the lying bar's right group starts on a screen w wide (`bar_right_x` for the screen as it is). Shared with
+/// the trial mark's fit check, which measures the bar at widths other than the screen's.
+pub(super) fn bar_right_at(w: i32) -> i32 {
+    if w < BAR_WIDE {
+        w - 138
+    } else {
+        w - 190
+    }
+}
+
+/// How many app tiles the lying bar shows on a screen w wide: the row stops 6 px before the right group.
+pub(super) fn dock_shown_at(w: i32) -> usize {
+    (1..=NTILES).take_while(|&i| lying_tile_x(i) + TILE_T <= bar_right_at(w) - 6).count()
+}
+
+/// The x where the lying bar's free run starts on a screen w wide, 6 px right of its last shown app tile (the trial
+/// mark's phrase starts after it).
+pub(super) fn lying_tiles_end_at(w: i32) -> i32 {
+    lying_tile_x(dock_shown_at(w)) + TILE_T + 6
+}
+
 /// The Spine (x, y, w, h): the whole left edge, or the bottom bar when it lies down.
 fn dock_box() -> (i32, i32, i32, i32) {
     if lying() {
@@ -1042,13 +1589,36 @@ fn dock_box() -> (i32, i32, i32, i32) {
     (0, 0, spine_w(), H())
 }
 
+/// The lying bar is narrow: network and power share one column by the bell.
+pub(super) fn bar_narrow() -> bool {
+    lying() && W() < BAR_WIDE
+}
+
+/// Where the lying bar's right group starts: network, power, the bell and the clock.
+pub(super) fn bar_right_x() -> i32 {
+    if lying() {
+        bar_right_at(W())
+    } else {
+        W() - 190
+    }
+}
+
+/// How many app tiles the Spine shows: all, except on a narrow lying bar, where the row stops 6 px before the right
+/// group (the Circle button always shows, and the Circle holds every app).
+pub(super) fn dock_shown() -> usize {
+    if !lying() {
+        return NTILES;
+    }
+    dock_shown_at(W())
+}
+
 /// Tile i of the Spine (0 = the Circle button, 1.. = the apps): (x, y, size).
 fn dock_tile(i: usize) -> (i32, i32, i32) {
     let s = tile();
     if lying() {
         // in a row along the bar, a gap after the Circle button
         let y = H() - bar_h() + WEAVE + (bar_h() - WEAVE - s) / 2;
-        return (8 + i as i32 * (s + 10) + if i > 0 { 12 } else { 0 }, y, s);
+        return (lying_tile_x(i), y, s);
     }
     let body = spine_w() - WEAVE;
     let x = (body - s) / 2;
@@ -1062,7 +1632,7 @@ fn dock_tile(i: usize) -> (i32, i32, i32) {
 /// The free space: right of the Spine (or above the lying bar), the whole height (section 33).
 fn free_space() -> Rect {
     let sw = spine_w();
-    (sw, TOP, W() - sw, H() - TOP - bar_h())
+    (sw, TOP, W() - sw, H() - TOP - foot_h())
 }
 
 /// The rectangle a fit fills, from the free space as it is now.
@@ -1183,15 +1753,26 @@ fn inside(px: i32, py: i32, r: (i32, i32, i32, i32)) -> bool {
 
 /// The Circle: an octagon (x, y, size, size) centred in the space right of the Spine.
 fn launcher_box() -> (i32, i32, i32, i32) {
-    let (sw, fh) = (spine_w(), H() - bar_h()); // the free space right of the Spine or above the bar
+    let (sw, fh) = (spine_w(), H() - foot_h()); // the free space right of the Spine or above the bar
     let size = if st().touch { 340 } else { 300 }.min(fh - 90).min(W() - sw - 16);
     (sw + (W() - sw - size) / 2, (fh - size - 56) / 2, size, size)
 }
 
 /// The strip under the Circle: this device, and how to close.
-fn circle_info_box() -> (i32, i32, i32, i32) {
+/// The Circle's "Up N s" line, damaged once a second while the Circle is open.
+fn uptime_row() -> Rect {
+    let (ix, iy, iw, _) = circle_info_box();
+    (ix, iy + 26, iw, 9)
+}
+
+pub(super) fn circle_info_box() -> (i32, i32, i32, i32) {
     let (lx, ly, lw, lh) = launcher_box();
-    (lx, ly + lh + 8, lw, 44)
+    (lx, ly + lh + 8, lw, 68)
+}
+
+pub(super) fn circle_dira_box() -> (i32, i32, i32, i32) {
+    let (ix, iy, iw, _) = circle_info_box();
+    (ix + 14, iy + 42, iw - 28, 20)
 }
 
 /// cos and sin of 16 directions round the circle, starting at the top, clockwise, x1000.
@@ -1202,6 +1783,9 @@ const DIRS: [(i32, i32); 16] = [
 
 /// cos and sin of five directions 72 degrees apart, from the top, clockwise, x1000.
 const FIVE: [(i32, i32); 5] = [(0, -1000), (951, -309), (588, 809), (-588, 809), (-951, -309)];
+/// cos and sin of seven directions 360/7 degrees apart, from the top, clockwise, x1000 (Andika, Hati and Hesabu).
+const SEVEN: [(i32, i32); 7] =
+    [(0, -1000), (782, -623), (975, 223), (434, 901), (-434, 901), (-975, 223), (-782, -623)];
 
 /// App i's tile in the Circle: standing in a ring round the monument (x, y, size).
 fn launcher_tile(i: usize) -> (i32, i32, i32) {
@@ -1210,8 +1794,12 @@ fn launcher_tile(i: usize) -> (i32, i32, i32) {
     let (cx, cy) = (lx + lw / 2, ly + lh / 2 - 6);
     let r = lw * 33 / 100;
     let n = ntile();
-    // evenly round the ring from the top: the compass points for four, a pentagon for five (section 32)
-    let (c, si) = if n == 5 { FIVE[i % 5] } else { DIRS[(i * 16 / n) % 16] };
+    // evenly round the ring from the top: the compass points for four, a pentagon for five, a heptagon for seven
+    let (c, si) = match n {
+        5 => FIVE[i % 5],
+        7 => SEVEN[i % 7],
+        _ => DIRS[(i * 16 / n) % 16],
+    };
     (cx + r * c / 1000 - s / 2, cy + r * si / 1000 - s / 2, s)
 }
 
@@ -1219,7 +1807,47 @@ fn launcher_tile(i: usize) -> (i32, i32, i32) {
 fn notes_box() -> (i32, i32, i32, i32) {
     let w = 280.min(W() - spine_w() - 12);
     let h = 30 + 18 * NNOTE as i32;
-    (spine_w() + 6, H() - bar_h() - h - 8, w, h)
+    (spine_w() + 6, H() - foot_h() - h - 8, w, h)
+}
+
+/// The version on trial (safe updates U4), or 0: while it is not 0 the Spine shows the trial mark (paint.rs
+/// `trial_mark`), so nobody believes their work is being saved. pc/trial.rs sets it at a trial's boot and clears it at
+/// the keep; ARM never calls it.
+static TRIAL: AtomicU32 = AtomicU32::new(0);
+
+fn trial_version() -> u32 {
+    TRIAL.load(Ordering::Relaxed)
+}
+
+/// The test rig's `desk trialmark strip`: the strip above the lying bar even where the phrase fits beside the bell.
+/// The PC desk is never narrower than 640 logical px today (canvas.rs), where it always fits, so the strip is proved
+/// this way until the desk designer's narrow desk lands. Never set on a real PC.
+static TRIAL_STRIP_TEST: AtomicBool = AtomicBool::new(false);
+
+fn trial_strip_forced() -> bool {
+    TRIAL_STRIP_TEST.load(Ordering::Relaxed)
+}
+
+/// Show (version) or clear (0) the trial mark. Its box is damaged on both changes (the architect's point 3).
+#[allow(dead_code)] // called by pc/trial.rs; never on ARM
+pub fn set_trial(v: u32) {
+    let before = paint::trial_box();
+    let strip = paint::trial_strip_h();
+    TRIAL.store(v, Ordering::Relaxed);
+    let after = paint::trial_box();
+    if paint::trial_strip_h() != strip {
+        // the free space itself changed (the strip above the lying bar): every window and panel lays out again, and
+        // a maximised window's contents move with no box of their own, so the next frame is whole (DIRTY alone
+        // drew only the mark's old box: desk verify found 47 rows stale, 22 Nov)
+        FULL.store(true, Ordering::Relaxed);
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    if let Some(b) = before {
+        damage(b);
+    }
+    if let Some(b) = after {
+        damage(b);
+    }
 }
 
 /// The power button on the upright Spine, above network and power state.
@@ -1231,7 +1859,7 @@ fn power_btn_box() -> (i32, i32, i32, i32) {
 pub(super) fn power_box() -> (i32, i32, i32, i32) {
     let w = 240.min(W() - spine_w() - 12);
     let h = 96;
-    (spine_w() + 6, (H() - bar_h() - h - 8).min(H() - 134 - 10), w, h)
+    (spine_w() + 6, (H() - foot_h() - h - 8).min(H() - 134 - 10), w, h)
 }
 
 /// The panel's two buttons: (first, second). The menu: Shut down above Restart. A confirm: the action left,
@@ -1305,6 +1933,11 @@ fn raise(a: usize) {
     let s = st();
     s.z[s.nz] = a;
     s.nz += 1;
+    if a == App::Cell as usize && CELL_PARKED.swap(false, Ordering::Relaxed) {
+        s.adviser_parked = false;
+        s.adviser_parked_apps = 0;
+        adv_msg("resumed cell (state kept)");
+    }
 }
 
 fn open(a: usize) {
@@ -1332,6 +1965,9 @@ fn close(a: usize) {
     st().wins[a].open = false;
     st().wins[a].min = false;
     z_remove(a);
+    if a == App::Cell as usize {
+        CELL_PARKED.store(false, Ordering::Relaxed);
+    }
 }
 
 fn minimise(a: usize) {
@@ -1395,6 +2031,89 @@ fn cell_cells_mut() -> &'static mut [u8; CELL_COLS * CELL_ROWS * 2] {
     unsafe { &mut *core::ptr::addr_of_mut!(CELLS) }
 }
 
+// ---- Text cells (call 69 cell_put_text, AFR-0001 7.6; DIRA_CELLTEXT_PLAN.md). A cell may hold a grapheme cluster
+// instead of one byte: CELLS keeps the role byte and 0 as the character, and CELL_SIDE says where the cluster's UTF-8
+// is in its row's pool. CELLS itself is unchanged for call 65 (the desk designer's choice: the grid hash and the
+// 65-only apps pay nothing). Per-row pools of 1 KiB (the architect's size; a Hindi row is about 1 KiB): a row
+// rewritten by 65 or 69 repacks only itself. A cluster over 32 bytes, or one a full row has no room for, is the box,
+// counted, with one line per window.
+pub(super) const CELL_POOL: usize = 1024;
+pub(super) const CLUSTER_MAX: usize = 32;
+/// A side-table length meaning "the second cell of a wide cluster" (the first cell draws both).
+pub(super) const CELL_CONT: u8 = 0xFF;
+#[repr(C, align(4096))]
+struct CellPools([[u8; CELL_POOL]; CELL_ROWS]);
+#[repr(C, align(4096))]
+struct CellSide([(u16, u8); CELL_COLS * CELL_ROWS]);
+static mut CELL_POOLS: CellPools = CellPools([[0; CELL_POOL]; CELL_ROWS]);
+static mut CELL_SIDE: CellSide = CellSide([(0, 0); CELL_COLS * CELL_ROWS]);
+static mut CELL_POOL_USED: [u16; CELL_ROWS] = [0; CELL_ROWS];
+static mut PT_CPS: [u32; 1024] = [0; 1024];
+static mut PT_AT: [u16; 1024] = [0; 1024];
+/// Clusters drawn as the box since the window opened (too long, or a full row), and whether its line was said.
+static mut CELL_BOXED: u32 = 0;
+static mut CELL_BOX_SAID: bool = false;
+
+/// The side entry of (col, row): (offset in the row's pool, length); length 0 is the 2-byte cell.
+pub(super) fn cell_side(col: usize, row: usize) -> (u16, u8) {
+    // SAFETY: mainline only.
+    unsafe { (*core::ptr::addr_of!(CELL_SIDE)).0[row * CELL_COLS + col] }
+}
+
+/// Row `row`'s pool of cluster bytes.
+pub(super) fn cell_pool(row: usize) -> &'static [u8; CELL_POOL] {
+    // SAFETY: mainline only; read while drawing, written only by the cell calls.
+    unsafe { &(*core::ptr::addr_of!(CELL_POOLS)).0[row] }
+}
+
+fn side_mut() -> &'static mut [(u16, u8); CELL_COLS * CELL_ROWS] {
+    // SAFETY: mainline only.
+    unsafe { &mut (*core::ptr::addr_of_mut!(CELL_SIDE)).0 }
+}
+
+fn pools_mut() -> &'static mut [[u8; CELL_POOL]; CELL_ROWS] {
+    // SAFETY: mainline only.
+    unsafe { &mut (*core::ptr::addr_of_mut!(CELL_POOLS)).0 }
+}
+
+/// Before cells [c0, c1) of `row` are written: a wide cluster cut in half on either edge becomes a space, the side
+/// entries in the range are cleared, and the row's pool is repacked from the clusters that stay.
+fn cell_row_release(row: usize, c0: usize, c1: usize) {
+    if c0 >= c1 {
+        return;
+    }
+    let side = side_mut();
+    let g = cell_cells_mut();
+    let base = row * CELL_COLS;
+    if c0 > 0 && c0 < CELL_COLS && side[base + c0].1 == CELL_CONT {
+        side[base + c0 - 1] = (0, 0); // its head, now without its second half
+        g[(base + c0 - 1) * 2] = b' ';
+    }
+    if c1 < CELL_COLS && c1 > 0 && side[base + c1].1 == CELL_CONT {
+        side[base + c1] = (0, 0); // a continuation whose head is being overwritten
+        g[(base + c1) * 2] = b' ';
+    }
+    for c in c0..c1.min(CELL_COLS) {
+        side[base + c] = (0, 0);
+    }
+    let mut tmp = [0u8; CELL_POOL];
+    let mut used = 0usize;
+    let pool = &mut pools_mut()[row];
+    for c in 0..CELL_COLS {
+        let (off, len) = side[base + c];
+        if len == 0 || len == CELL_CONT {
+            continue;
+        }
+        let (o, l) = (off as usize, len as usize);
+        tmp[used..used + l].copy_from_slice(&pool[o..o + l]);
+        side[base + c].0 = used as u16;
+        used += l;
+    }
+    pool[..used].copy_from_slice(&tmp[..used]);
+    // SAFETY: mainline only.
+    unsafe { CELL_POOL_USED[row] = used as u16 };
+}
+
 pub(super) fn cell_cursor_at() -> (usize, usize, u8) {
     // SAFETY: mainline only.
     unsafe { CELL_CUR }
@@ -1450,6 +2169,13 @@ fn cell_clear() {
         g[2 * k] = b' ';
         g[2 * k + 1] = 0;
     }
+    side_mut().fill((0, 0));
+    // SAFETY: mainline only.
+    unsafe {
+        CELL_POOL_USED = [0; CELL_ROWS];
+        CELL_BOXED = 0;
+        CELL_BOX_SAID = false;
+    }
     // SAFETY: mainline only.
     unsafe { CELL_CUR = (0, 0, 0) };
 }
@@ -1463,6 +2189,7 @@ pub fn cell_put(col: usize, row: usize, run: &[u8]) -> usize {
         return 0;
     }
     let n = (run.len() / 2).min(cols - col);
+    cell_row_release(row, col, col + n);
     let at = (row * CELL_COLS + col) * 2;
     cell_cells_mut()[at..at + 2 * n].copy_from_slice(&run[..2 * n]);
     if n > 0 {
@@ -1511,6 +2238,9 @@ fn cell_settle() -> u64 {
 fn cell_same(a: (usize, usize), b: (usize, usize)) -> bool {
     let cw = crate::canvas::width();
     let px = crate::canvas::pixels();
+    if !crate::canvas::ready() {
+        return false;
+    }
     let ((ax, ay, w, h), (bx, by, _, _)) = (cell_box(a.0, a.1), cell_box(b.0, b.1));
     for j in 0..h {
         for i in 0..w {
@@ -1814,6 +2544,28 @@ fn cq_clear() {
     CQ_HEAD.store(CQ_TAIL.load(Ordering::Acquire), Ordering::Release);
 }
 
+fn cq_take_close() -> Option<i32> {
+    let h = CQ_HEAD.load(Ordering::Relaxed);
+    let t = CQ_TAIL.load(Ordering::Acquire);
+    let mut i = h;
+    while i != t {
+        let v = CQ[i % abi::QUEUE].load(Ordering::Relaxed);
+        if (v >> 28) == abi::EV_CLOSE_REQUEST {
+            let mut j = i;
+            while j != h {
+                let prev = j.wrapping_sub(1);
+                let pv = CQ[prev % abi::QUEUE].load(Ordering::Relaxed);
+                CQ[j % abi::QUEUE].store(pv, Ordering::Relaxed);
+                j = prev;
+            }
+            CQ_HEAD.store(h.wrapping_add(1), Ordering::Release);
+            return Some(v as i32);
+        }
+        i = i.wrapping_add(1);
+    }
+    None
+}
+
 /// The app owns the window, it is open and it was not closed anyway.
 fn cell_live() -> bool {
     CELL_OWNED.load(Ordering::Relaxed) && !CELL_FORCED.load(Ordering::Relaxed) && st().wins[App::Cell as usize].open
@@ -1883,7 +2635,7 @@ fn cell_min_w() -> i32 {
 /// The "Close anyway" button in the cell window's title bar, left of the minimise button.
 pub(super) fn anyway_box(a: usize) -> Rect {
     let (cl, mn) = title_buttons(a);
-    let ts = if st().touch { 2 } else { 1 };
+    let ts = paint::title_ts(a);
     let w = paint::anyway_w(lang::current(), ts);
     let x = if st().touch { cl.0 } else { mn.0 };
     (x - 8 * ts - w, cl.1, w, cl.3)
@@ -1910,15 +2662,12 @@ fn cell_close_request(from: &str) {
     crate::kprintln!("[desk] cell: close request ({})", from);
 }
 
-/// "Close anyway": only with a request at least FORCE_AFTER_MS old. The window goes at once; the app is stopped
-/// at its next backward branch or wait, and every cell call before that returns -2.
-fn cell_force(from: &str) -> bool {
+static CELL_TERM_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Force-close the running Cell app immediately without waiting for the 3 s Close anyway timer.
+fn cell_force_now(from: &str) -> bool {
     if !cell_live() {
         crate::kprintln!("[desk] cell: close anyway refused: no app window");
-        return false;
-    }
-    if !req_old() {
-        crate::kprintln!("[desk] cell: close anyway refused: no close request 3 s old");
         return false;
     }
     let c = App::Cell as usize;
@@ -1931,6 +2680,33 @@ fn cell_force(from: &str) -> bool {
     DIRTY.store(true, Ordering::Relaxed);
     crate::kprintln!("[desk] cell: closed anyway ({}); the app stops at its next loop step", from);
     true
+}
+
+/// Name of the currently running live Cell app for Task Manager / Settings / `ps`.
+pub fn running_app_name() -> Option<&'static str> {
+    if !cell_live() {
+        return None;
+    }
+    cell_owner().and_then(|(b, _)| core::str::from_utf8(b).ok())
+}
+
+/// Immediately end the running foreground Cell app (from Settings End Task or `kill` in Terminal).
+pub fn end_running_app() -> bool {
+    cell_force_now("End Task")
+}
+
+/// "Close anyway": only with a request at least FORCE_AFTER_MS old. The window goes at once; the app is stopped
+/// at its next backward branch or wait, and every cell call before that returns -2.
+fn cell_force(from: &str) -> bool {
+    if !cell_live() || !req_old() {
+        if cell_live() {
+            crate::kprintln!("[desk] cell: close anyway refused: no close request 3 s old");
+        } else {
+            return cell_force_now(from);
+        }
+        return false;
+    }
+    cell_force_now(from)
 }
 
 /// A byte from the serial line while the app owns the window (nia.rs's console read, and `app_cell_event`'s
@@ -2100,6 +2876,117 @@ pub fn app_cell_put(win: i32, col: i32, row: i32, cells: &[u8]) -> i32 {
     cell_put(c, r, cells) as i32
 }
 
+/// `cell_put_text(win, col, row, buf)` (AFR-0001 7.6 call 69): `buf` is nruns (u16), nruns runs of (len u16, role
+/// u16) and the UTF-8 text the runs cover exactly. Returns the cells used along the row from (col, row), or
+/// ERR_BAD_ARG for a malformed buffer: nruns outside 1 to 64, runs that do not cover the text exactly, or a run
+/// boundary inside a code point's bytes. Ill-formed UTF-8 is U+FFFD; a boundary inside a grapheme cluster gives the
+/// cluster its first code point's role; a cluster is one cell, two when wide; the row's end stops it.
+#[allow(dead_code)] // called by the kernels' cell_call (pc/proc.rs; process.rs after S5c)
+pub fn app_cell_put_text(win: i32, col: i32, row: i32, buf: &[u8]) -> i32 {
+    use paint::cluster;
+    if let Err(e) = check_win(win) {
+        return e;
+    }
+    let (Ok(col), Ok(row)) = (nonneg(col), nonneg(row)) else {
+        return abi::ERR_BAD_ARG;
+    };
+    // the decoded text in statics, not on the syscall's kernel stack (mainline only)
+    // SAFETY: mainline only; nothing else uses these.
+    let (cps, at) = unsafe { (&mut *core::ptr::addr_of_mut!(PT_CPS), &mut *core::ptr::addr_of_mut!(PT_AT)) };
+    let Ok((parsed, text)) = cluster::parse_text_runs(buf, cps, at) else {
+        return abi::ERR_BAD_ARG;
+    };
+    let n = parsed.n;
+    let runs = &parsed.runs[..parsed.nruns];
+    let (cols, rows) = cell_grid();
+    if row >= rows || col >= cols {
+        return 0;
+    }
+    // first the cells the clusters take, then the row is released for exactly those, then they are stored
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let k = cluster::cluster_len(&cps[i..n]);
+        let w = if cluster::wide(cps[i]) { 2 } else { 1 };
+        if col + used + w > cols {
+            break;
+        }
+        used += w;
+        i += k;
+    }
+    cell_row_release(row, col, col + used);
+    let g = cell_cells_mut();
+    let side = side_mut();
+    let pool = &mut pools_mut()[row];
+    // SAFETY: mainline only.
+    let mut pused = unsafe { CELL_POOL_USED[row] } as usize;
+    let mut boxed = 0u32;
+    let mut cbuf = [0u8; CLUSTER_MAX];
+    let (mut c, mut i) = (col, 0usize);
+    while i < n && c < col + used {
+        let k = cluster::cluster_len(&cps[i..n]);
+        let w = if cluster::wide(cps[i]) { 2 } else { 1 };
+        let b0 = at[i] as usize;
+        let b1 = if i + k < n { at[i + k] as usize } else { text.len() };
+        let bytes = &text[b0..b1];
+        let role = cluster::role_at(runs, b0);
+        let idx = row * CELL_COLS + c;
+        if k == 1 && bytes.len() == 1 && bytes[0] < 0x80 {
+            g[idx * 2] = bytes[0]; // plain ASCII stays a 2-byte cell
+            side[idx] = (0, 0);
+        } else {
+            let clen = cluster::cluster_utf8(bytes, &cps[i..i + k], &mut cbuf);
+            match clen {
+                Some(len) if pused + len <= CELL_POOL => {
+                    pool[pused..pused + len].copy_from_slice(&cbuf[..len]);
+                    side[idx] = (pused as u16, len as u8);
+                    g[idx * 2] = 0;
+                    pused += len;
+                }
+                _ => {
+                    g[idx * 2] = 0x80; // the box
+                    side[idx] = (0, 0);
+                    boxed += 1;
+                }
+            }
+        }
+        g[idx * 2 + 1] = role;
+        if w == 2 {
+            g[(idx + 1) * 2] = b' ';
+            g[(idx + 1) * 2 + 1] = role;
+            side[idx + 1] = (0, CELL_CONT);
+        }
+        c += w;
+        i += k;
+    }
+    // SAFETY: mainline only.
+    unsafe {
+        CELL_POOL_USED[row] = pused as u16;
+        if boxed > 0 {
+            CELL_BOXED += boxed;
+            if !CELL_BOX_SAID {
+                CELL_BOX_SAID = true;
+                let total_boxed = CELL_BOXED;
+                crate::kprintln!(
+                    "[desk] cell: {} cluster(s) shown as the box (longer than {} bytes, or the row's {} bytes full)",
+                    total_boxed, CLUSTER_MAX, CELL_POOL
+                );
+            }
+        }
+    }
+    if used > 0 {
+        cell_damage_row(row);
+    }
+    used as i32
+}
+
+/// Clusters shown as the box since the cell window opened (`texttest3` prints it for pc-text3).
+#[allow(dead_code)] // called from PC proc::text_test; shared desktop module
+pub fn cell_boxed() -> u32 {
+    // SAFETY: mainline only.
+    unsafe { CELL_BOXED }
+}
+
 /// `cell_cursor(win, col, row, shape)`: shapes 0 to 3.
 #[allow(dead_code)] // called by nia.rs (section 25)
 pub fn app_cell_cursor(win: i32, col: i32, row: i32, shape: i32) -> i32 {
@@ -2126,6 +3013,26 @@ pub fn app_cell_size(win: i32) -> i32 {
     abi::grid(cols, rows) as i32
 }
 
+#[inline(never)]
+fn cell_drain_serial() {
+    if !wifi_typing() {
+        while let Some(b) = crate::uart::getc() {
+            if b == 0x03 && focused() == Some(App::Terminal as usize) {
+                let _ = cell_force_now("Ctrl+C in Terminal");
+                break;
+            } else if focused() == Some(App::Terminal as usize) && b != abi::SERIAL_CLOSE {
+                if !CELL_TERM_WARNED.swap(true, Ordering::Relaxed) {
+                    crate::kprintln!(
+                        "[desk] foreground app is running; press Ctrl+C here or click [X] twice to close it"
+                    );
+                }
+            } else {
+                cell_serial_byte(b);
+            }
+        }
+    }
+}
+
 /// `cell_event(timeout_ms)`: 0 returns after one desk pass, any negative value waits with no limit (never cast to
 /// a long u64), a positive one up to that many ms; 0 means no event in time. While it waits the desk runs (input,
 /// redraws, plan steps) and serial bytes become keys. After "Close anyway" it returns kind 4 at once.
@@ -2139,15 +3046,33 @@ pub fn app_cell_event(timeout_ms: i32) -> i32 {
         return abi::ERR_NO_WINDOW;
     }
     let limit = if timeout_ms < 0 { None } else { Some(timeout_ms as u64) };
-    let t0 = ms_now();
+    let mut t0 = ms_now();
     loop {
-        while let Some(b) = crate::uart::getc() {
-            cell_serial_byte(b);
-        }
-        cell_key_tick();
         idle();
         if CELL_FORCED.load(Ordering::Relaxed) || !cell_live() {
             return closed;
+        }
+        cell_drain_serial();
+        cell_key_tick();
+        if CELL_FORCED.load(Ordering::Relaxed) || !cell_live() {
+            return closed;
+        }
+        if cell_is_parked() {
+            if let Some(ev) = cq_take_close() {
+                return ev;
+            }
+            if !cell_close_pending() {
+                t0 = ms_now();
+                crate::cpu::wfi();
+                continue;
+            }
+            if let Some(l) = limit {
+                if ms_now().saturating_sub(t0) >= l {
+                    return 0;
+                }
+            }
+            crate::cpu::wfi();
+            continue;
         }
         if let Some(v) = cq_pop() {
             return v;
@@ -2181,6 +3106,31 @@ pub fn app_tick() {
     idle();
 }
 
+/// Park an unfocused Nia Cell app cleanly on mainline (`loop_poll` / `host_sleep_ms`), keeping the desktop
+/// responsive via `idle()` and sleeping on `wfi()` until unparked, forced, closed, or close-pending.
+#[inline(never)]
+#[allow(dead_code)] // called by nia.rs
+pub fn app_park_wait() {
+    while cell_owned()
+        && cell_is_parked()
+        && !CELL_FORCED.load(Ordering::Relaxed)
+        && cell_live()
+        && !cell_close_pending()
+    {
+        cell_drain_serial();
+        cell_key_tick();
+        idle();
+        if !cell_is_parked()
+            || CELL_FORCED.load(Ordering::Relaxed)
+            || !cell_live()
+            || cell_close_pending()
+        {
+            break;
+        }
+        crate::cpu::wfi();
+    }
+}
+
 /// The app's run returned or trapped: its cell window closes and everything it left is cleared.
 #[allow(dead_code)] // called by nia.rs (section 25)
 pub fn cell_app_ended() {
@@ -2201,6 +3151,8 @@ pub fn cell_app_ended() {
     }
     CELL_OWNED.store(false, Ordering::Relaxed);
     CELL_FORCED.store(false, Ordering::Relaxed);
+    CELL_PARKED.store(false, Ordering::Relaxed);
+    CELL_TERM_WARNED.store(false, Ordering::Relaxed);
     cq_clear();
     // SAFETY: mainline only.
     unsafe {
@@ -2243,8 +3195,9 @@ fn plan_set(steps: &str) {
     }
 }
 
-/// `desk later`: (when, tile + 1), run by the desk's pass once the shell waits again.
+/// `desk later`: (when, tile + 1, or LATER_KEY + a key code), run by the desk's pass once the shell waits again.
 static mut LATER: (u64, usize) = (0, 0);
+const LATER_KEY: usize = 1000;
 
 fn later_step() {
     // SAFETY: mainline only.
@@ -2254,6 +3207,11 @@ fn later_step() {
     }
     // SAFETY: as above.
     unsafe { LATER = (0, 0) };
+    if t >= LATER_KEY {
+        crate::kprintln!("[desk] later: key {}", t - LATER_KEY);
+        key((t - LATER_KEY) as u32);
+        return;
+    }
     crate::kprintln!("[desk] later: tap {}", tile_id(t - 1));
     tap_tile(t - 1);
 }
@@ -2417,6 +3375,10 @@ fn down(px: i32, py: i32) {
     // 1. the Circle is modal-ish: a tile opens, outside closes it
     if s.launcher {
         if inside(px, py, launcher_box()) || inside(px, py, circle_info_box()) {
+            if inside(px, py, circle_dira_box()) {
+                launch_dira();
+                return;
+            }
             for i in 0..ntile() {
                 let (tx, ty, ts) = launcher_tile(i);
                 if inside(px, py, (tx, ty, ts, ts + 14)) {
@@ -2467,7 +3429,17 @@ fn down(px: i32, py: i32) {
             return;
         }
     }
-    // 3. the Spine: the bell, the Circle button, the app tiles
+    // 3. the Spine: the trial mark, the bell, the Circle button, the app tiles
+    if let Some(b) = paint::trial_box() {
+        if inside(px, py, b) {
+            // a sign, not a button: a tap only says in full what it means
+            let mut l = Line::new();
+            l.f(lang::Msg::TrialNotice, &[lang::Arg::N(trial_version() as u64)]);
+            notify_bytes(l.get());
+            crate::kprintln!("[desk] trial mark: the notice posted");
+            return;
+        }
+    }
     if inside(px, py, dock_box()) {
         if !lying() && inside(px, py, power_btn_box()) {
             s.power = 1;
@@ -2482,7 +3454,7 @@ fn down(px: i32, py: i32) {
             crate::kprintln!("[desk] notifications open");
             return;
         }
-        for i in 0..=NTILES {
+        for i in 0..=dock_shown() {
             let (_, ty, ts) = dock_tile(i);
             let (tx, _, _) = dock_tile(i);
             let hit = if lying() { (tx - 4, ty - 4, ts + 8, ts + 8) } else { (0, ty - 4, spine_w() - WEAVE, ts + 8) };
@@ -2494,9 +3466,32 @@ fn down(px: i32, py: i32) {
                 } else {
                     activate(i - 1);
                 }
+                return;
+            }
+        }
+        if !lying() {
+            let (_, ty, ts) = dock_tile(NTILES + 1);
+            if inside(px, py, (0, ty - 4, spine_w() - WEAVE, ts + 8)) {
+                s.dock_clicks += 1;
+                if s.wins[App::Cell as usize].open {
+                    activate(App::Cell as usize);
+                } else {
+                    launch_dira();
+                }
             }
         }
         return;
+    }
+    // 4. non-modal Hardware Speed Adviser banner (never blocks outside clicks or steals focus)
+    if let Some(banner) = adviser_rect() {
+        if inside(px, py, banner) {
+            if inside(px, py, adviser_btn(banner, 0)) {
+                adviser_pick(PERF_PEAK, false);
+            } else if inside(px, py, adviser_btn(banner, 1)) {
+                adviser_pick(PERF_TOGETHER, false);
+            }
+            return;
+        }
     }
     // 5. windows, front to back
     for k in (0..s.nz).rev() {
@@ -2511,7 +3506,9 @@ fn down(px: i32, py: i32) {
         if a == App::Cell as usize && cell_offer() && inside(px, py, anyway_box(a)) {
             cell_force("the click");
         } else if inside(px, py, cl) {
-            if close_or_ask(a) {
+            if a == App::Cell as usize && cell_live() && unsafe { CELL_REQ_AT != 0 } {
+                let _ = cell_force_now("second close click");
+            } else if close_or_ask(a) {
                 log(b"close ", a);
             }
         } else if max_button(a).is_some_and(|b| inside(px, py, b)) {
@@ -2671,6 +3668,12 @@ fn resize_edges(a: usize, px: i32, py: i32) -> Option<u8> {
 fn key(k: u32) {
     let s = st();
     DIRTY.store(true, Ordering::Relaxed);
+    if k != KEY_DELETE {
+        s.files_del = None; // a Delete's question lasts until any other key
+    }
+    if !s.launcher && !s.lang_list && s.power == 0 && adviser_key(k) {
+        return;
+    }
     match k {
         KEY_UP | KEY_DOWN if s.lang_list => {
             let n = lang::LANGS.len();
@@ -2680,7 +3683,13 @@ fn key(k: u32) {
         }
         KEY_ENTER if s.lang_list => lang_pick(s.lang_sel),
         KEY_ESC if s.lang_list => lang_list_close(),
-        KEY_ENTER if !s.launcher && focused() == Some(App::Settings as usize) => lang_list_open(),
+        KEY_UP | KEY_DOWN if files_keys() => files_step(k == KEY_DOWN),
+        KEY_ENTER if files_keys() => {
+            if let Some(i) = s.files_sel {
+                files_open(i);
+            }
+        }
+        KEY_DELETE if files_keys() => files_delete(),
         KEY_SUPER => {
             if s.launcher {
                 s.launcher = false;
@@ -2710,11 +3719,37 @@ fn key(k: u32) {
                 s.power = 0;
                 FULL.store(true, Ordering::Relaxed);
                 crate::kprintln!("[desk] power: closed");
-            }
-            if s.launcher || s.notes_open {
+            } else if s.launcher || s.notes_open {
                 s.launcher = false;
                 s.notes_open = false;
                 crate::kprintln!("[desk] launcher closed");
+            } else if s.wifi_open && focused() == Some(App::Settings as usize) {
+                wifi_wipe();
+                s.wifi_show_pass = false;
+                if s.wifi_sel.is_some() {
+                    s.wifi_sel = None;
+                    s.wifi_msg = "Cancelled";
+                } else {
+                    s.wifi_open = false;
+                }
+                touch_wifi(s);
+                damage(win_box(App::Settings as usize));
+            } else if s.cloud_open && focused() == Some(App::Settings as usize) {
+                if s.cloud_setup_open {
+                    s.cloud_setup_open = false;
+                } else {
+                    s.cloud_open = false;
+                }
+                touch_cloud(s);
+                damage(win_box(App::Settings as usize));
+            } else if cell_owned() {
+                #[cfg(target_arch = "x86_64")]
+                crate::uart::inject(0x1B);
+            } else if s.adviser_open {
+                adviser_damage();
+                s.adviser_open = false;
+                s.adviser_slow_latched = false;
+                s.adviser_suppressed = true;
             }
         }
         KEY_ALT_TAB => {
@@ -2773,15 +3808,210 @@ fn body_click(a: usize, bx: i32, by: i32) {
     damage(win_box(a)); // a selected file, a switch
     match APPS[a] {
         App::Files => {
-            if bx < files_split(a) && by >= 22 {
+            let (open_b, del_b) = files_buttons(a);
+            if !del_b.is_some_and(|r| inside(bx, by, r)) {
+                s.files_del = None; // a Delete's question lasts until any other click
+            }
+            if open_b.is_some_and(|r| inside(bx, by, r)) {
+                if let Some(i) = s.files_sel {
+                    files_open(i);
+                }
+            } else if del_b.is_some_and(|r| inside(bx, by, r)) {
+                files_delete();
+            } else if bx < files_split(a) && by >= 22 && by < files_foot_y(a) {
                 let row = ((by - 22) / file_row_h()) as usize;
                 if let Some(i) = file_at(row) {
-                    s.files_sel = Some(i);
-                    crate::kprintln!("[desk] files: selected {}", crate::vfs::name_of(i));
+                    let now = ms_now();
+                    let again = !s.touch && s.files_last.0 == i && now.saturating_sub(s.files_last.1) <= 400;
+                    s.files_last = if again { (usize::MAX, 0) } else { (i, now) };
+                    files_select(i);
+                    if again {
+                        files_open(i); // a double click
+                    }
                 }
             }
         }
         App::Settings => {
+            let (_, _, w_rect, h_rect) = win_rect(a);
+            let (bw, bh) = (w_rect - 2, h_rect - title_h() - 2);
+            if s.wifi_open && wifi_present() {
+                let rows = wifi_rows_for(bh);
+                let pw_y = 34 + rows as i32 * 22 + 30;
+                if by >= 8 && by < 28 {
+                    if bx >= 10 && bx < 58 {
+                        s.wifi_page = 0;
+                        WIFI_SCAN_REQ.store(true, Ordering::Relaxed);
+                        s.wifi_msg = "Scanning Wi-Fi live";
+                    } else if bx >= 62 && bx < 118 {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            let uk = crate::ps2::toggle_uk_layout();
+                            s.wifi_msg = if uk { "Keyboard set to UK (#ABU)" } else { "Keyboard set to US" };
+                        }
+                    } else if s.wifi_n > rows && bx >= bw - 134 && bx < bw - 66 {
+                        let pages = s.wifi_n.div_ceil(rows);
+                        s.wifi_page = (s.wifi_page + 1) % pages;
+                    } else if bx >= bw - 62 && bx < bw - 12 {
+                        wifi_wipe();
+                        s.wifi_show_pass = false;
+                        s.wifi_diag_edit = false;
+                        s.wifi_sel = None;
+                        s.wifi_page = 0;
+                        s.wifi_open = false;
+                    }
+                } else if by >= 34 && by < 34 + rows as i32 * 22 {
+                    let row = ((by - 34) / 22) as usize;
+                    let idx = s.wifi_page * rows + row;
+                    if idx < s.wifi_n {
+                        wifi_wipe();
+                        s.wifi_diag_edit = false;
+                        s.wifi_sel = Some(idx);
+                        s.wifi_msg = if wifi_is_saved(idx) {
+                            "Saved network: click Connect (or type new password)"
+                        } else if s.wifi_ssids[idx].3 {
+                            "Type password now, then press Enter or Connect"
+                        } else {
+                            "Open network: click Connect"
+                        };
+                    }
+                } else if by >= pw_y - 4 && by < pw_y + 24 {
+                    if s.wifi_diag_edit {
+                        if bx >= bw - 148 && bx < bw - 94 {
+                            s.wifi_diag_ip.fill(0);
+                            s.wifi_diag_ip_n = 0;
+                            s.wifi_msg = "Cleared IP; type main PC IP or Esc";
+                        } else if bx >= bw - 88 && bx < bw - 12 {
+                            WIFI_DIAG_SEND_REQ.store(true, Ordering::Relaxed);
+                            s.wifi_msg = "Sending hardware report to PC";
+                        } else if bx >= 14 && bx < bw - 154 {
+                            s.wifi_msg = "Type main PC IP (e.g. 192.168.1.20), press Enter";
+                        }
+                    } else {
+                        let sel_saved = s.wifi_sel.is_some_and(wifi_is_saved);
+                        if sel_saved && bx >= bw - 210 && bx < bw - 154 {
+                            if wifi_forget_selected() {
+                                wifi_wipe();
+                                s.wifi_msg = "Forgot saved Wi-Fi password";
+                            }
+                        } else if bx >= 14 && bx < if sel_saved { bw - 214 } else { bw - 154 } {
+                            if s.wifi_sel.is_some() {
+                                s.wifi_msg = "Password box active: type and press Enter";
+                            } else {
+                                wifi_wipe();
+                                s.wifi_show_pass = false;
+                                s.wifi_diag_edit = true;
+                                s.wifi_msg = "Type main PC IP, then Enter or Send Diag IP";
+                            }
+                        } else if bx >= bw - 148 && bx < bw - 94 {
+                            s.wifi_show_pass = !s.wifi_show_pass;
+                        } else if bx >= bw - 88 && bx < bw - 12 && s.wifi_sel.is_some() {
+                            WIFI_CONN_REQ.store(true, Ordering::Relaxed);
+                            s.wifi_msg = "Connecting to Wi-Fi";
+                        }
+                    }
+                } else if by >= pw_y + 26 && by < pw_y + 48 {
+                    if bx >= 14 && bx < 142 {
+                        WIFI_SAVE_REQ.store(true, Ordering::Relaxed);
+                        s.wifi_msg = "Saving hardware report to USB";
+                    } else if bx >= 148 && bx < 274 {
+                        if s.wifi_diag_edit && s.wifi_diag_ip_n > 0 {
+                            WIFI_DIAG_SEND_REQ.store(true, Ordering::Relaxed);
+                            s.wifi_msg = "Sending hardware report to PC";
+                        } else if !s.wifi_diag_edit && s.wifi_diag_ip_n > 0 && s.wifi_sel.is_none() {
+                            s.wifi_diag_edit = true;
+                            WIFI_DIAG_SEND_REQ.store(true, Ordering::Relaxed);
+                            s.wifi_msg = "Sending hardware report to PC";
+                        } else {
+                            wifi_wipe();
+                            s.wifi_show_pass = false;
+                            s.wifi_sel = None;
+                            s.wifi_diag_edit = true;
+                            s.wifi_msg = "Type main PC IP above, then click Send Diag IP";
+                        }
+                    }
+                }
+                touch_wifi(s);
+                damage(win_box(a));
+                DIRTY.store(true, Ordering::Relaxed);
+                return;
+            }
+            if s.cloud_open {
+                let in_rect = |r: Rect| bx >= r.0 && bx < r.0 + r.2 && by >= r.1 && by < r.1 + r.3;
+                if s.cloud_setup_open {
+                    if in_rect((bw - 86, 8, 72, 18)) {
+                        s.cloud_setup_open = false;
+                    } else if in_rect((14, 200, 98, 22)) {
+                        cloud_setup_confirm(s);
+                        crate::kprintln!("[desk] cloud: setup state={}", s.cloud_setup_state);
+                    } else if in_rect((122, 200, 98, 22)) {
+                        s.cloud_setup_open = false;
+                        s.cloud_setup_state = 0;
+                    } else if in_rect((230, 200, 98, 22)) {
+                        cloud_setup_rollback(s);
+                        crate::kprintln!("[desk] cloud: setup state={}", s.cloud_setup_state);
+                    }
+                } else if in_rect((bw - 86, 8, 72, 18)) {
+                    s.cloud_open = false;
+                } else if in_rect((bw - 50, 36, 36, 20)) {
+                    s.cloud_enabled = !s.cloud_enabled;
+                    cloud_sync_peers(s);
+                    crate::kprintln!("[desk] cloud: mode {}", if s.cloud_enabled { "on" } else { "off" });
+                } else if in_rect((bw - 50, 184, 36, 20)) {
+                    s.cloud_ai_worker = !s.cloud_ai_worker;
+                    crate::kprintln!("[desk] cloud: ai worker {}", if s.cloud_ai_worker { "on" } else { "off" });
+                } else if in_rect((14, 214, (bw - 28).max(96), 22)) {
+                    cloud_setup_open(s);
+                    crate::kprintln!("[desk] cloud: setup open state={}", s.cloud_setup_state);
+                }
+                touch_cloud(s);
+                damage(win_box(a));
+                DIRTY.store(true, Ordering::Relaxed);
+                return;
+            }
+            if by >= 214 && by < 236 && bx >= bw - 84 && bx < bw - 12 && running_app_name().is_some() {
+                if end_running_app() {
+                    notify("Ended running app");
+                    touch_wifi(s);
+                    damage(win_box(a));
+                    DIRTY.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            let (cx, cy, cw, ch) = cloud_trigger_rect(bw, running_app_name().is_some());
+            if bx >= cx && bx < cx + cw && by >= cy - 2 && by < cy + ch + 2 {
+                s.cloud_open = true;
+                cloud_sync_peers(s);
+                touch_cloud(s);
+                damage(win_box(a));
+                DIRTY.store(true, Ordering::Relaxed);
+                return;
+            }
+            if by >= 176 && by < 200 && wifi_present() {
+                if bx >= bw - 144 && bx < bw - 82 {
+                    s.wifi_open = true;
+                    s.wifi_page = 0;
+                    WIFI_SCAN_REQ.store(true, Ordering::Relaxed);
+                    s.wifi_msg = "Scanning Wi-Fi live";
+                    touch_wifi(s);
+                    damage(win_box(a));
+                    DIRTY.store(true, Ordering::Relaxed);
+                    return;
+                } else if bx >= bw - 76 && bx < bw - 12 {
+                    s.wifi_open = true;
+                    wifi_refresh();
+                    s.wifi_msg = if !wifi_ready() {
+                        wifi_last_step()
+                    } else if s.wifi_n == 0 {
+                        "Click Scan"
+                    } else {
+                        "Pick a network"
+                    };
+                    touch_wifi(s);
+                    damage(win_box(a));
+                    DIRTY.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
             for (k, &r) in settings_rows().iter().enumerate() {
                 if by >= r && by < r + 20 {
                     match k {
@@ -2797,6 +4027,10 @@ fn body_click(a: usize, bx: i32, by: i32) {
                                 lang_list_open();
                             }
                         }
+                        5 => {
+                            s.settings_speed_sel = true;
+                            adviser_pick(2, true);
+                        }
                         _ => {}
                     }
                     if k == 1 || k == 2 || k == 3 {
@@ -2811,6 +4045,15 @@ fn body_click(a: usize, bx: i32, by: i32) {
                             if on { "on" } else { "off" }
                         );
                     }
+                }
+            }
+        }
+        App::Cell => {
+            if cell_live() && cell_owner().is_some_and(|(n, _)| n.starts_with(b"Dira")) {
+                let (_, wy, _, _) = win_rect(a);
+                let (_, top0, _, _) = cell_box(0, 0);
+                if by >= 0 && by <= (top0 - wy - title_h()) + CELL_H + 4 {
+                    cq_post(abi::EV_KEY, 0x0C);
                 }
             }
         }
@@ -2985,13 +4228,322 @@ fn set_touch(on: bool) {
         s.touch = on;
         s.drag = None;
         crate::kprintln!("[desk] input profile: {}", if on { "touch" } else { "pointer" });
+        // an upright screen gets its narrow floor with touch, and loses it with the pointer
+        #[cfg(target_arch = "x86_64")]
+        crate::screen::touch_changed(on);
     }
     DIRTY.store(true, Ordering::Relaxed);
 }
 
 /// The i-th used VFS file, by row.
 fn file_at(row: usize) -> Option<usize> {
-    (0..crate::vfs::MAX_FILES).filter(|&i| crate::vfs::is_used(i)).nth(row)
+    (0..crate::vfs::MAX_FILES).filter(|&i| file_listed(i)).nth(row)
+}
+
+/// `n` ends in `suf` and has something before it.
+fn ends_in(n: &[u8], suf: &[u8]) -> bool {
+    n.len() > suf.len() && n.ends_with(suf)
+}
+
+/// A sidecar's own file: the name without its sidecar suffix, if it ends in one (SIDECARS).
+fn sidecar_of(n: &[u8]) -> Option<&[u8]> {
+    SIDECARS.iter().find(|&&x| ends_in(n, x)).map(|x| &n[..n.len() - x.len()])
+}
+
+fn file_named(n: &[u8]) -> Option<usize> {
+    (0..crate::vfs::MAX_FILES).find(|&i| crate::vfs::is_used(i) && crate::vfs::name_bytes(i) == n)
+}
+
+/// Files lists slot i: it is used and is not a sidecar whose own file is there (the architect's rule, 22 Nov).
+pub(super) fn file_listed(i: usize) -> bool {
+    crate::vfs::is_used(i) && sidecar_of(crate::vfs::name_bytes(i)).map_or(true, |own| file_named(own).is_none())
+}
+
+/// A listed sidecar: its own file is gone, so it shows dimmed as "left over" (it can be deleted, never opened).
+pub(super) fn file_left_over(i: usize) -> bool {
+    sidecar_of(crate::vfs::name_bytes(i)).is_some()
+}
+
+/// Every used slot, hidden sidecars too: Files' "22 of 24 files used" (the architect's rule, 22 Nov).
+pub(super) fn files_used() -> usize {
+    (0..crate::vfs::MAX_FILES).filter(|&i| crate::vfs::is_used(i)).count()
+}
+
+/// Arrows, Enter and Delete go to Files: it has the focus, the Circle and the language list are closed, and the
+/// shell is idle at an empty prompt (a command being typed keeps its keys).
+fn files_keys() -> bool {
+    files_focus() && shell_idle()
+}
+
+fn files_focus() -> bool {
+    let s = st();
+    !s.launcher && !s.lang_list && s.power == 0 && focused() == Some(App::Files as usize)
+}
+
+/// The body's last row: Files' status line and its slot count (y relative to the body).
+pub(super) fn files_foot_y(a: usize) -> i32 {
+    let (_, _, _, h) = win_rect(a);
+    h - title_h() - 2 - 18
+}
+
+/// Files' Open and Delete buttons in the preview pane, relative to the body: Open only for a file that is not left
+/// over; both only while a listed file is selected.
+pub(super) fn files_buttons(a: usize) -> (Option<Rect>, Option<Rect>) {
+    let s = st();
+    let i = match s.files_sel {
+        Some(i) if file_listed(i) => i,
+        _ => return (None, None),
+    };
+    let (_, _, w, _) = win_rect(a);
+    let right = w - 2 - 10;
+    let bh = if s.touch { 28 } else { 16 };
+    let dw = paint::text_w(lang::t(lang::Msg::FilesDelete), 1) + 16;
+    let del = (right - dw, 18, dw, bh);
+    if file_left_over(i) {
+        return (None, Some(del));
+    }
+    let ow = paint::text_w(lang::t(lang::Msg::FilesOpen), 1) + 16;
+    (Some((del.0 - 6 - ow, 18, ow, bh)), Some(del))
+}
+
+fn files_select(i: usize) {
+    let s = st();
+    if s.files_sel != Some(i) {
+        s.files_note = None;
+        s.files_del = None;
+    }
+    s.files_sel = Some(i);
+    crate::kprintln!("[desk] files: selected {}", console_name(crate::vfs::name_bytes(i)));
+}
+
+/// Up and Down move the selection through the listed files.
+fn files_step(down: bool) {
+    let s = st();
+    let n = (0..crate::vfs::MAX_FILES).filter(|&i| file_listed(i)).count();
+    if n == 0 {
+        return;
+    }
+    let at = s.files_sel.and_then(|c| (0..crate::vfs::MAX_FILES).filter(|&i| file_listed(i)).position(|i| i == c));
+    let row = match at {
+        None => 0,
+        Some(r) if down => (r + 1).min(n - 1),
+        Some(r) => r.saturating_sub(1),
+    };
+    if let Some(i) = file_at(row) {
+        files_select(i);
+    }
+    damage_files();
+}
+
+fn damage_files() {
+    let a = App::Files as usize;
+    if st().wins[a].open {
+        damage(win_box(a));
+    }
+}
+
+/// A file's name may go to the console (which feeds `report`) only under the test rig: fw_cfg
+/// opt/afrisovera/names-serial on the PC, a build that is not a release on the phone (the architect, 22 Nov). Elsewhere
+/// the console says "a file"; Files' own status line always shows the name.
+fn names_on_console() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::qemu::fw_cfg_file(b"opt/afrisovera/names-serial")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::uart::private_serial() // the private console's one switch (a debug build that is not a release)
+    }
+}
+
+/// A name for the console: itself under the test rig, else "a file".
+fn console_name(n: &[u8]) -> &str {
+    if names_on_console() {
+        core::str::from_utf8(n).unwrap_or("?")
+    } else {
+        "a file"
+    }
+}
+
+/// A name as Files shows it in a sentence: itself when it is printable UTF-8, else each byte that is not printable
+/// ASCII as \xNN (a name with a carriage return reads e\x0D.md). Returns the length written to `out`.
+fn name_shown(n: &[u8], out: &mut [u8; 96]) -> usize {
+    if name_printable(n) {
+        let k = n.len().min(out.len());
+        out[..k].copy_from_slice(&n[..k]);
+        return k;
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut k = 0;
+    for &b in n {
+        if k + 4 > out.len() {
+            break;
+        }
+        if (0x20..0x7F).contains(&b) {
+            out[k] = b;
+            k += 1;
+        } else {
+            out[k..k + 4].copy_from_slice(&[b'\\', b'x', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+            k += 4;
+        }
+    }
+    k
+}
+
+/// Files' status line says `m`, its gap filled with `arg`; the console gets the same words, with "a file" for a name
+/// outside the test rig.
+fn files_say(m: lang::Msg, arg: &[u8]) {
+    let s = st();
+    let n = arg.len().min(s.files_arg.len());
+    s.files_arg[..n].copy_from_slice(&arg[..n]);
+    s.files_arg_n = n;
+    s.files_note = Some(m);
+    let named = matches!(
+        m,
+        lang::Msg::FilesDamaged | lang::Msg::FilesDeleteAsk | lang::Msg::FilesDeleted | lang::Msg::FilesSystem
+    );
+    let shown: &[u8] = if named && !names_on_console() { b"a file" } else { &arg[..n] };
+    let mut l = Line::new();
+    l.f(m, &[lang::Arg::S(shown)]);
+    crate::kprintln!("[desk] files: {}", core::str::from_utf8(l.get()).unwrap_or("?"));
+    damage_files();
+}
+
+/// A name Files may hand to an app: valid UTF-8 with no control byte (below 0x20, or 0x7F). The apps type the name
+/// as keys, so 0x0D would act as Enter and 0x11 as Ctrl+Q (the architect, 22 Nov).
+fn name_printable(n: &[u8]) -> bool {
+    !n.is_empty() && n.iter().all(|&b| b >= 0x20 && b != 0x7F) && core::str::from_utf8(n).is_ok()
+}
+
+/// Files' Open (Enter, a double click, the Open button): the file's ending picks the app from OPEN_WITH, the record
+/// takes its name and the shell's prompt takes the app's line, as a tile does. Nothing opens with a guess: every
+/// refusal says why on Files' status line (OPEN_WITH_PLAN.md section 4), and nothing starts.
+fn files_open(i: usize) {
+    let s = st();
+    s.files_del = None;
+    if !file_listed(i) || file_left_over(i) {
+        return; // a sidecar has no Open
+    }
+    let n = crate::vfs::name_bytes(i);
+    if !name_printable(n) {
+        return files_say(lang::Msg::FilesNameBad, b"");
+    }
+    let ending = match n.iter().rposition(|&b| b == b'.') {
+        Some(d) if d > 0 && d + 1 < n.len() => &n[d..],
+        _ => return files_say(lang::Msg::FilesNoEnding, b""),
+    };
+    let name = core::str::from_utf8(n).unwrap_or("");
+    if ending == b".wasm" {
+        if !crate::nia::bundled_ok(name) {
+            return files_say(lang::Msg::FilesNotAvailable, n);
+        }
+        if crate::vfs::is_damaged(name) {
+            return files_say(lang::Msg::FilesDamaged, n);
+        }
+        if circle_busy() {
+            return files_say(lang::Msg::FilesBusy, b"");
+        }
+        if 4 + n.len() > 32 {
+            return files_say(lang::Msg::FilesNameBad, b"");
+        }
+        open_clear();
+        // SAFETY: mainline only; read when `WASM_LAUNCH` is taken.
+        let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WASM_CMD) };
+        cmd.0 = [0; 32];
+        cmd.0[..4].copy_from_slice(b"nia ");
+        cmd.0[4..4 + n.len()].copy_from_slice(n);
+        cmd.1 = 4 + n.len();
+        LAUNCH.store(WASM_LAUNCH, Ordering::Relaxed);
+        s.files_note = None;
+        damage_files();
+        if names_on_console() {
+            crate::kprintln!("[desk] files: open {}", name);
+        } else {
+            crate::kprintln!("[desk] files: opened a bundled app");
+        }
+        return;
+    }
+    let app = match OPEN_WITH.iter().find(|r| r.0 == ending) {
+        Some(r) => r.1,
+        None => return files_say(lang::Msg::FilesNoApp, ending),
+    };
+    // SAFETY of the unwrap: name_printable checked the UTF-8.
+    if crate::vfs::is_damaged(name) {
+        return files_say(lang::Msg::FilesDamaged, n);
+    }
+    let k = match CIRCLE_APPS.iter().position(|c| c.0 == app) {
+        Some(k) if crate::nia::bundled_ok(app) => k,
+        Some(k) => return files_say(lang::Msg::FilesNotAvailable, CIRCLE_APPS[k].1),
+        None => return files_say(lang::Msg::FilesNotAvailable, app.as_bytes()),
+    };
+    if circle_busy() {
+        return files_say(lang::Msg::FilesBusy, b"");
+    }
+    // SAFETY: mainline only.
+    let r = unsafe { &mut *core::ptr::addr_of_mut!(OPEN_REC) };
+    let len = n.len().min(r.0.len());
+    r.0 = [0; 24];
+    r.0[..len].copy_from_slice(&n[..len]);
+    r.1 = len;
+    r.2 = k + 1;
+    LAUNCH.store(k + 1, Ordering::Relaxed);
+    s.files_note = None;
+    damage_files();
+    if names_on_console() {
+        crate::kprintln!("[desk] files: open {} with {}", core::str::from_utf8(n).unwrap_or("?"), app);
+    } else {
+        crate::kprintln!("[desk] files: opened a file with {}", app);
+    }
+}
+
+/// Files' Delete (the Delete key or button): a first press asks on the status line, a second on the same slot still
+/// holding the same name deletes it and its sidecars in the same action (the architect's rule, 22 Nov). The system's
+/// files are refused. Any name can be deleted, one with control bytes too (shown escaped); only opening checks names.
+fn files_delete() {
+    let s = st();
+    let i = match s.files_sel {
+        Some(i) if file_listed(i) => i,
+        _ => return,
+    };
+    let n = crate::vfs::name_bytes(i);
+    let mut keep = [0u8; 24];
+    let len = n.len().min(keep.len());
+    keep[..len].copy_from_slice(&n[..len]);
+    let mut shown = [0u8; 96];
+    let sl = name_shown(&keep[..len], &mut shown);
+    if core::str::from_utf8(&keep[..len]).is_ok_and(crate::nia::is_system_file) {
+        return files_say(lang::Msg::FilesSystem, &shown[..sl]);
+    }
+    if s.files_del != Some((i, keep, len)) {
+        s.files_del = Some((i, keep, len));
+        return files_say(lang::Msg::FilesDeleteAsk, &shown[..sl]);
+    }
+    s.files_del = None;
+    crate::vfs::remove_at(i);
+    let mut with = 0;
+    for x in SIDECARS {
+        let mut b = [0u8; 32];
+        let m = len + x.len();
+        if m <= b.len() {
+            b[..len].copy_from_slice(&keep[..len]);
+            b[len..m].copy_from_slice(x);
+            if let Some(j) = file_named(&b[..m]) {
+                if crate::vfs::remove_at(j) {
+                    with += 1;
+                    if names_on_console() {
+                        crate::kprintln!("[desk] files: deleted {} with it", core::str::from_utf8(&b[..m]).unwrap_or("?"));
+                    }
+                }
+            }
+        }
+    }
+    if names_on_console() {
+        crate::kprintln!("[desk] files: deleted {}", core::str::from_utf8(&keep[..len]).unwrap_or("?"));
+    } else {
+        crate::kprintln!("[desk] files: deleted a file and {} with it", with);
+    }
+    s.files_sel = None;
+    files_say(lang::Msg::FilesDeleted, &shown[..sl]);
 }
 
 /// A Files row: 16 px for a pointer, 40 px for a finger (design review D2).
@@ -3008,14 +4560,340 @@ fn files_split(a: usize) -> i32 {
     (w * 46 / 100).max(150)
 }
 
-/// Settings: the y of each interactive row in the body (profile, wallpaper, clock, motion, language). The language
-/// row is the first one drawn (the top of Display) but the last index, so the older rows keep their numbers.
-fn settings_rows() -> [i32; 5] {
-    [62, 112, 134, 156, 40]
+/// Settings: the y of each interactive row in the body (profile, wallpaper, clock, motion, language, speed mode).
+/// The language row is drawn first (top of Display) and speed mode sits at the foot of System so older rows keep
+/// their exact y coordinates.
+pub(super) fn settings_rows() -> [i32; 6] {
+    [62, 112, 134, 156, 40, 255]
 }
 fn settings_seg_x(a: usize) -> i32 {
     let (_, _, w, _) = win_rect(a);
     w - 150
+}
+
+fn pct(used: usize, total: usize) -> u8 {
+    if total == 0 { 0 } else { ((used.min(total) * 100) / total) as u8 }
+}
+
+fn live_ram_pct() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    let vmo = crate::proc::vmo_reserved_pages();
+    #[cfg(not(target_arch = "x86_64"))]
+    let vmo = crate::process::vmo_reserved_pages();
+    pct(crate::frame::used_frames().saturating_add(vmo), crate::frame::total_frames())
+        .max(pct(crate::heap::used(), crate::heap::arena()))
+}
+
+#[inline(always)]
+fn adviser_ram(s: &State) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    if s.adviser_sim_ram > 0 {
+        return s.adviser_sim_ram;
+    }
+    s.adviser_ram_pct
+}
+
+#[cfg(target_arch = "x86_64")]
+fn adviser_metrics(s: &State) -> (u8, u64) {
+    if s.adviser_open {
+        return (s.adviser_shown_ram, s.adviser_shown_ms as u64);
+    }
+    let ms = if s.adviser_sim_ms > 0 { s.adviser_sim_ms as u64 } else { (LAST_FRAME_US.load(Ordering::Relaxed) / 1000) as u64 };
+    (adviser_ram(s), ms)
+}
+
+fn adviser_rect_geom() -> Rect {
+    let sw = spine_w();
+    let mut bw = W() - sw - 20;
+    if bw < 240 { bw = 240; } else if bw > 420 { bw = 420; }
+    let bh = 66;
+    let bx = if lying() { sw + (W() - sw - bw) / 2 } else { (W() - bw - 12).max(sw + 8) };
+    (bx, (H() - foot_h() - bh - 10).max(TOP + 4), bw, bh)
+}
+
+pub(super) fn adviser_rect() -> Option<Rect> {
+    if !st().adviser_open {
+        return None;
+    }
+    Some(adviser_rect_geom())
+}
+
+pub(super) fn adviser_btn(r: Rect, i: i32) -> Rect {
+    let bw = (r.2 - 38) / 2;
+    (r.0 + 14 + i * (bw + 10), r.1 + 38, bw, 20)
+}
+
+pub(super) fn adviser_box() -> Option<Rect> {
+    match adviser_rect() {
+        Some(r) => Some(paint::panel_box(r)),
+        None => None,
+    }
+}
+
+#[inline(never)]
+fn adv_msg(s: &str) {
+    crate::kprintln!("[desk] adviser: {}", s);
+}
+
+#[inline(never)]
+fn adviser_damage() {
+    if let Some(r) = adviser_box() {
+        damage(r);
+    }
+}
+
+fn adviser_hot(s: &State) -> bool {
+    if adviser_ram(s) >= 75 {
+        ADVISER_ARMED.store(true, Ordering::Relaxed);
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if s.adviser_sim_ms > 16 {
+        ADVISER_ARMED.store(true, Ordering::Relaxed);
+        return true;
+    }
+    SLOW_FRAME_STREAK.load(Ordering::Relaxed) >= 3
+}
+
+fn adviser_set_park(s: &mut State, park: bool) {
+    let mut parked = 0u8;
+    let mut cell = false;
+    if park {
+        let foc = focused();
+        for a in 0..NWIN {
+            if (foc != Some(a) || s.wins[a].min) && (s.wins[a].open || (a == App::Cell as usize && cell_owned())) {
+                parked += 1;
+                if a == App::Cell as usize {
+                    cell = true;
+                }
+            }
+        }
+    }
+    CELL_PARKED.store(cell, Ordering::Relaxed);
+    s.adviser_parked = park;
+    s.adviser_parked_apps = parked;
+}
+
+fn adviser_evaluate() -> bool {
+    let s = st();
+    let was_open = s.adviser_open;
+    let was_ram = s.adviser_shown_ram;
+    let was_ms = s.adviser_shown_ms;
+    if adviser_hot(s) {
+        if s.perf_mode != PERF_TOGETHER && !s.adviser_suppressed && !s.adviser_open {
+            s.adviser_open = true;
+            s.adviser_btn = 0;
+            s.adviser_shown_ram = adviser_ram(s);
+            let sim_ms = if cfg!(target_arch = "x86_64") { s.adviser_sim_ms } else { 0 };
+            s.adviser_shown_ms = if sim_ms > 0 {
+                sim_ms
+            } else {
+                (LAST_FRAME_US.load(Ordering::Relaxed) / 1000).min(u16::MAX as u32) as u16
+            };
+            if sim_ms > 16 || SLOW_FRAME_STREAK.load(Ordering::Relaxed) >= 3 {
+                s.adviser_slow_latched = true;
+            }
+            adviser_damage();
+            DIRTY.store(true, Ordering::Relaxed);
+            adv_msg("prompt shown");
+        }
+    } else if s.adviser_open && !s.adviser_slow_latched {
+        adviser_damage();
+        s.adviser_open = false;
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    s.adviser_open != was_open || (s.adviser_open && (s.adviser_shown_ram != was_ram || s.adviser_shown_ms != was_ms))
+}
+
+fn cell_is_parked() -> bool {
+    CELL_PARKED.load(Ordering::Relaxed) && focused() != Some(App::Cell as usize)
+}
+
+fn adviser_key(k: u32) -> bool {
+    let s = st();
+    if !s.wifi_open && !s.cloud_open && focused() == Some(App::Settings as usize) {
+        match k {
+            KEY_DOWN => s.settings_speed_sel = true,
+            KEY_UP if s.settings_speed_sel => s.settings_speed_sel = false,
+            KEY_ENTER => {
+                if s.settings_speed_sel { adviser_pick(2, true); } else { lang_list_open(); }
+                return true;
+            }
+            _ => return false,
+        }
+        damage(win_box(App::Settings as usize));
+        return true;
+    }
+    if s.adviser_open && !s.notes_open && !files_keys() && !cell_owned() {
+        if k == KEY_LEFT || k == KEY_RIGHT {
+            s.adviser_btn = (k == KEY_RIGHT) as u8;
+            adviser_damage();
+            return true;
+        }
+        if k == KEY_ENTER {
+            adviser_pick(s.adviser_btn, false);
+            return true;
+        }
+    }
+    false
+}
+
+fn adviser_pick(mode: u8, from_settings: bool) {
+    let s = st();
+    let m = if mode > PERF_TOGETHER { if s.perf_mode == PERF_PEAK { PERF_TOGETHER } else { PERF_PEAK } } else { mode };
+    adviser_damage();
+    s.perf_mode = m;
+    s.adviser_open = false;
+    s.adviser_slow_latched = false;
+    if s.wins[App::Settings as usize].open {
+        damage(win_box(App::Settings as usize));
+    }
+    let peak = m == PERF_PEAK;
+    adviser_set_park(s, peak);
+    s.adviser_suppressed = !peak || adviser_hot(s);
+    notify_msg(if peak { lang::Msg::SpeedPeak } else { lang::Msg::SpeedTogether });
+    if peak {
+        #[cfg(target_arch = "x86_64")]
+        crate::kprintln!(
+            "[desk] adviser: peak speed (parked {} idle, 0 killed{})",
+            s.adviser_parked_apps as u64,
+            if from_settings { ", via settings" } else { "" }
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = from_settings;
+            adv_msg("peak speed");
+        }
+    } else {
+        adv_msg("run all together (override active)");
+    }
+    DIRTY.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn adviser_status_str(s: &State) -> &'static str {
+    if s.adviser_open {
+        "prompt"
+    } else if s.adviser_parked {
+        "parked"
+    } else if s.perf_mode == PERF_TOGETHER && s.adviser_suppressed {
+        "override"
+    } else {
+        "calm"
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn adviser_mode_str(s: &State) -> &'static str {
+    if s.perf_mode == PERF_PEAK { "peak" } else { "together" }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn pr_rect(tag: &str, r: Rect) {
+    crate::kprint!("{}{} {} {} {}", tag, r.0, r.1, r.2, r.3);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn arg_u(it: &mut core::str::SplitWhitespace<'_>, hi: u32) -> u32 {
+    match it.next() { Some(s) => s.parse::<u32>().unwrap_or(0).min(hi), None => 0 }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn adviser_cmd(arg: &str, it: &mut core::str::SplitWhitespace<'_>) {
+    let s = st();
+    s.adviser_ram_pct = live_ram_pct();
+    if arg.is_empty() || arg == "status" {
+        let (ram, ms) = adviser_metrics(s);
+        crate::kprintln!(
+            "[desk] adviser: status {}; mode {}; ram {}%; last {} ms; parked {}; suppressed {}",
+            adviser_status_str(s),
+            adviser_mode_str(s),
+            ram as u64,
+            ms,
+            s.adviser_parked_apps as u64,
+            if s.adviser_suppressed { "on" } else { "off" }
+        );
+        return;
+    }
+    if arg == "probe" {
+        let (sx, sy, sw, _) = win_rect(App::Settings as usize);
+        if let Some(r) = adviser_rect() {
+            pr_rect("[desk] adviser probe: banner ", r);
+            pr_rect("; peak ", adviser_btn(r, 0));
+            pr_rect("; together ", adviser_btn(r, 1));
+        } else {
+            crate::kprint!("[desk] adviser probe: banner none");
+        }
+        pr_rect("; settings_chip ", (sx + sw - 181, sy + title_h() + 256, 166, 16));
+        pr_rect("; lang_chip ", lang_chip_box());
+        crate::kprintln!("");
+        return;
+    }
+    let before = snap();
+    match arg {
+        "sim" => {
+            let ram_v = arg_u(it, 100) as u8;
+            let ms_v = arg_u(it, 9999) as u16;
+            s.adviser_sim_ram = ram_v;
+            s.adviser_sim_ms = ms_v;
+            if ms_v > 0 {
+                LAST_FRAME_US.store((ms_v as u32) * 1000, Ordering::Relaxed);
+                if ms_v > 16 {
+                    ADVISER_ARMED.store(true, Ordering::Relaxed);
+                }
+                SLOW_FRAME_STREAK.store(if ms_v > 16 { 3 } else { 0 }, Ordering::Relaxed);
+            } else {
+                SLOW_FRAME_STREAK.store(0, Ordering::Relaxed);
+            }
+            if ram_v < 75 && ms_v <= 16 {
+                s.adviser_slow_latched = false;
+            }
+            adviser_evaluate();
+            if s.adviser_open {
+                s.adviser_shown_ram = ram_v;
+                s.adviser_shown_ms = if ms_v > 0 {
+                    ms_v
+                } else {
+                    (LAST_FRAME_US.load(Ordering::Relaxed) / 1000).min(u16::MAX as u32) as u16
+                };
+            }
+            let (eram, ems) = adviser_metrics(s);
+            crate::kprintln!(
+                "[desk] adviser: sim ram {}% frame {} ms; status {}; mode {}",
+                eram as u64, ems, adviser_status_str(s), adviser_mode_str(s)
+            );
+        }
+        "pick" => match it.next() {
+            Some("peak") => adviser_pick(PERF_PEAK, false),
+            Some("together") => adviser_pick(PERF_TOGETHER, false),
+            _ => return,
+        },
+        "reset" => {
+            adviser_damage();
+            s.adviser_sim_ram = 0;
+            s.adviser_sim_ms = 0;
+            s.adviser_open = false;
+            s.adviser_slow_latched = false;
+            s.adviser_suppressed = false;
+            s.adviser_btn = 0;
+            s.adviser_shown_ram = 0;
+            s.adviser_shown_ms = 0;
+            s.settings_speed_sel = false;
+            s.perf_mode = PERF_PEAK;
+            adviser_set_park(s, false);
+            ADVISER_ARMED.store(false, Ordering::Relaxed);
+            SLOW_FRAME_STREAK.store(0, Ordering::Relaxed);
+            DIRTY.store(true, Ordering::Relaxed);
+            adv_msg("reset (status calm, mode peak)");
+        }
+        _ => return,
+    }
+    if s.shown {
+        settle(before);
+        crate::canvas::flush();
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3074,6 +4952,13 @@ pub fn show() {
 /// `clear`: the text console comes back.
 pub fn hide() {
     finish_motion();
+    wifi_wipe();
+    st().wifi_show_pass = false;
+    st().wifi_open = false;
+    touch_wifi(st());
+    st().cloud_open = false;
+    st().cloud_setup_open = false;
+    touch_cloud(st());
     st().shown = false;
     st().drag = None;
     SHOWN.store(false, Ordering::Relaxed);
@@ -3120,8 +5005,233 @@ pub fn idle() {
     later_step();
     TERM_MUTE.store(false, Ordering::Relaxed);
     cell_watch();
+    // Wi-Fi GUI passphrase/IP input runs BEFORE settle(before) so typed chars draw on the same frame
+    if wifi_typing() {
+        while let Some(c) = crate::uart::getc() {
+            let s = st();
+            if s.wifi_diag_edit {
+                match c {
+                    b'\r' | b'\n' => {
+                        WIFI_DIAG_SEND_REQ.store(true, Ordering::Relaxed);
+                        s.wifi_msg = "Sending hardware report to PC";
+                        touch_wifi(s);
+                        damage(win_box(App::Settings as usize));
+                        DIRTY.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    0x1B => {
+                        s.wifi_diag_edit = false;
+                        s.wifi_msg = "Cancelled";
+                        touch_wifi(s);
+                        damage(win_box(App::Settings as usize));
+                        DIRTY.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    0x08 | 0x7F => {
+                        if s.wifi_diag_ip_n > 0 {
+                            s.wifi_diag_ip_n -= 1;
+                            s.wifi_diag_ip[s.wifi_diag_ip_n] = 0;
+                            touch_wifi(s);
+                            damage(win_box(App::Settings as usize));
+                            DIRTY.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    b'0'..=b'9' | b'.' | b':' => {
+                        if s.wifi_diag_ip_n < 21 {
+                            s.wifi_diag_ip[s.wifi_diag_ip_n] = c;
+                            s.wifi_diag_ip_n += 1;
+                            touch_wifi(s);
+                            damage(win_box(App::Settings as usize));
+                            DIRTY.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                b'\r' | b'\n' => {
+                    WIFI_CONN_REQ.store(true, Ordering::Relaxed);
+                    s.wifi_msg = "Connecting to Wi-Fi";
+                    touch_wifi(s);
+                    damage(win_box(App::Settings as usize));
+                    DIRTY.store(true, Ordering::Relaxed);
+                    break;
+                }
+                0x1B => {
+                    wifi_wipe();
+                    s.wifi_show_pass = false;
+                    s.wifi_sel = None;
+                    s.wifi_msg = "Cancelled";
+                    touch_wifi(s);
+                    damage(win_box(App::Settings as usize));
+                    DIRTY.store(true, Ordering::Relaxed);
+                    break;
+                }
+                0x08 | 0x7F => {
+                    if s.wifi_pass_n > 0 {
+                        s.wifi_pass_n -= 1;
+                        s.wifi_pass[s.wifi_pass_n] = 0;
+                        touch_wifi(s);
+                        damage(win_box(App::Settings as usize));
+                        DIRTY.store(true, Ordering::Relaxed);
+                    }
+                }
+                0x20..=0x7E => {
+                    if s.wifi_pass_n < s.wifi_pass.len() {
+                        s.wifi_pass[s.wifi_pass_n] = c;
+                        s.wifi_pass_n += 1;
+                        touch_wifi(s);
+                        damage(win_box(App::Settings as usize));
+                        DIRTY.store(true, Ordering::Relaxed);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     settle(before);
+    // Flush status updates such as "Scanning networks" or "Connecting to Wi-Fi" before running blocking I/O.
+    crate::canvas::flush();
     WALK.store(st().launcher, Ordering::Relaxed);
+    FILES_FOCUS.store(files_focus(), Ordering::Relaxed);
+    WIFI_TYPING.store(wifi_typing(), Ordering::Relaxed);
+    TERM_FOCUSED.store(!st().launcher && focused() == Some(App::Terminal as usize), Ordering::Relaxed);
+    let term_w = st().wins[App::Terminal as usize];
+    TERM_OPEN.store(!st().launcher && term_w.open && !term_w.min, Ordering::Relaxed);
+    CELL_FOCUSED.store(!st().launcher && focused() == Some(App::Cell as usize), Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let now_t = crate::sched::ticks();
+        let prev_scan = LAST_WIFI_SCAN_POLL.load(Ordering::Relaxed);
+        if now_t.wrapping_sub(prev_scan) >= 8 {
+            LAST_WIFI_SCAN_POLL.store(now_t, Ordering::Relaxed);
+            if let Some(running) = crate::wifinet::gui_scan_poll() {
+                wifi_refresh();
+                let s = st();
+                s.wifi_msg = if running {
+                    if s.wifi_n > 0 { "Scanning live, click any network" } else { "Scanning Wi-Fi live" }
+                } else if !wifi_ready() {
+                    wifi_last_step()
+                } else if s.wifi_n == 0 {
+                    "No networks found"
+                } else {
+                    "Pick a network"
+                };
+                touch_wifi(s);
+                if s.wins[App::Settings as usize].open {
+                    damage(win_box(App::Settings as usize));
+                }
+                redraw_now();
+            }
+        }
+        let prev = LAST_WIFI_POLL.load(Ordering::Relaxed);
+        if now_t.wrapping_sub(prev) >= 25 {
+            LAST_WIFI_POLL.store(now_t, Ordering::Relaxed);
+            if let Some((msg, _)) = crate::wifinet::poll_gui_notice() {
+                notify(msg);
+                let s = st();
+                s.wifi_msg = msg;
+                touch_wifi(s);
+                if s.wins[App::Settings as usize].open {
+                    damage(win_box(App::Settings as usize));
+                }
+                redraw_now();
+            }
+        }
+    }
+    if WIFI_SCAN_REQ.swap(false, Ordering::Relaxed) {
+        #[cfg(target_arch = "x86_64")]
+        let started = crate::wifinet::gui_scan_start();
+        #[cfg(not(target_arch = "x86_64"))]
+        let started = false;
+        wifi_refresh();
+        let s = st();
+        s.wifi_msg = if !wifi_ready() {
+            wifi_last_step()
+        } else if started {
+            "Scanning Wi-Fi live"
+        } else if s.wifi_n == 0 {
+            "Scan busy, wait a moment"
+        } else {
+            "Pick a network"
+        };
+        touch_wifi(s);
+        damage(win_box(App::Settings as usize));
+        redraw_now();
+        crate::canvas::flush();
+    }
+    if WIFI_CONN_REQ.swap(false, Ordering::Relaxed) {
+        let s = st();
+        let res = if let Some(idx) = s.wifi_sel.filter(|&i| i < s.wifi_n) {
+            let mut ssid_buf = [0u8; 32];
+            let slen = s.wifi_ssids[idx].1.min(32);
+            ssid_buf[..slen].copy_from_slice(&s.wifi_ssids[idx].0[..slen]);
+            let n = s.wifi_pass_n;
+            #[cfg(target_arch = "x86_64")]
+            let res = crate::wifinet::gui_connect(&ssid_buf[..slen], &mut s.wifi_pass[..n]);
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = "Not supported";
+            let _ = (ssid_buf, n);
+            wifi_wipe();
+            s.wifi_show_pass = false;
+            s.wifi_msg = res;
+            res
+        } else {
+            wifi_wipe();
+            s.wifi_show_pass = false;
+            s.wifi_msg = "Pick a network first";
+            s.wifi_msg
+        };
+        touch_wifi(s);
+        damage(win_box(App::Settings as usize));
+        redraw_now();
+        crate::canvas::flush();
+        #[cfg(target_arch = "x86_64")]
+        if res == "Connected! Launching Dira Browser" && crate::virtio::dhcp_ip() != [0; 4] {
+            notify("Wi-Fi connected: internet ready");
+            launch_dira_live();
+        }
+        let _ = res;
+    }
+    if WIFI_SAVE_REQ.swap(false, Ordering::Relaxed) {
+        #[cfg(target_arch = "x86_64")]
+        let res = crate::report::gui_save_usb();
+        #[cfg(not(target_arch = "x86_64"))]
+        let res = "Not supported";
+        let s = st();
+        s.wifi_msg = res;
+        touch_wifi(s);
+        damage(win_box(App::Settings as usize));
+        redraw_now();
+        crate::canvas::flush();
+        if res.starts_with("Saved ") {
+            notify(res);
+        }
+    }
+    if WIFI_DIAG_SEND_REQ.swap(false, Ordering::Relaxed) {
+        let s = st();
+        let n = s.wifi_diag_ip_n.min(24);
+        let mut ip_buf = [0u8; 24];
+        ip_buf[..n].copy_from_slice(&s.wifi_diag_ip[..n]);
+        let ip_str = core::str::from_utf8(&ip_buf[..n]).unwrap_or("");
+        #[cfg(target_arch = "x86_64")]
+        let res = crate::report::gui_send_lan(ip_str);
+        #[cfg(not(target_arch = "x86_64"))]
+        let res = {
+            let _ = ip_str;
+            "Not supported"
+        };
+        let s = st();
+        s.wifi_msg = res;
+        touch_wifi(s);
+        damage(win_box(App::Settings as usize));
+        redraw_now();
+        crate::canvas::flush();
+        if res.starts_with("Sent ") {
+            notify(res);
+        }
+    }
     // the copy to the screen happens here, in mainline, never in the timer interrupt
     crate::canvas::flush();
     plan_step();
@@ -3153,8 +5263,11 @@ fn settle(before: Snap) {
     // an app tile is bright only while the shell is free (section 32): redraw the Circle when that changes. Here, not
     // in idle, so `desk verify` (a command: the shell is busy) settles the dim tile before it compares
     let busy = circle_busy();
-    if WAS_BUSY.swap(busy, Ordering::Relaxed) != busy && s.launcher && ntile() > NTILES {
-        damage(paint::panel_box(launcher_box()));
+    if WAS_BUSY.swap(busy, Ordering::Relaxed) != busy && s.launcher {
+        if ntile() > NTILES {
+            damage(paint::panel_box(launcher_box()));
+        }
+        damage(grow(circle_info_box(), 4));
         want = true;
     }
     if TERM_DIRTY.load(Ordering::Relaxed) {
@@ -3193,12 +5306,11 @@ fn settle(before: Snap) {
             }
         }
         if s.launcher {
-            let (ix, iy, iw, _) = circle_info_box();
-            damage((ix, iy + 26, iw, 9));
+            damage(uptime_row());
             want = true;
         }
         // the network: the Spine's glyph, Settings and the Circle show it
-        let net = (crate::virtio::net_present(), crate::virtio::dhcp_ip());
+        let net = (crate::virtio::net_present(), crate::virtio::dhcp_ip(), wifi_present(), wifi_ready());
         // SAFETY: mainline only.
         if unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(LAST_NET), Some(net)) } != Some(net) {
             damage(dock_box());
@@ -3210,6 +5322,10 @@ fn settle(before: Snap) {
             if s.launcher {
                 damage(grow(circle_info_box(), 4));
             }
+            want = true;
+        }
+        s.adviser_ram_pct = live_ram_pct();
+        if adviser_evaluate() {
             want = true;
         }
     }
@@ -3232,6 +5348,7 @@ fn redraw_now() {
     FULL.store(false, Ordering::Relaxed);
     DIRTY.store(false, Ordering::Relaxed);
     WALK.store(st().launcher, Ordering::Relaxed);
+    FILES_FOCUS.store(files_focus(), Ordering::Relaxed);
     if st().shown {
         paint::draw();
     }
@@ -3303,6 +5420,14 @@ pub fn command(rest: &str) {
             }
         }
         "verify" => {
+            // `desk verify circle`: the Circle opened first, in the same command (a suite typing on a keyboard
+            // cannot type while the Circle is open: the walk takes its Enter)
+            if arg == "circle" && !s.launcher {
+                let before = snap(); // as the key does: what the Circle's opening changes is damaged (the bar's tile)
+                open_circle();
+                settle(before);
+                crate::kprintln!("[desk] launcher open");
+            }
             // the rows as the partial frames left them, against a full redraw (section 15). The time is pinned
             // from the settle to the full redraw, so both draw the same clock, uptime and toast; and the
             // once-a-second check runs at once, so what turned since the last one is damaged first
@@ -3379,6 +5504,67 @@ pub fn command(rest: &str) {
                 core::str::from_utf8(&first[..n]).unwrap_or("?")
             );
             DIRTY.store(true, Ordering::Relaxed);
+        }
+        "trialmark" => {
+            // the test rig only (fw_cfg opt/afrisovera/trial-short, never on a real PC): show or clear the trial mark
+            // without a trial, and probe it. A person can never hide the mark: on a real PC this does nothing.
+            #[cfg(target_arch = "x86_64")]
+            if crate::qemu::fw_cfg_file(b"opt/afrisovera/trial-short") {
+                if arg == "probe" {
+                    match paint::trial_box() {
+                        Some((x, y, w, h)) => {
+                            let (px, py) = (paint::u(x + w / 2), paint::u(y + 3));
+                            let cw = crate::canvas::width();
+                            let pbuf = crate::canvas::pixels();
+                            // SAFETY: (px, py) is inside the canvas: the mark's box is on the screen.
+                            let c = if crate::canvas::ready() {
+                                (unsafe { *pbuf.add(py as usize * cw + px as usize) }) & 0xFF_FF_FF
+                            } else {
+                                0
+                            };
+                            let (_, fy, _, fh) = free_space();
+                            crate::kprintln!(
+                                "[desk] trial mark: at {} {} {}x{}, colour {:06X} at {} {}; free space ends at {}",
+                                x, y, w, h, c, px, py, fy + fh
+                            );
+                        }
+                        None => crate::kprintln!("[desk] trial mark: none"),
+                    }
+                    return;
+                }
+                if arg == "tap" {
+                    // a person's tap on the mark's middle, through the same path a click takes (the hit test)
+                    match paint::trial_box() {
+                        Some((x, y, w, h)) => {
+                            down(x + w / 2, y + h / 2);
+                            up();
+                        }
+                        None => crate::kprintln!("[desk] trial mark: none to tap"),
+                    }
+                    return;
+                }
+                if arg == "strip" {
+                    let before = paint::trial_box();
+                    TRIAL_STRIP_TEST.store(true, Ordering::Relaxed);
+                    if let Some(b) = before {
+                        damage(b);
+                    }
+                    FULL.store(true, Ordering::Relaxed); // the free space changed: the next frame is whole, as in set_trial
+                    DIRTY.store(true, Ordering::Relaxed);
+                    crate::kprintln!("[desk] trial mark: the strip forced (test rig)");
+                    return;
+                }
+                let v = arg.parse::<u32>().unwrap_or(0);
+                set_trial(v);
+                if v == 0 {
+                    crate::kprintln!("[desk] trial mark: cleared");
+                } else {
+                    crate::kprintln!("[desk] trial mark: version {}", v);
+                }
+                return;
+            }
+            crate::kprintln!("desk: trialmark is for the test rig only");
+            return;
         }
         "sysinfo" => {
             // what About and Settings say about this machine, as they draw it, with the numbers behind it
@@ -3548,16 +5734,168 @@ pub fn command(rest: &str) {
             );
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        "adviser" => {
+            adviser_cmd(arg, &mut it);
+            return;
+        }
+        "cloud" => {
+            let sub = it.next().unwrap_or("");
+            let before = snap();
+            match arg {
+                "open" => {
+                    let set = App::Settings as usize;
+                    open(set);
+                    finish_motion();
+                    s.wifi_open = false;
+                    s.cloud_open = true;
+                    cloud_sync_peers(s);
+                    touch_cloud(s);
+                    damage(win_box(set));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: panel open");
+                }
+                "close" => {
+                    s.cloud_open = false;
+                    touch_cloud(s);
+                    damage(win_box(App::Settings as usize));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: panel closed");
+                }
+                "on" | "off" => {
+                    s.cloud_enabled = arg == "on";
+                    cloud_sync_peers(s);
+                    touch_cloud(s);
+                    damage(win_box(App::Settings as usize));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: mode {}", arg);
+                }
+                "ai" if matches!(sub, "on" | "off") => {
+                    s.cloud_ai_worker = sub == "on";
+                    touch_cloud(s);
+                    damage(win_box(App::Settings as usize));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: ai worker {}", sub);
+                }
+                "setup" => {
+                    let set = App::Settings as usize;
+                    open(set);
+                    finish_motion();
+                    s.wifi_open = false;
+                    cloud_setup_open(s);
+                    damage(win_box(set));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: setup state={}", s.cloud_setup_state);
+                }
+                "confirm" => {
+                    cloud_setup_confirm(s);
+                    damage(win_box(App::Settings as usize));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: confirm state={}", s.cloud_setup_state);
+                }
+                "cancel" => {
+                    s.cloud_setup_open = false;
+                    s.cloud_setup_state = 0;
+                    touch_cloud(s);
+                    damage(win_box(App::Settings as usize));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: setup canceled");
+                }
+                "rollback" => {
+                    cloud_setup_rollback(s);
+                    damage(win_box(App::Settings as usize));
+                    settle(before);
+                    crate::kprintln!("[desk] cloud: rollback state={}", s.cloud_setup_state);
+                }
+                "probe" => {
+                    let set = App::Settings as usize;
+                    let (wx, wy, ww, _) = win_rect(set);
+                    let bw = ww - 2;
+                    let bx = wx + 1;
+                    let by = wy + title_h() + 1;
+                    let tr = cloud_trigger_rect(bw, running_app_name().is_some());
+                    let (_, _, lw, lh) = lang_chip_box();
+                    crate::kprintln!(
+                        "[desk] cloud probe: panel {}; trigger {} {} {} {}; back {} {} {} {}; enable {} {} {} {}; ai {} {} {} {}; lang {} {} {} {}",
+                        if s.cloud_open { "open" } else { "closed" },
+                        bx + tr.0, by + tr.1, tr.2, tr.3,
+                        bx + bw - 86, by + 8, 72, 18,
+                        bx + bw - 50, by + 38, 36, 16,
+                        bx + bw - 50, by + 186, 36, 16,
+                        lang_chip_box().0, lang_chip_box().1, lw, lh
+                    );
+                }
+                "" | "status" => {
+                    cloud_sync_peers(s);
+                    crate::kprintln!(
+                        "[desk] cloud: panel {}; mode {}; ai {}; peers {}; host {}; wall {}; link {}",
+                        if s.cloud_open { "open" } else { "closed" },
+                        if s.cloud_enabled { "on" } else { "off" },
+                        if s.cloud_ai_worker { "on" } else { "off" },
+                        s.cloud_peers,
+                        if cloud_host_active() { "on" } else { "off" },
+                        if cloud_wall_active() { "on" } else { "off" },
+                        if cloud_link_active() { "on" } else { "off" }
+                    );
+                }
+                _ => crate::kprintln!("desk: cloud [open|close|on|off|ai on|ai off|probe|status]"),
+            }
+            return;
+        }
+        // the Spine's layout as a suite reads it: upright or lying, narrow, how many app tiles show, the right group
+        "bar" => crate::kprintln!(
+            "[desk] bar: {}, {} app tile(s), the right group from x {}",
+            if !lying() {
+                "upright"
+            } else if bar_narrow() {
+                "lying, narrow"
+            } else {
+                "lying"
+            },
+            dock_shown(),
+            bar_right_x()
+        ),
+        // the Circle's once-a-second uptime line, redrawn now as the tick does: how many layers its box drew (only the
+        // Circle: nothing under the opaque strip may show for an instant), then `desk verify` checks the pixels
+        "tick" => {
+            if !s.launcher {
+                crate::kprintln!("desk: tick needs the Circle open (desk launcher)");
+            } else {
+                paint::draw_damage(&[uptime_row()]);
+                // SAFETY: mainline only.
+                let n = unsafe { paint::LAST_LAYERS };
+                crate::kprintln!("[desk] tick: the Circle's uptime line drew {} layer(s){}", n, if n == 1 { ", the Circle only" } else { "" });
+            }
+        }
         "select" => {
             // select a file in Files by name (scripts and screenshots, whatever the layout)
             match (0..crate::vfs::MAX_FILES).find(|&i| crate::vfs::is_used(i) && crate::vfs::name_of(i) == arg) {
-                Some(i) => {
-                    s.files_sel = Some(i);
-                    crate::kprintln!("[desk] files: selected {}", arg);
-                }
+                Some(i) if file_listed(i) => files_select(i),
+                Some(_) => crate::kprintln!("desk: '{}' is not listed (a sidecar of a file that is there)", arg),
                 None => crate::kprintln!("desk: no file '{}'", arg),
             }
         }
+        // Files as a person sees it: the listed names (left over marked), and the slot count with hidden files
+        "files" => {
+            let mut l = Line::new();
+            for i in (0..crate::vfs::MAX_FILES).filter(|&i| file_listed(i)) {
+                l.s(b" ").s(crate::vfs::name_of(i).as_bytes());
+                if file_left_over(i) {
+                    l.s(b"(left-over)");
+                }
+            }
+            crate::kprintln!(
+                "[desk] files:{}; {} listed, {} of {} files used",
+                core::str::from_utf8(l.get()).unwrap_or("?"),
+                (0..crate::vfs::MAX_FILES).filter(|&i| file_listed(i)).count(),
+                files_used(),
+                crate::vfs::MAX_FILES
+            );
+        }
+        "open-file" => match s.files_sel {
+            Some(i) => files_open(i),
+            None => crate::kprintln!("desk: no file selected"),
+        },
         // section 33's suite: press a window's part where a person would, through the same press, move and release
         // as the pointer (so the hit tests are tested at every scale): max, min, close, title, title2 (a double
         // click), grip, right or bottom, with an optional drag of dx dy
@@ -3688,8 +6026,9 @@ pub fn command(rest: &str) {
             "left" => key(KEY_LEFT),
             "right" => key(KEY_RIGHT),
             "enter" => key(KEY_ENTER),
+            "delete" => key(KEY_DELETE),
             "super-1" | "super-2" | "super-3" | "super-4" => key(KEY_SUPER_1 + (arg.as_bytes()[6] - b'1') as u32),
-            _ => crate::kprintln!("desk: keys are super alt-tab alt-f4 esc super-left super-right super-up super-down up down left right enter super-1..4"),
+            _ => crate::kprintln!("desk: keys are super alt-tab alt-f4 esc super-left super-right super-up super-down up down left right enter delete super-1..4"),
         },
         "circle" => {
             // the Circle's tiles, in the walk's order (section 32)
@@ -3716,7 +6055,19 @@ pub fn command(rest: &str) {
                 unsafe { LATER = (ms_now() + ms.max(0) as u64, i + 1) };
                 crate::kprintln!("[desk] later: tile {} in {} ms", id, ms);
             }
-            _ => crate::kprintln!("desk: later <ms> tile <id> (ids from desk circle)"),
+            // a key pressed once the shell waits (Files' Enter and Delete: while a command runs, an Open is refused)
+            (Some(ms), Some("key"), Some(k)) if matches!(k, "enter" | "delete" | "up" | "down") => {
+                let code = match k {
+                    "enter" => KEY_ENTER,
+                    "delete" => KEY_DELETE,
+                    "up" => KEY_UP,
+                    _ => KEY_DOWN,
+                };
+                // SAFETY: mainline only.
+                unsafe { LATER = (ms_now() + ms.max(0) as u64, LATER_KEY + code as usize) };
+                crate::kprintln!("[desk] later: key {} in {} ms", k, ms);
+            }
+            _ => crate::kprintln!("desk: later <ms> tile <id> (ids from desk circle), or later <ms> key enter|delete|up|down"),
         },
         "tap" => match (num_arg(Some(arg)), num_arg(it.next())) {
             (Some(x), Some(y)) => {
@@ -4002,5 +6353,101 @@ pub fn command(rest: &str) {
     }
     if verb != "list" {
         redraw_now();
+    }
+}
+
+/// Returns true when the ring-3 Cell owner is parked by Speed Adviser and no close request is pending.
+#[cfg(target_arch = "x86_64")]
+pub fn cell_parked_now() -> bool {
+    cell_owned() && cell_is_parked() && !cell_close_pending()
+}
+
+/// Returns true when Speed Adviser is in Run All Together mode while an unfocused Cell window exists.
+#[cfg(target_arch = "x86_64")]
+pub fn cell_bg_together() -> bool {
+    let s = st();
+    s.perf_mode == PERF_TOGETHER && cell_owned() && focused() != Some(App::Cell as usize)
+}
+
+/// PC ring-3 `cell_event` wait with `PageVault` park/wake hooks: invokes `on_park()` once on entering
+/// the `cell_is_parked() && !cell_close_pending()` wait and guarantees `on_wake()` runs via a `Drop`
+/// guard before returning on unpark, close, or forced stop.
+#[cfg(target_arch = "x86_64")]
+pub fn app_cell_event_pc(timeout_ms: i32, on_park: fn(), on_wake: fn() -> bool) -> i32 {
+    struct WakeGuard {
+        parked: bool,
+        on_wake: fn() -> bool,
+    }
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            if self.parked {
+                self.parked = false;
+                let _ = (self.on_wake)();
+            }
+        }
+    }
+
+    let closed = abi::event(abi::EV_CLOSED, 0);
+    if CELL_FORCED.load(Ordering::Relaxed) || (cell_owned() && !cell_live()) {
+        return closed;
+    }
+    if !cell_owned() {
+        return abi::ERR_NO_WINDOW;
+    }
+    let limit = if timeout_ms < 0 { None } else { Some(timeout_ms as u64) };
+    let mut t0 = ms_now();
+    let mut guard = WakeGuard { parked: false, on_wake };
+    loop {
+        idle();
+        if CELL_FORCED.load(Ordering::Relaxed) || !cell_live() {
+            return closed;
+        }
+        cell_drain_serial();
+        cell_key_tick();
+        if CELL_FORCED.load(Ordering::Relaxed) || !cell_live() {
+            return closed;
+        }
+        if cell_is_parked() {
+            if let Some(ev) = cq_take_close() {
+                return ev;
+            }
+            if !cell_close_pending() {
+                if !guard.parked {
+                    guard.parked = true;
+                    on_park();
+                }
+                t0 = ms_now();
+                crate::cpu::wfi();
+                continue;
+            }
+            if guard.parked {
+                guard.parked = false;
+                if !(guard.on_wake)() {
+                    return closed;
+                }
+            }
+            if let Some(l) = limit {
+                if ms_now().saturating_sub(t0) >= l {
+                    return 0;
+                }
+            }
+            crate::cpu::wfi();
+            continue;
+        }
+        if guard.parked {
+            guard.parked = false;
+            if !(guard.on_wake)() {
+                return closed;
+            }
+        }
+        if let Some(v) = cq_pop() {
+            return v;
+        }
+        if let Some(l) = limit {
+            if ms_now().saturating_sub(t0) >= l {
+                return 0;
+            }
+        }
+        crate::cpu::wfi();
     }
 }

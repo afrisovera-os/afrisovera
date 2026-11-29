@@ -1,0 +1,20 @@
+# afri-pe: the clean-room PE32+ reader of the Daraja Windows bridge (userland/daraja-win, stage W0; AFR-0001 7.8).
+# The kernel never reads a foreign program file: the bridge parses and validates the executable with this crate and
+# maps only vetted pages into the foreign process.
+#
+# no_std, no dependencies, no allocation, no unsafe.
+# Written from the published Microsoft Learn PE/COFF format specification and Microsoft x64 ABI specification only
+# (the clean-room rule); no Wine, ReactOS, Darling, or Windows SDK source or binary disassembly was read.
+#
+# The empty [workspace] table detaches this crate from the kernel workspace. Host tests:
+#   scripts/afri-pe-test.sh
+[package]
+name = "afri-pe"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "A strict, allocation-free reader for relocatable x86-64 PE32+ executables (the Daraja Windows bridge)."
+
+[dependencies]
+
+[workspace]

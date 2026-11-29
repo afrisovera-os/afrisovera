@@ -36,7 +36,62 @@ fn read_cntpct() -> u64 {
 }
 
 /// Program the countdown for the next tick and (re)enable the timer.
+/// Core 0's tick gap: the counter at its last tick and the longest gap between two of its ticks since
+/// `tick_gap_reset`. A long gap is a stretch with IRQs masked (the drivers' masked-time rule; suite sleep-masked).
+/// Every tick passes `rearm`, from EL1 (exceptions.rs) and from EL0 (process.rs), so it is measured there.
+static TICK_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TICK_GAP_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn mask_irq() -> (u64, bool) {
+    let daif: u64;
+    // SAFETY: reads DAIF and masks IRQ bit (bit 7 = I) if clear.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };
+    let irq_was_on = (daif & (1 << 7)) == 0;
+    if irq_was_on {
+        // SAFETY: masks IRQs around two-atomic tick_gap snapshot.
+        unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+    }
+    (daif, irq_was_on)
+}
+
+#[inline]
+fn restore_irq(daif: u64, irq_was_on: bool) {
+    if irq_was_on {
+        // SAFETY: restores previous DAIF register when I was clear on entry.
+        unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+    }
+}
+
+/// Start measuring the longest gap between core 0's ticks from now.
+pub fn tick_gap_reset() {
+    use core::sync::atomic::Ordering;
+    let (daif, irq_was_on) = mask_irq();
+    TICK_LAST.store(read_cntpct(), Ordering::Release);
+    TICK_GAP_MAX.store(0, Ordering::Release);
+    restore_irq(daif, irq_was_on);
+}
+
+/// The longest gap between two of core 0's ticks since `tick_gap_reset`, counting up to now, in microseconds.
+pub fn tick_gap_max_us() -> u64 {
+    use core::sync::atomic::Ordering;
+    let (daif, irq_was_on) = mask_irq();
+    let last = TICK_LAST.load(Ordering::Acquire);
+    let max_ticks = TICK_GAP_MAX.load(Ordering::Acquire);
+    let now = read_cntpct();
+    restore_irq(daif, irq_was_on);
+    let open = now.saturating_sub(last);
+    let max = max_ticks.max(open);
+    ((max as u128).saturating_mul(1_000_000) / read_cntfrq().max(1) as u128).min(u64::MAX as u128) as u64
+}
+
 pub fn rearm() {
+    if crate::cpu::core_id() == 0 {
+        use core::sync::atomic::Ordering;
+        let now = read_cntpct();
+        let prev = TICK_LAST.swap(now, Ordering::AcqRel);
+        TICK_GAP_MAX.fetch_max(now.saturating_sub(prev), Ordering::Relaxed);
+    }
     let interval = read_cntfrq() / TICK_HZ;
     // SAFETY: writing the EL1 physical timer registers at EL1.
     unsafe {

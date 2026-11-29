@@ -11,9 +11,8 @@ pub mod frame {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     pub const FRAME_SIZE: usize = 4096;
-    /// At most 64 MiB managed: enough for the heap's growth tests, and the bitmap stays
-    /// a fixed 2 KiB inside the image.
-    const MAX_FRAMES: usize = 16 * 1024;
+    /// Up to 256 MiB managed after UEFI exits (`adopt_below4g`): bitmaps stay fixed at 16 KiB inside the image.
+    const MAX_FRAMES: usize = 64 * 1024;
 
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -23,11 +22,45 @@ pub mod frame {
     /// for 4,096 frames (each scan from frame 0, bit by bit); Dira M3 S1, os2 43621136921.
     static LOW: AtomicUsize = AtomicUsize::new(0);
     static mut BITMAP: [u64; MAX_FRAMES / 64] = [0; MAX_FRAMES / 64];
+    /// Frames lent to the heap (`to_heap`), cleared by `free`: memory the CPU alone uses (heap blocks, process
+    /// kernel stacks), which `mem::phys_of` refuses to hand to a device (C2 step 1a, step 0's gap 2).
+    static mut HEAP: [u64; MAX_FRAMES / 64] = [0; MAX_FRAMES / 64];
 
     /// Manage `frames` frames from `base` (page-aligned, free conventional RAM).
     pub fn init(base: usize, frames: usize) {
         BASE.store(base, Ordering::Relaxed);
         TOTAL.store(frames.min(MAX_FRAMES), Ordering::Relaxed);
+    }
+
+    /// Hand over from the small bootstrap `.bss` pool to a free `< 4 GiB` conventional RAM span
+    /// once `mmu::init` has retired the firmware's page tables. Clears `BITMAP`, `HEAP`, `LOW`,
+    /// and `USED` so the adopted pool begins empty and disjoint from the kernel heap arena.
+    pub fn adopt_below4g(base: usize, frames: usize) -> bool {
+        let count = frames.min(MAX_FRAMES);
+        if count == 0 || base < 0x10_0000 || base % FRAME_SIZE != 0 {
+            return false;
+        }
+        let Some(end_u64) = (base as u64).checked_add((count as u64) * (FRAME_SIZE as u64)) else {
+            return false;
+        };
+        if end_u64 > 0x1_0000_0000 {
+            return false;
+        }
+        let end = end_u64 as usize;
+        if !(end <= crate::heap::base() || base >= crate::heap::end()) {
+            return false;
+        }
+        // SAFETY: called once during single-core boot immediately after `mmu::init`, before any
+        // `frame::free` or concurrent frame allocations.
+        unsafe {
+            (*core::ptr::addr_of_mut!(BITMAP)).fill(0);
+            (*core::ptr::addr_of_mut!(HEAP)).fill(0);
+        }
+        LOW.store(0, Ordering::Relaxed);
+        USED.store(0, Ordering::Relaxed);
+        BASE.store(base, Ordering::Relaxed);
+        TOTAL.store(count, Ordering::Relaxed);
+        true
     }
 
     pub fn alloc() -> Option<usize> {
@@ -49,7 +82,7 @@ pub mod frame {
                     LOW.store(w, Ordering::Relaxed);
                     USED.fetch_add(1, Ordering::Relaxed);
                     let pa = BASE.load(Ordering::Relaxed) + i * FRAME_SIZE;
-                    core::ptr::write_bytes(pa as *mut u8, 0, FRAME_SIZE);
+                    core::ptr::write_bytes(crate::mem::virt_of(pa as u64), 0, FRAME_SIZE);
                     return Some(pa);
                 }
                 w += 1;
@@ -86,7 +119,7 @@ pub mod frame {
                             bm[j / 64] |= 1 << (j % 64);
                         }
                         USED.fetch_add(n, Ordering::Relaxed);
-                        core::ptr::write_bytes(pa as *mut u8, 0, n * FRAME_SIZE);
+                        core::ptr::write_bytes(crate::mem::virt_of(pa as u64), 0, n * FRAME_SIZE);
                         return Some(pa);
                     }
                 }
@@ -112,6 +145,7 @@ pub mod frame {
         // SAFETY: single core; `i` is inside the managed range checked above.
         unsafe {
             let bm = &mut *core::ptr::addr_of_mut!(BITMAP);
+            (*core::ptr::addr_of_mut!(HEAP))[i / 64] &= !(1 << (i % 64)); // back from the heap, if it was lent
             if bm[i / 64] & (1 << (i % 64)) != 0 {
                 bm[i / 64] &= !(1 << (i % 64));
                 USED.fetch_sub(1, Ordering::Relaxed);
@@ -120,17 +154,69 @@ pub mod frame {
         }
     }
 
+    /// A frame `alloc` just gave, lent to the heap (heap.rs `donate`): remembered as CPU-only memory, and the
+    /// kernel address the heap uses for it (C2 step 1a: identity until step 2). ARM's frame.rs has the same call.
+    pub fn to_heap(pa: usize) -> usize {
+        let base = BASE.load(Ordering::Relaxed);
+        if pa >= base && pa < end() {
+            let i = (pa - base) / FRAME_SIZE;
+            // SAFETY: single core; the heap's GROW_LOCK serialises its callers.
+            unsafe { (*core::ptr::addr_of_mut!(HEAP))[i / 64] |= 1 << (i % 64) };
+        }
+        crate::mem::virt_of(pa as u64) as usize
+    }
+
+    /// Is the frame holding `pa` lent to the heap?
+    pub fn is_heap(pa: usize) -> bool {
+        let base = BASE.load(Ordering::Relaxed);
+        if pa < base || pa >= end() {
+            return false;
+        }
+        let i = (pa - base) / FRAME_SIZE;
+        // SAFETY: a read of one word; written only under the heap's lock or by free.
+        unsafe { (*core::ptr::addr_of!(HEAP))[i / 64] & (1 << (i % 64)) != 0 }
+    }
+
     pub fn base() -> usize {
         BASE.load(Ordering::Relaxed)
     }
     pub fn end() -> usize {
         base() + TOTAL.load(Ordering::Relaxed) * FRAME_SIZE
     }
+    #[inline(always)]
     pub fn total_frames() -> usize {
         TOTAL.load(Ordering::Relaxed)
     }
+    #[inline(always)]
     pub fn used_frames() -> usize {
         USED.load(Ordering::Relaxed)
+    }
+
+    /// Hard frame reserve kept for kernel page tables, UI compositor, and HID paths (`ZL-1`).
+    #[inline(always)]
+    pub fn ui_reserve_frames() -> usize {
+        let total = total_frames();
+        if total >= 2048 {
+            (total / 8).clamp(256, 1024)
+        } else {
+            total / 8
+        }
+    }
+
+    /// True when `pages` workload frames can commit without breaching `ui_reserve_frames()`.
+    pub fn workload_room(pages: usize) -> bool {
+        let avail = total_frames().saturating_sub(used_frames());
+        avail > ui_reserve_frames() && avail.saturating_sub(ui_reserve_frames()) >= pages
+    }
+
+    /// Allocate one zeroed frame for ring-3 workload memory (`vmo_map`, `fproc_map`), refusing
+    /// cleanly once free frames reach `ui_reserve_frames()`.
+    #[inline(always)]
+    pub fn alloc_for_workload() -> Option<usize> {
+        if total_frames().saturating_sub(used_frames()) <= ui_reserve_frames() {
+            return None;
+        }
+        alloc()
     }
 
     /// The shell's `frames` view (the ARM `frame::describe` counterpart).
@@ -157,7 +243,7 @@ pub mod frame {
                 Some(pa) => {
                     let inside = pa >= base() && pa < end() && pa % FRAME_SIZE == 0;
                     // SAFETY: a frame just handed out by this pool, identity-mapped.
-                    let zero = unsafe { core::ptr::read_volatile(pa as *const u64) } == 0;
+                    let zero = unsafe { core::ptr::read_volatile(crate::mem::virt_of(pa as u64).cast::<u64>()) } == 0;
                     let distinct = got.iter().enumerate().all(|(j, g)| j == i || *g != Some(pa));
                     ok &= inside && zero && distinct;
                 }

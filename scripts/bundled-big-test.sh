@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # bundled-big (claude/nia-a7, OS_REQUESTS A7): a bundled app runs from the kernel's own bytes, and one over 16 KiB
-# (Andika, 28,841 bytes) is never a VFS file. The disk image holds stand-ins with bundled names: andika.wasm and
+# (Andika, 29,578 bytes) is never a VFS file. The disk image holds stand-ins with bundled names: andika.wasm and
 # hello.wasm are both wasm-textrun's f128 (it prints SUM_F128), so a run of either stand-in shows that number.
 # Graded on the console:
 #   boot: "bundled apps: 16 of 16 match the manifest", nothing refused; hello.wasm's bundled copy restored;
 #   `ls`: the andika.wasm stand-in is KEPT (the person's file, never deleted at boot: the architect's A7 change 1)
-#   and marked "(a file of yours; the built-in app is what runs)", and "28841  andika.wasm  (built in)" follows;
+#   and marked "(a file of yours; the built-in app is what runs)", and "29578  andika.wasm  (built in)" follows;
 #   after everything ran, `ls -l` still shows the stand-in at its own size;
 #   `verify andika.wasm` integrity OK, `verify andika.wasm tamper` TAMPERED;
 #   `appget ... andika.wasm ...` refused as bundled, nothing written;
@@ -29,7 +29,7 @@ T="${TMPDIR:-/tmp}/bundled-big"
 rm -rf "$T"; mkdir -p "$T/shots"
 python3 scripts/lib/textrun-wasm.py "$T/m" > "$T/names.txt" || { echo "BUNDLED-BIG TEST FAILED (generator)"; exit 1; }
 SUM="$(sed -nE 's/^f128 print\(([0-9]+)\).*/\1/p' "$T/names.txt")"
-SIZE=28841
+SIZE=29578
 STAND="$(wc -c < "$T/m/f128.wasm" | tr -d ' ')"
 IMG="$T/disk.img"
 python3 scripts/lib/mkvfs-big.py image "$IMG" --sectors 32768 andika.wasm="$T/m/f128.wasm" hello.wasm="$T/m/f128.wasm" \

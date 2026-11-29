@@ -104,15 +104,60 @@ struct Bdl([Bde; NPERIODS]);
 #[repr(C, align(4096))]
 struct Ring([u8; RING]);
 
-static mut CORB: Corb = Corb([0; 256]);
-static mut RIRB: Rirb = Rirb([0; 256]);
-static mut BDL: Bdl = Bdl([Bde { addr: 0, len: 0, ioc: 0 }; NPERIODS]);
-static mut RINGBUF: Ring = Ring([0; RING]);
-static mut STAGE: [u8; PERIOD] = [0; PERIOD];
-// the microphone: its own buffer list and ring on the first input stream, and the recording
-static mut IBDL: Bdl = Bdl([Bde { addr: 0, len: 0, ioc: 0 }; NPERIODS]);
-static mut IRING: Ring = Ring([0; RING]);
-static mut REC: [i16; REC_MAX] = [0; REC_MAX];
+#[repr(C, align(4096))]
+struct HdaMem {
+    ringbuf: Ring,
+    iring: Ring,
+    stage: [u8; PERIOD],
+    rirb: Rirb,
+    corb: Corb,
+    bdl: Bdl,
+    ibdl: Bdl,
+    _pad: [u8; 512],
+    rec: [i16; REC_MAX],
+}
+const _: () = assert!(
+    core::mem::align_of::<HdaMem>() == 4096
+        && core::mem::offset_of!(HdaMem, ringbuf) % 4096 == 0
+        && core::mem::offset_of!(HdaMem, iring) % 4096 == 0
+        && core::mem::offset_of!(HdaMem, stage) % 4096 == 0
+        && core::mem::offset_of!(HdaMem, rirb) % 2048 == 0
+        && core::mem::offset_of!(HdaMem, corb) % 1024 == 0
+        && core::mem::offset_of!(HdaMem, bdl) % 128 == 0
+        && core::mem::offset_of!(HdaMem, ibdl) % 128 == 0
+);
+const HDA_MEM_PAGES: usize = core::mem::size_of::<HdaMem>().div_ceil(4096);
+static mut HDA_MEM_PA: usize = 0;
+
+unsafe fn hda_mem() -> &'static mut HdaMem {
+    &mut *crate::mem::virt_of(HDA_MEM_PA as u64).cast::<HdaMem>()
+}
+unsafe fn hda_pa(off: usize) -> u64 {
+    (HDA_MEM_PA + off) as u64
+}
+unsafe fn alloc_hda_mem() -> bool {
+    if HDA_MEM_PA != 0 {
+        core::ptr::write_bytes(crate::mem::virt_of(HDA_MEM_PA as u64), 0, HDA_MEM_PAGES * 4096);
+        return true;
+    }
+    let Some(pa) = crate::frame::alloc_run(HDA_MEM_PAGES, 4096) else {
+        return false;
+    };
+    if (pa as u64).checked_add((HDA_MEM_PAGES * 4096) as u64).is_none_or(|e| e > (1u64 << 32))
+        || crate::mem::dma_check_of(crate::mem::virt_of(pa as u64), HDA_MEM_PAGES * 4096).is_err()
+    {
+        crate::frame::free_run(pa, HDA_MEM_PAGES);
+        return false;
+    }
+    HDA_MEM_PA = pa;
+    true
+}
+unsafe fn free_hda_mem() {
+    if HDA_MEM_PA != 0 {
+        crate::frame::free_run(HDA_MEM_PA, HDA_MEM_PAGES);
+        HDA_MEM_PA = 0;
+    }
+}
 static mut REC_N: usize = 0;
 static mut REC_RATE: u32 = 0;
 static mut ISD: u64 = 0; // the input stream descriptor's offset
@@ -265,7 +310,7 @@ fn cmd(nid: u8, verb: u32, payload: u32) -> Option<u32> {
             LATE += late as u32;
         }
         let wp = ((r16(CORBWP) & 0xFF) + 1) % CORB_N;
-        write_volatile(addr_of_mut!(CORB.0[wp as usize]), v);
+        write_volatile(addr_of_mut!(hda_mem().corb.0[wp as usize]), v);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         w16(CORBWP, wp);
         let t0 = crate::timer::cycles();
@@ -277,7 +322,7 @@ fn cmd(nid: u8, verb: u32, payload: u32) -> Option<u32> {
             let rp = (RIRB_RP + 1) % RIRB_N;
             // the write pointer first, then the entry it covers (the ring audit, 14 Nov 2026)
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            let e = read_volatile(addr_of!(RIRB.0[rp as usize]));
+            let e = read_volatile(addr_of!(hda_mem().rirb.0[rp as usize]));
             RIRB_RP = rp;
             w8(RIRBSTS, 0x05); // response + overrun flags cleared (QEMU waits for this)
             let ex = (e >> 32) as u32;
@@ -451,7 +496,30 @@ unsafe fn bring_up(b: u8, d: u8, f: u8, ven: u16, dev: u16) -> bool {
         WHY = "the controller has no output stream";
         return false;
     }
-    let (corb, rirb, bdl, ring) = (addr_of!(CORB) as u64, addr_of!(RIRB) as u64, addr_of!(BDL) as u64, addr_of!(RINGBUF) as u64);
+    if !alloc_hda_mem() {
+        WHY = "no DMA buffer frames below 4 GiB";
+        return false;
+    }
+    struct HdaGuard(bool);
+    impl Drop for HdaGuard {
+        fn drop(&mut self) {
+            if !self.0 {
+                // SAFETY: `bring_up` failed before activating the controller.
+                unsafe {
+                    w8(CORBCTL, 0);
+                    w8(RIRBCTL, 0);
+                    free_hda_mem();
+                }
+            }
+        }
+    }
+    let mut mem_guard = HdaGuard(false);
+    let (corb, rirb, bdl, ring) = (
+        hda_pa(core::mem::offset_of!(HdaMem, corb)),
+        hda_pa(core::mem::offset_of!(HdaMem, rirb)),
+        hda_pa(core::mem::offset_of!(HdaMem, bdl)),
+        hda_pa(core::mem::offset_of!(HdaMem, ringbuf)),
+    );
     if gcap & 1 == 0 && (corb | rirb | bdl | ring) >> 32 != 0 {
         WHY = "buffers above 4 GiB and the controller has only 32-bit DMA";
         return false;
@@ -505,6 +573,7 @@ unsafe fn bring_up(b: u8, d: u8, f: u8, ven: u16, dev: u16) -> bool {
     if !setup_path() || !setup_stream() {
         return false;
     }
+    mem_guard.0 = true;
     READY = true;
     input_setup(gcap & 1 != 0);
     true
@@ -677,9 +746,10 @@ unsafe fn setup_path() -> bool {
 /// The first output stream: its buffer list over the 16 periods of the ring.
 unsafe fn setup_stream() -> bool {
     SD = 0x80 + 0x20 * STREAMS.1 as u64; // output streams follow the input ones
-    let bdl = &mut (*addr_of_mut!(BDL)).0;
+    let ring_pa = hda_pa(core::mem::offset_of!(HdaMem, ringbuf));
+    let bdl = &mut hda_mem().bdl.0;
     for (i, e) in bdl.iter_mut().enumerate() {
-        *e = Bde { addr: addr_of!(RINGBUF) as u64 + (i * PERIOD) as u64, len: PERIOD as u32, ioc: 0 };
+        *e = Bde { addr: ring_pa + (i * PERIOD) as u64, len: PERIOD as u32, ioc: 0 };
     }
     stream_reset()
 }
@@ -695,7 +765,7 @@ unsafe fn stream_reset() -> bool {
         WHY = "the output stream did not come out of reset";
         return false;
     }
-    let bdl = addr_of!(BDL) as u64;
+    let bdl = hda_pa(core::mem::offset_of!(HdaMem, bdl));
     w32(SD + SD_BDPL, bdl as u32);
     w32(SD + SD_BDPU, (bdl >> 32) as u32);
     w32(SD + SD_CBL, RING as u32);
@@ -760,7 +830,9 @@ unsafe fn input_setup(dma64: bool) {
         IWHY = "the controller has no input stream";
         return;
     }
-    if !dma64 && (addr_of!(IBDL) as u64 | addr_of!(IRING) as u64) >> 32 != 0 {
+    if !dma64
+        && (hda_pa(core::mem::offset_of!(HdaMem, ibdl)) | hda_pa(core::mem::offset_of!(HdaMem, iring))) >> 32 != 0
+    {
         IWHY = "input buffers above 4 GiB and the controller has only 32-bit DMA";
         return;
     }
@@ -823,9 +895,10 @@ unsafe fn input_setup(dma64: bool) {
         }
     }
     ISD = 0x80; // the first input stream
-    let bdl = &mut (*addr_of_mut!(IBDL)).0;
+    let iring_pa = hda_pa(core::mem::offset_of!(HdaMem, iring));
+    let bdl = &mut hda_mem().ibdl.0;
     for (i, e) in bdl.iter_mut().enumerate() {
-        *e = Bde { addr: addr_of!(IRING) as u64 + (i * PERIOD) as u64, len: PERIOD as u32, ioc: 0 };
+        *e = Bde { addr: iring_pa + (i * PERIOD) as u64, len: PERIOD as u32, ioc: 0 };
     }
     if !istream_reset() {
         IWHY = "the input stream did not come out of reset";
@@ -843,7 +916,7 @@ unsafe fn istream_reset() -> bool {
     if !wait_us(10_000, || r32(ISD + SD_CTL) & 1 == 0) {
         return false;
     }
-    let bdl = addr_of!(IBDL) as u64;
+    let bdl = hda_pa(core::mem::offset_of!(HdaMem, ibdl));
     w32(ISD + SD_BDPL, bdl as u32);
     w32(ISD + SD_BDPU, (bdl >> 32) as u32);
     w32(ISD + SD_CBL, RING as u32);
@@ -899,13 +972,14 @@ pub fn record(ms: u32) -> bool {
             crate::kprintln!("[hda] the input stream did not come out of reset");
             return false;
         }
-        core::ptr::write_bytes(addr_of_mut!(IRING) as *mut u8, 0, RING);
+        let iring = &mut hda_mem().iring.0;
+        iring.fill(0);
         let rate = irate();
         let want = ((rate as u64 * ms as u64) / 1000).min(REC_MAX as u64) as usize;
         REC_N = 0;
         REC_RATE = rate;
         w32(ISD + SD_CTL, ISTREAM_TAG << 20 | 2); // RUN
-        let ring = addr_of!(IRING) as *const u8;
+        let ring = hda_mem().iring.0.as_ptr();
         let (mut taken, mut wraps, mut last) = (0u64, 0u64, 0u64);
         let (mut peak, mut sum, mut overruns) = (0u32, 0u64, 0u32);
         let mut moved = crate::timer::cycles();
@@ -931,7 +1005,7 @@ pub fn record(ms: u32) -> bool {
                 let l = read_volatile(ring.add(at) as *const i16) as i32;
                 let r = read_volatile(ring.add(at + 2) as *const i16) as i32;
                 let s = ((l + r) / 2) as i16;
-                REC[REC_N] = s;
+                hda_mem().rec[REC_N] = s;
                 REC_N += 1;
                 let a = (s as i32).unsigned_abs();
                 peak = peak.max(a);
@@ -998,7 +1072,7 @@ pub fn mic_cmd(rest: &str) {
                     return;
                 }
                 crate::kprintln!("[mic] playing back {} samples recorded at {} Hz", { REC_N }, { REC_RATE });
-                if stream_begin() && stream_write(core::slice::from_raw_parts(addr_of!(REC) as *const i16, REC_N)) && stream_end() {
+                if stream_begin() && stream_write(&hda_mem().rec[..REC_N]) && stream_end() {
                     crate::kprintln!("[mic] played back");
                 }
             }
@@ -1059,7 +1133,8 @@ unsafe fn put_period() -> bool {
         }
     }
     let at = (WRITTEN % RING as u64) as usize;
-    core::ptr::copy_nonoverlapping(addr_of!(STAGE) as *const u8, (addr_of_mut!(RINGBUF) as *mut u8).add(at), PERIOD);
+    let m = hda_mem();
+    core::ptr::copy_nonoverlapping(m.stage.as_ptr(), m.ringbuf.0.as_mut_ptr().add(at), PERIOD);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     WRITTEN += PERIOD as u64;
     true
@@ -1072,7 +1147,7 @@ pub fn stream_begin() -> bool {
         if !READY || !stream_reset() {
             return false;
         }
-        core::ptr::write_bytes(addr_of_mut!(RINGBUF) as *mut u8, 0, RING);
+        hda_mem().ringbuf.0.fill(0);
         WRITTEN = 0;
         WRAPS = 0;
         LAST_LPIB = 0;
@@ -1091,7 +1166,7 @@ pub fn stream_write(samples: &[i16]) -> bool {
             return false;
         }
         let frames = PERIOD / 4;
-        let st = addr_of_mut!(STAGE) as *mut u8;
+        let st = hda_mem().stage.as_mut_ptr();
         let mut i = 0;
         while i < samples.len() {
             let take = core::cmp::min(frames - FILL, samples.len() - i);
@@ -1125,7 +1200,7 @@ pub fn stream_end() -> bool {
         if !READY {
             return false;
         }
-        let st = addr_of_mut!(STAGE) as *mut u8;
+        let st = hda_mem().stage.as_mut_ptr();
         if FILL > 0 {
             core::ptr::write_bytes(st.add(FILL * 4), 0, PERIOD - FILL * 4);
             FILL = 0;
@@ -1332,7 +1407,7 @@ pub fn late_check() {
         let rp = RIRB_RP;
         let v = CAD << 28 | GET_PARAM << 8 | P_NODES; // node 0, a different answer than the id
         let wp = ((r16(CORBWP) & 0xFF) + 1) % CORB_N;
-        write_volatile(addr_of_mut!(CORB.0[wp as usize]), v);
+        write_volatile(addr_of_mut!(hda_mem().corb.0[wp as usize]), v);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         w16(CORBWP, wp);
         let landed = wait_us(100_000, || r16(RIRBWP) & 0xFF != rp);

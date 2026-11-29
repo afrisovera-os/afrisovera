@@ -63,17 +63,23 @@ impl Asm {
     }
 }
 
-/// An event slice 1 uses, its fields read with every length checked.
+/// An event slice 1 and slice 1a use, its fields read with every length checked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event<'a> {
     /// Command Complete: the command's opcode and its return parameters (status first, for most).
     Complete { opcode: u16, ret: &'a [u8] },
     /// Command Status: the command's opcode and its status.
     Status { opcode: u16, status: u8 },
+    /// Disconnection Complete (0x05): status, handle, reason.
+    Disconnect { status: u8, handle: u16, reason: u8 },
+    /// Number Of Completed Packets (0x13): per-field arrays of `n` handles and `n` counts.
+    NumCompleted { n: u8, body: &'a [u8] },
     /// Inquiry Complete.
     InquiryDone { status: u8 },
     /// Inquiry results (0x02, 0x22) and extended ones (0x2F): `n` responses in `body`, in the event's own layout.
     Inquiry { code: u8, n: u8, body: &'a [u8] },
+    /// LE Connection Complete (LE Meta, subevent 0x01 or 0x0A).
+    LeConn { status: u8, handle: u16, role: u8, peer_kind: u8, peer: [u8; 6] },
     /// LE Advertising Report (LE Meta, subevent 0x02): `n` reports in `body`.
     LeAdv { n: u8, body: &'a [u8] },
     /// A vendor event (0xFF), unread.
@@ -102,6 +108,16 @@ pub fn event(e: &[u8]) -> Result<Event<'_>, Bad> {
     }
     let p = &e[2..];
     Ok(match code {
+        0x05 => {
+            if p.len() < 4 {
+                return Err(Bad::Short);
+            }
+            Event::Disconnect {
+                status: p[0],
+                handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
+                reason: p[3],
+            }
+        }
         0x0E => {
             if p.len() < 3 {
                 return Err(Bad::Short);
@@ -114,18 +130,53 @@ pub fn event(e: &[u8]) -> Result<Event<'_>, Bad> {
             }
             Event::Status { opcode: u16::from_le_bytes([p[2], p[3]]), status: p[0] }
         }
+        0x13 => {
+            let n = *p.first().ok_or(Bad::Short)? as usize;
+            if p.len() < 1 + n * 4 {
+                return Err(Bad::Short);
+            }
+            Event::NumCompleted { n: p[0], body: &p[1..] }
+        }
         0x01 => Event::InquiryDone { status: *p.first().ok_or(Bad::Short)? },
         0x02 | 0x22 | 0x2F => {
             let n = *p.first().ok_or(Bad::Short)?;
             Event::Inquiry { code, n, body: &p[1..] }
         }
-        0x3E => {
-            if p.first() != Some(&0x02) {
-                return Ok(Event::Other { code });
+        0x3E => match p.first() {
+            Some(&0x01) => {
+                if p.len() < 19 {
+                    return Err(Bad::Short);
+                }
+                let mut peer = [0u8; 6];
+                peer.copy_from_slice(&p[6..12]);
+                Event::LeConn {
+                    status: p[1],
+                    handle: u16::from_le_bytes([p[2], p[3]]) & 0x0FFF,
+                    role: p[4],
+                    peer_kind: p[5],
+                    peer,
+                }
             }
-            let n = *p.get(1).ok_or(Bad::Short)?;
-            Event::LeAdv { n, body: &p[2..] }
-        }
+            Some(&0x0A) => {
+                if p.len() < 31 {
+                    return Err(Bad::Short);
+                }
+                let mut peer = [0u8; 6];
+                peer.copy_from_slice(&p[6..12]);
+                Event::LeConn {
+                    status: p[1],
+                    handle: u16::from_le_bytes([p[2], p[3]]) & 0x0FFF,
+                    role: p[4],
+                    peer_kind: p[5],
+                    peer,
+                }
+            }
+            Some(&0x02) => {
+                let n = *p.get(1).ok_or(Bad::Short)?;
+                Event::LeAdv { n, body: &p[2..] }
+            }
+            _ => return Ok(Event::Other { code }),
+        },
         0xFF => Event::Vendor { body: p },
         _ => Event::Other { code },
     })
@@ -404,4 +455,17 @@ pub fn bseq_check(file: &[u8]) -> Result<usize, &'static str> {
         return Err("the last command has no event after it");
     }
     Ok(cmds)
+}
+
+/// Walk `Number Of Completed Packets` (0x13) per-field arrays (`n` handles, then `n` counts).
+pub fn completed_pairs(n: u8, body: &[u8], mut on: impl FnMut(u16, u16)) {
+    let n = n as usize;
+    if body.len() < n * 4 {
+        return;
+    }
+    for i in 0..n {
+        let handle = u16::from_le_bytes([body[2 * i], body[2 * i + 1]]) & 0x0FFF;
+        let count = u16::from_le_bytes([body[2 * n + 2 * i], body[2 * n + 2 * i + 1]]);
+        on(handle, count);
+    }
 }

@@ -21,7 +21,9 @@ SECTIONS
     .rodata : { *(.rodata .rodata.*) }
     .data   : { *(.data .data.*) }
 
-    . = ALIGN(16);
+    /* .bss is 64-byte aligned: USER_MEM is carved from 2 MiB-aligned physical DRAM at boot
+     * outside the ELF image, so .bss no longer needs 2 MiB section alignment. */
+    . = ALIGN(64);
     __bss_start = .;
     .bss : {
         *(.bss .bss.*)

@@ -1,0 +1,507 @@
+GPL-2.0-or-later, a test-only change to QEMU; not part of AfriSovera
+TEST EQUIPMENT ONLY (26 Nov 2026, Universal Class Drivers Slice 2): an Intel LPSS DesignWare
+I2C PCI test controller (lpss-i2c-test, 8086:9d60) with an attached HID-over-I2C v1.0
+Precision Touchpad for QEMU (pc-i2chid), applied when CI builds QEMU, never part of AfriSovera.
+
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -1,3 +1,4 @@
+ i2c_ss = ss.source_set()
+ i2c_ss.add(when: 'CONFIG_I2C', if_true: files('core.c'))
++i2c_ss.add(when: 'CONFIG_PCI', if_true: files('lpss-i2c-test.c'))  # AfriSovera test LPSS I2C + PNP0C50 (test patch)
+ i2c_ss.add(when: 'CONFIG_SMBUS', if_true: files('smbus_slave.c', 'smbus_master.c'))
+--- /dev/null
++++ b/hw/i2c/lpss-i2c-test.c
+@@ -0,0 +1,492 @@
++/*
++ * AfriSovera test LPSS DesignWare I2C + PNP0C50 Precision Touchpad (26 Nov 2026):
++ * PCI device 8086:9d60 (Intel Sunrise Point-LP Serial IO I2C 0, class 11:80:00) with
++ * attached HID-over-I2C v1.0 Precision Touchpad at 7-bit address 0x2c.
++ * TEST EQUIPMENT ONLY, never part of AfriSovera.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/pci_device.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_LPSS_I2C_TEST "lpss-i2c-test"
++OBJECT_DECLARE_SIMPLE_TYPE(LpssI2cTestState, LPSS_I2C_TEST)
++
++#define DW_IC_CON           0x00
++#define DW_IC_TAR           0x04
++#define DW_IC_DATA_CMD      0x10
++#define DW_IC_SS_SCL_HCNT   0x14
++#define DW_IC_SS_SCL_LCNT   0x18
++#define DW_IC_FS_SCL_HCNT   0x1C
++#define DW_IC_FS_SCL_LCNT   0x20
++#define DW_IC_INTR_MASK     0x30
++#define DW_IC_RAW_INTR_STAT 0x34
++#define DW_IC_CLR_INTR      0x40
++#define DW_IC_CLR_TX_ABRT   0x54
++#define DW_IC_ENABLE        0x6C
++#define DW_IC_STATUS        0x70
++#define DW_IC_TXFLR         0x74
++#define DW_IC_RXFLR         0x78
++#define DW_IC_SDA_HOLD      0x7C
++#define DW_IC_TX_ABRT_SRC   0x80
++#define DW_IC_ENABLE_STATUS 0x9C
++#define DW_IC_COMP_PARAM_1  0xF4
++#define DW_IC_COMP_TYPE     0xFC
++#define LPSS_PRIV_RESETS    0x204
++
++#define DW_COMP_TYPE_VAL    0x44570140U
++#define RX_CAP              2048
++
++static const uint8_t ptp_report_desc[] = {
++    0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01,
++    /* Finger 1 */
++    0x09, 0x22, 0xA1, 0x02,
++    0x09, 0x47, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
++    0x09, 0x51, 0x25, 0x0F, 0x75, 0x06, 0x95, 0x01, 0x81, 0x02,
++    0x05, 0x01, 0x09, 0x30, 0x26, 0xB0, 0x04, 0x55, 0x0E, 0x65, 0x11,
++    0x35, 0x00, 0x46, 0xE8, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
++    0x09, 0x31, 0x26, 0xD0, 0x02, 0x46, 0x58, 0x02, 0x81, 0x02,
++    0xC0,
++    /* Finger 2 */
++    0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02,
++    0x09, 0x47, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
++    0x09, 0x51, 0x25, 0x0F, 0x75, 0x06, 0x95, 0x01, 0x81, 0x02,
++    0x05, 0x01, 0x09, 0x30, 0x26, 0xB0, 0x04, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
++    0x09, 0x31, 0x26, 0xD0, 0x02, 0x81, 0x02,
++    0xC0,
++    /* Contact Count + Button 1 + Pad */
++    0x05, 0x0D, 0x09, 0x54, 0x25, 0x05, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02,
++    0x05, 0x09, 0x09, 0x01, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
++    0x75, 0x03, 0x95, 0x01, 0x81, 0x01,
++    0xC0,
++    /* Configuration Feature Report (Input Mode = 0x0D:0x52, Report ID 2) */
++    0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x02,
++    0x09, 0x52, 0x15, 0x00, 0x25, 0x03, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02,
++    0xC0,
++};
++
++struct LpssI2cTestState {
++    PCIDevice parent_obj;
++    MemoryRegion mmio;
++
++    uint16_t slave_addr;
++    uint16_t hid_reg;
++    bool script;
++    bool bad_desc;
++    uint32_t nack_after;
++
++    uint32_t con;
++    uint32_t tar;
++    uint32_t ss_hcnt, ss_lcnt;
++    uint32_t fs_hcnt, fs_lcnt;
++    uint32_t intr_mask;
++    uint32_t raw_intr;
++    uint32_t enable;
++    uint32_t sda_hold;
++    uint32_t abrt_src;
++    uint32_t lpss_resets;
++
++    uint8_t tx_buf[64];
++    uint32_t tx_len;
++    uint8_t rx_buf[RX_CAP];
++    uint32_t rx_head;
++    uint32_t rx_tail;
++
++    bool reset_pending;
++    bool read_armed;
++    uint32_t reads_pending;
++    uint32_t input_reads;
++    uint32_t script_step;
++    bool script_logged;
++    bool nack_logged;
++};
++
++static void rx_push(LpssI2cTestState *s, uint8_t b)
++{
++    if (s->rx_tail < RX_CAP) {
++        s->rx_buf[s->rx_tail++] = b;
++    }
++}
++
++static void rx_clear(LpssI2cTestState *s)
++{
++    s->rx_head = 0;
++    s->rx_tail = 0;
++}
++
++static void queue_ptp_report(LpssI2cTestState *s,
++                             uint8_t c1_flags, uint16_t c1_x, uint16_t c1_y,
++                             uint8_t c2_flags, uint16_t c2_x, uint16_t c2_y,
++                             uint8_t count_btn)
++{
++    uint8_t pkt[14];
++    memset(pkt, 0, sizeof(pkt));
++    pkt[0] = 14;
++    pkt[1] = 0;
++    pkt[2] = 1; /* Report ID 1 */
++    pkt[3] = c1_flags;
++    pkt[4] = c1_x & 0xFF;
++    pkt[5] = c1_x >> 8;
++    pkt[6] = c1_y & 0xFF;
++    pkt[7] = c1_y >> 8;
++    pkt[8] = c2_flags;
++    pkt[9] = c2_x & 0xFF;
++    pkt[10] = c2_x >> 8;
++    pkt[11] = c2_y & 0xFF;
++    pkt[12] = c2_y >> 8;
++    pkt[13] = count_btn;
++    for (size_t i = 0; i < sizeof(pkt); i++) {
++        rx_push(s, pkt[i]);
++    }
++}
++
++static void handle_write_cmd(LpssI2cTestState *s)
++{
++    if (s->tx_len < 4) {
++        s->tx_len = 0;
++        return;
++    }
++    uint16_t reg = (uint16_t)s->tx_buf[0] | ((uint16_t)s->tx_buf[1] << 8);
++    if (reg == 0x0005) {
++        uint8_t op = s->tx_buf[3];
++        if (op == 0x08) {
++            fprintf(stderr, "lpss-i2c-test: power %u\n", s->tx_buf[2]);
++        } else if (op == 0x01) {
++            s->reset_pending = true;
++            fprintf(stderr, "lpss-i2c-test: reset cmd\n");
++        } else if (op == 0x03 && s->tx_len >= 10) {
++            fprintf(stderr, "lpss-i2c-test: input_mode %u\n", s->tx_buf[s->tx_len - 1]);
++        } else {
++            fprintf(stderr, "lpss-i2c-test: wr reg=0x%04x op=0x%02x len=%u\n", reg, op, s->tx_len);
++        }
++    } else {
++        fprintf(stderr, "lpss-i2c-test: wr reg=0x%04x len=%u\n", reg, s->tx_len);
++    }
++    s->tx_len = 0;
++}
++
++static void prepare_read(LpssI2cTestState *s)
++{
++    rx_clear(s);
++    if ((s->tar & 0x3FF) != s->slave_addr) {
++        s->raw_intr |= (1U << 6);
++        s->abrt_src = 1;
++        return;
++    }
++    if (s->tx_len == 0) {
++        if (s->nack_after > 0 && s->input_reads >= s->nack_after) {
++            s->raw_intr |= (1U << 6);
++            s->abrt_src = 1;
++            if (!s->nack_logged) {
++                s->nack_logged = true;
++                fprintf(stderr, "lpss-i2c-test: nack abrt\n");
++            }
++            return;
++        }
++        if (s->reset_pending) {
++            s->reset_pending = false;
++            rx_push(s, 0x00);
++            rx_push(s, 0x00);
++            fprintf(stderr, "lpss-i2c-test: reset ok\n");
++            return;
++        }
++        s->input_reads++;
++        if (s->script && s->input_reads >= 60 && (s->input_reads % 8) == 0) {
++            uint32_t st = s->script_step;
++            if (st == 0) { /* Palm rejected (tip=1, conf=0) */
++                queue_ptp_report(s, 0x02, 600, 360, 0, 0, 0, 0x01);
++                s->script_step++;
++                return;
++            } else if (st == 1) { /* Finger down at (300,240) */
++                queue_ptp_report(s, 0x03, 300, 240, 0, 0, 0, 0x01);
++                s->script_step++;
++                return;
++            } else if (st >= 2 && st <= 11) { /* 10 slow steps of (+10,+6) => +100,+60 */
++                uint16_t k = (uint16_t)(st - 1);
++                queue_ptp_report(s, 0x03, 300 + k * 10, 240 + k * 6, 0, 0, 0, 0x01);
++                s->script_step++;
++                return;
++            } else if (st == 12) { /* Finger lift */
++                queue_ptp_report(s, 0x00, 400, 300, 0, 0, 0, 0x00);
++                s->script_step++;
++                return;
++            } else if (st == 13) { /* Clickpad down */
++                queue_ptp_report(s, 0x00, 400, 300, 0, 0, 0, 0x10);
++                s->script_step++;
++                return;
++            } else if (st == 14) { /* Clickpad up */
++                queue_ptp_report(s, 0x00, 400, 300, 0, 0, 0, 0x00);
++                s->script_step++;
++                return;
++            } else if (st == 15) { /* 2-finger scroll start y=400 */
++                queue_ptp_report(s, 0x03, 400, 400, 0x07, 500, 400, 0x02);
++                s->script_step++;
++                return;
++            } else if (st >= 16 && st <= 19) { /* 4 steps of -34 => 4 scroll notches up */
++                uint16_t y = (uint16_t)(400 - (st - 15) * 34);
++                queue_ptp_report(s, 0x03, 400, y, 0x07, 500, y, 0x02);
++                s->script_step++;
++                return;
++            } else if (st == 20) { /* 2-finger lift */
++                queue_ptp_report(s, 0x00, 400, 264, 0x00, 500, 264, 0x00);
++                s->script_step++;
++                if (!s->script_logged) {
++                    s->script_logged = true;
++                    fprintf(stderr, "lpss-i2c-test: script done\n");
++                }
++                return;
++            }
++        }
++        rx_push(s, 0x00);
++        rx_push(s, 0x00);
++        return;
++    }
++    if (s->tx_len == 2) {
++        uint16_t reg = (uint16_t)s->tx_buf[0] | ((uint16_t)s->tx_buf[1] << 8);
++        if (reg == s->hid_reg) {
++            uint16_t rlen = sizeof(ptp_report_desc);
++            uint16_t max_in = s->bad_desc ? 512 : 32;
++            uint8_t hd[30] = {
++                30, 0,
++                0x00, 0x01,
++                (uint8_t)(rlen & 0xFF), (uint8_t)(rlen >> 8),
++                0x02, 0x00,
++                0x03, 0x00,
++                (uint8_t)(max_in & 0xFF), (uint8_t)(max_in >> 8),
++                0x04, 0x00,
++                0, 0,
++                0x05, 0x00,
++                0x06, 0x00,
++                0xF4, 0x46,
++                0x03, 0xAF,
++                0x00, 0x01,
++                0, 0, 0, 0
++            };
++            for (size_t i = 0; i < 30; i++) {
++                rx_push(s, hd[i]);
++            }
++            s->tx_len = 0;
++            return;
++        }
++        if (reg == 0x0002) {
++            for (size_t i = 0; i < sizeof(ptp_report_desc); i++) {
++                rx_push(s, ptp_report_desc[i]);
++            }
++            s->tx_len = 0;
++            return;
++        }
++    }
++    s->raw_intr |= (1U << 6);
++    s->abrt_src = 1;
++}
++
++static uint64_t lpss_mmio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    LpssI2cTestState *s = LPSS_I2C_TEST(opaque);
++    bool rst_ok = (s->lpss_resets & 3U) == 3U;
++
++    if (addr == LPSS_PRIV_RESETS) {
++        return s->lpss_resets;
++    }
++    if (!rst_ok) {
++        return 0;
++    }
++    switch (addr) {
++    case DW_IC_CON: return s->con;
++    case DW_IC_TAR: return s->tar;
++    case DW_IC_DATA_CMD:
++        if (s->reads_pending > 0) {
++            s->reads_pending--;
++        }
++        if (s->rx_head < s->rx_tail) {
++            return s->rx_buf[s->rx_head++];
++        }
++        return 0;
++    case DW_IC_SS_SCL_HCNT: return s->ss_hcnt;
++    case DW_IC_SS_SCL_LCNT: return s->ss_lcnt;
++    case DW_IC_FS_SCL_HCNT: return s->fs_hcnt;
++    case DW_IC_FS_SCL_LCNT: return s->fs_lcnt;
++    case DW_IC_INTR_MASK: return s->intr_mask;
++    case DW_IC_RAW_INTR_STAT: return s->raw_intr;
++    case DW_IC_CLR_INTR:
++        s->raw_intr = 0;
++        s->abrt_src = 0;
++        return 0;
++    case DW_IC_CLR_TX_ABRT:
++        s->raw_intr &= ~(1U << 6);
++        s->abrt_src = 0;
++        return 0;
++    case DW_IC_ENABLE: return s->enable;
++    case DW_IC_STATUS: {
++        uint32_t st = (1U << 1) | (1U << 2); /* TFNF | TFE */
++        if (s->rx_head < s->rx_tail || s->reads_pending > 0) {
++            st |= (1U << 3); /* RFNE */
++        }
++        return st;
++    }
++    case DW_IC_TXFLR: return 0;
++    case DW_IC_RXFLR: {
++        uint32_t avail = (s->rx_head < s->rx_tail) ? (s->rx_tail - s->rx_head) : 0;
++        return (s->reads_pending > avail) ? s->reads_pending : avail;
++    }
++    case DW_IC_SDA_HOLD: return s->sda_hold;
++    case DW_IC_TX_ABRT_SRC: return s->abrt_src;
++    case DW_IC_ENABLE_STATUS: return s->enable & 1U;
++    case DW_IC_COMP_PARAM_1: return (63U << 16) | (63U << 8) | 0x24U;
++    case DW_IC_COMP_TYPE: return DW_COMP_TYPE_VAL;
++    default: return 0;
++    }
++}
++
++static void lpss_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    LpssI2cTestState *s = LPSS_I2C_TEST(opaque);
++    uint32_t v = (uint32_t)val;
++
++    if (addr == LPSS_PRIV_RESETS) {
++        s->lpss_resets = v;
++        return;
++    }
++    if ((s->lpss_resets & 3U) != 3U) {
++        return;
++    }
++    switch (addr) {
++    case DW_IC_CON: s->con = v; break;
++    case DW_IC_TAR: s->tar = v; break;
++    case DW_IC_DATA_CMD:
++        if (!(s->enable & 1U)) {
++            break;
++        }
++        if (v & (1U << 8)) {
++            if (!s->read_armed) {
++                s->read_armed = true;
++                s->reads_pending = 0;
++                prepare_read(s);
++            }
++            if (!(s->raw_intr & (1U << 6))) {
++                s->reads_pending++;
++            }
++            if (v & (1U << 9)) {
++                s->read_armed = false;
++                s->tx_len = 0;
++            }
++        } else {
++            s->read_armed = false;
++            if (s->tx_len < sizeof(s->tx_buf)) {
++                s->tx_buf[s->tx_len++] = (uint8_t)(v & 0xFF);
++            }
++            if (v & (1U << 9)) {
++                handle_write_cmd(s);
++            }
++        }
++        break;
++    case DW_IC_SS_SCL_HCNT: s->ss_hcnt = v; break;
++    case DW_IC_SS_SCL_LCNT: s->ss_lcnt = v; break;
++    case DW_IC_FS_SCL_HCNT: s->fs_hcnt = v; break;
++    case DW_IC_FS_SCL_LCNT: s->fs_lcnt = v; break;
++    case DW_IC_INTR_MASK: s->intr_mask = v; break;
++    case DW_IC_ENABLE:
++        s->enable = v & 1U;
++        if (!s->enable) {
++            s->tx_len = 0;
++            s->read_armed = false;
++            s->reads_pending = 0;
++            rx_clear(s);
++        }
++        break;
++    case DW_IC_SDA_HOLD: s->sda_hold = v; break;
++    default: break;
++    }
++}
++
++static const MemoryRegionOps lpss_mmio_ops = {
++    .read = lpss_mmio_read,
++    .write = lpss_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void lpss_i2c_test_realize(PCIDevice *pdev, Error **errp)
++{
++    LpssI2cTestState *s = LPSS_I2C_TEST(pdev);
++
++    memory_region_init_io(&s->mmio, OBJECT(s), &lpss_mmio_ops, s, "lpss-i2c-test", 4096);
++    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++}
++
++static void lpss_i2c_test_reset(DeviceState *dev)
++{
++    LpssI2cTestState *s = LPSS_I2C_TEST(dev);
++    s->con = 0x65;
++    s->tar = 0;
++    s->ss_hcnt = 0;
++    s->ss_lcnt = 0;
++    s->fs_hcnt = 0;
++    s->fs_lcnt = 0;
++    s->intr_mask = 0;
++    s->raw_intr = 0;
++    s->enable = 0;
++    s->sda_hold = 0;
++    s->abrt_src = 0;
++    s->lpss_resets = 0;
++    s->tx_len = 0;
++    rx_clear(s);
++    s->reset_pending = false;
++    s->read_armed = false;
++    s->reads_pending = 0;
++    s->input_reads = 0;
++    s->script_step = 0;
++    s->script_logged = false;
++    s->nack_logged = false;
++}
++
++static const VMStateDescription vmstate_lpss_i2c_test = {
++    .name = TYPE_LPSS_I2C_TEST,
++    .unmigratable = 1,
++};
++
++static const Property lpss_i2c_test_props[] = {
++    DEFINE_PROP_UINT16("slave_addr", LpssI2cTestState, slave_addr, 0x002C),
++    DEFINE_PROP_UINT16("hid_reg", LpssI2cTestState, hid_reg, 0x0020),
++    DEFINE_PROP_BOOL("script", LpssI2cTestState, script, false),
++    DEFINE_PROP_BOOL("bad_desc", LpssI2cTestState, bad_desc, false),
++    DEFINE_PROP_UINT32("nack_after", LpssI2cTestState, nack_after, 0),
++};
++
++static void lpss_i2c_test_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = lpss_i2c_test_realize;
++    k->vendor_id = 0x8086;
++    k->device_id = 0x9D60;
++    k->revision = 0x21;
++    k->class_id = 0x1180;
++    dc->vmsd = &vmstate_lpss_i2c_test;
++    device_class_set_legacy_reset(dc, lpss_i2c_test_reset);
++    device_class_set_props(dc, lpss_i2c_test_props);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo lpss_i2c_test_info = {
++    .name          = TYPE_LPSS_I2C_TEST,
++    .parent        = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(LpssI2cTestState),
++    .class_init    = lpss_i2c_test_class_init,
++    .interfaces    = (InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void lpss_i2c_test_register_types(void)
++{
++    type_register_static(&lpss_i2c_test_info);
++}
++
++type_init(lpss_i2c_test_register_types)

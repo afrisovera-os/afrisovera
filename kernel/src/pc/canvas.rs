@@ -9,15 +9,65 @@
 //! height / 500), from 1 to 4 (1366x768 at 1x, 1920x1080 at 2x as 960x540).
 
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The largest canvas held, in logical pixels (9.2 MB); a bigger one is cut to this, centred.
 pub const MAX_W: usize = 1920;
 pub const MAX_H: usize = 1200;
 
-#[repr(C, align(4096))]
-struct Buf([u32; MAX_W * MAX_H]);
-static mut BUF: Buf = Buf([0; MAX_W * MAX_H]);
+/// Physical frame run holding the active desktop canvas (`0` until first desktop draw),
+/// its allocated size in 4 KiB pages and pixels, and a 1-page fallback if OOM prevents
+/// allocating a full canvas (so `pixels()` is never null).
+static BUF_PA: AtomicUsize = AtomicUsize::new(0);
+static BUF_PAGES: AtomicUsize = AtomicUsize::new(0);
+static BUF_CAP_PIXELS: AtomicUsize = AtomicUsize::new(0);
+static BUF_OOM: AtomicBool = AtomicBool::new(false);
+static mut SCRATCH: [u32; 1024] = [0; 1024];
+
+/// True once a real frame-backed canvas buffer is allocated for the current resolution.
+pub fn ready() -> bool {
+    BUF_PA.load(Ordering::Relaxed) != 0
+}
+
+fn ensure_buf() -> Option<(*mut u32, usize)> {
+    let need_px = width().saturating_mul(height()).min(MAX_W * MAX_H);
+    if need_px == 0 {
+        return None;
+    }
+    let pa = BUF_PA.load(Ordering::Relaxed);
+    let cap = BUF_CAP_PIXELS.load(Ordering::Relaxed);
+    if pa != 0 && cap >= need_px {
+        return Some((crate::mem::virt_of(pa as u64).cast::<u32>(), cap));
+    }
+    let pages = (need_px * 4).div_ceil(crate::frame::FRAME_SIZE);
+    let Some(new_pa) = crate::frame::alloc_run(pages, crate::frame::FRAME_SIZE) else {
+        BUF_OOM.store(true, Ordering::Relaxed);
+        return if pa != 0 {
+            Some((crate::mem::virt_of(pa as u64).cast::<u32>(), cap))
+        } else {
+            None
+        };
+    };
+    let new_cap = pages * (crate::frame::FRAME_SIZE / 4);
+    let old_pages = BUF_PAGES.load(Ordering::Relaxed);
+    if pa != 0 {
+        let copy_px = cap.min(new_cap);
+        // SAFETY: both runs are distinct, page-aligned frame allocations mapped by `mem::virt_of`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::mem::virt_of(pa as u64).cast::<u32>(),
+                crate::mem::virt_of(new_pa as u64).cast::<u32>(),
+                copy_px,
+            );
+        }
+        crate::frame::free_run(pa, old_pages);
+    }
+    BUF_PA.store(new_pa, Ordering::Relaxed);
+    BUF_PAGES.store(pages, Ordering::Relaxed);
+    BUF_CAP_PIXELS.store(new_cap, Ordering::Relaxed);
+    BUF_OOM.store(false, Ordering::Relaxed);
+    Some((crate::mem::virt_of(new_pa as u64).cast::<u32>(), new_cap))
+}
 
 /// Before a screen is attached (or with none) the canvas is the console's size.
 static WIDTH: AtomicUsize = AtomicUsize::new(crate::framebuffer::WIDTH);
@@ -31,39 +81,96 @@ static Q: AtomicUsize = AtomicUsize::new(4);
 static SCREEN_W: AtomicUsize = AtomicUsize::new(0);
 static SCREEN_H: AtomicUsize = AtomicUsize::new(0);
 
-/// The scale the screen's size calls for (section 13).
+/// The narrowest desk a phone held upright lays out (the touch profile on a screen taller than wide; the architect,
+/// 22 Nov): 360 logical px wide, the width common phones report. Landscape and the pointer profile keep the 640x480
+/// the desktop was designed at. desk.rs names the same width MIN_LOGICAL_W.
+pub const MIN_PORTRAIT_W: usize = 360;
+/// The automatic scale in portrait keeps at least this height too (a 1080x2400 phone gets 3x, 360x800).
+const AUTO_PORTRAIT_H: usize = 640;
+/// The touch profile is on (desk.rs `set_touch`): with a screen taller than wide, the floor is MIN_PORTRAIT_W.
+static NARROW: AtomicBool = AtomicBool::new(false);
+/// The last layout asked for, so a change of input profile can lay the canvas out again: the blocks scale (0 =
+/// automatic) and the native scale in quarters (0 = blocks).
+static REQ_S: AtomicUsize = AtomicUsize::new(0);
+static REQ_Q: AtomicUsize = AtomicUsize::new(0);
+
+/// A phone held upright: the touch profile on a screen taller than wide.
+fn portrait(sw: usize, sh: usize) -> bool {
+    NARROW.load(Ordering::Relaxed) && sh > sw
+}
+
+/// The narrowest logical width for this screen.
+fn min_w(sw: usize, sh: usize) -> usize {
+    if portrait(sw, sh) {
+        MIN_PORTRAIT_W
+    } else {
+        crate::framebuffer::WIDTH
+    }
+}
+
+/// The scale the screen's size calls for (section 13); upright, the largest that keeps 360x640 logical px.
 pub fn auto_scale(sw: usize, sh: usize) -> usize {
+    if portrait(sw, sh) {
+        return (sw / MIN_PORTRAIT_W).min(sh / AUTO_PORTRAIT_H).clamp(1, 4);
+    }
     (sw / 800).min(sh / 500).clamp(1, 4)
 }
 
 /// Lay the canvas out for a screen of sw x sh pixels at UI scale `s` (0 = automatic).
 pub fn setup(sw: usize, sh: usize, s: usize) {
+    REQ_S.store(s, Ordering::Relaxed);
+    REQ_Q.store(0, Ordering::Relaxed);
+    lay(sw, sh, s);
+}
+
+fn lay(sw: usize, sh: usize, s: usize) {
     let s = if s == 0 { auto_scale(sw, sh) } else { s.clamp(1, 4) };
-    // never smaller than the 640x480 the desktop was designed at: a smaller screen gets a
-    // smaller scale instead
+    // never narrower than the floor (640x480, or 360 wide upright): a smaller screen gets a smaller scale instead
+    let (fw, fh) = (min_w(sw, sh), crate::framebuffer::HEIGHT);
     let mut s = s;
-    while s > 1 && (sw / s < crate::framebuffer::WIDTH || sh / s < crate::framebuffer::HEIGHT) {
+    while s > 1 && (sw / s < fw || sh / s < fh) {
         s -= 1;
     }
     SCREEN_W.store(sw, Ordering::Relaxed);
     SCREEN_H.store(sh, Ordering::Relaxed);
     SCALE.store(s, Ordering::Relaxed);
     Q.store(4, Ordering::Relaxed);
-    WIDTH.store((sw / s).clamp(crate::framebuffer::WIDTH, MAX_W), Ordering::Relaxed);
-    HEIGHT.store((sh / s).clamp(crate::framebuffer::HEIGHT, MAX_H), Ordering::Relaxed);
+    WIDTH.store((sw / s).clamp(fw, MAX_W), Ordering::Relaxed);
+    HEIGHT.store((sh / s).clamp(fh, MAX_H), Ordering::Relaxed);
+}
+
+/// The input profile changed (desk.rs `set_touch`): lay the canvas out again with the last request, so an upright
+/// screen gets (or leaves) its narrow floor. True when the desk's logical size or scale changed.
+pub fn set_narrow(on: bool) -> bool {
+    if NARROW.swap(on, Ordering::Relaxed) == on {
+        return false;
+    }
+    let (sw, sh) = (SCREEN_W.load(Ordering::Relaxed), SCREEN_H.load(Ordering::Relaxed));
+    if sw == 0 {
+        return false;
+    }
+    let before = (logical_w(), logical_h(), SCALE.load(Ordering::Relaxed), q());
+    match REQ_Q.load(Ordering::Relaxed) {
+        0 => lay(sw, sh, REQ_S.load(Ordering::Relaxed)),
+        q => {
+            set_native(q);
+        }
+    }
+    before != (logical_w(), logical_h(), SCALE.load(Ordering::Relaxed), q())
 }
 
 /// The canvas at the screen's own pixels with the desk at scale q / 4 (section 29; q is clamped to 4..8, and lowered
-/// until the desk keeps at least the 640x480 logical pixels it was designed at). False with no screen attached.
+/// until the desk keeps at least its floor: 640x480 logical pixels, or 360 wide upright). False with no screen.
 pub fn set_native(q: usize) -> bool {
     let (sw, sh) = (SCREEN_W.load(Ordering::Relaxed), SCREEN_H.load(Ordering::Relaxed));
     if sw == 0 {
         return false;
     }
-    setup(sw, sh, 1);
+    REQ_Q.store(q, Ordering::Relaxed);
+    lay(sw, sh, 1);
     let (w, h) = (width(), height());
     let mut q = q.clamp(4, 8);
-    while q > 4 && (w * 4 / q < crate::framebuffer::WIDTH || h * 4 / q < crate::framebuffer::HEIGHT) {
+    while q > 4 && (w * 4 / q < min_w(sw, sh) || h * 4 / q < crate::framebuffer::HEIGHT) {
         q -= 1;
     }
     Q.store(q, Ordering::Relaxed);
@@ -106,10 +213,13 @@ pub fn scale() -> usize {
     SCALE.load(Ordering::Relaxed)
 }
 
-/// The canvas pixels, `width()` to a row.
+/// The canvas pixels, `width()` to a row (allocated on first use; falls back to a 1-page
+/// scratch buffer on OOM so the returned pointer is never null).
 pub fn pixels() -> *const u32 {
-    // only the address is taken (no unsafe needed)
-    addr_of_mut!(BUF) as *const u32
+    match ensure_buf() {
+        Some((p, _)) => p as *const u32,
+        None => addr_of_mut!(SCRATCH) as *const u32,
+    }
 }
 
 /// The rows drawn since the screen last copied the canvas, as up to NSPAN separate spans
@@ -179,10 +289,15 @@ pub fn fill_rect(x0: usize, y0: usize, w: usize, h: usize, rgb: u32) {
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let Some((p, cap)) = ensure_buf() else {
+        return;
+    };
+    if ch.saturating_mul(cw) > cap {
+        return;
+    }
     add_span(y0, y1);
-    // SAFETY: indices are inside width() x height() <= MAX_W x MAX_H; single writer (mainline).
+    // SAFETY: indices are inside width() x height() <= cap; single writer (mainline).
     unsafe {
-        let p = addr_of_mut!(BUF) as *mut u32;
         for y in y0..y1 {
             core::slice::from_raw_parts_mut(p.add(y * cw + x0), x1 - x0).fill(rgb);
         }
@@ -196,9 +311,15 @@ pub fn blend(x0: usize, y0: usize, w: usize, h: usize, a: &[u8], astride: usize,
     if w == 0 || h == 0 {
         return;
     }
+    let Some((p, cap)) = ensure_buf() else {
+        return;
+    };
+    if ch.saturating_mul(cw) > cap {
+        return;
+    }
     add_span(y0, y0 + h);
-    // SAFETY: the canvas is a static array; single writer (mainline).
-    let buf = unsafe { &mut (*addr_of_mut!(BUF)).0 };
+    // SAFETY: `p` covers `cap >= cw * ch` pixels; single writer (mainline).
+    let buf = unsafe { core::slice::from_raw_parts_mut(p, cap) };
     crate::framebuffer::blend_into(buf, cw, x0, y0, w, h, a, astride, rgb, gamma);
 }
 
@@ -209,9 +330,15 @@ pub fn shade(x0: usize, y0: usize, w: usize, h: usize, a: &[u8], astride: usize)
     if w == 0 || h == 0 {
         return;
     }
+    let Some((p, cap)) = ensure_buf() else {
+        return;
+    };
+    if ch.saturating_mul(cw) > cap {
+        return;
+    }
     add_span(y0, y0 + h);
-    // SAFETY: the canvas is a static array; single writer (mainline).
-    let buf = unsafe { &mut (*addr_of_mut!(BUF)).0 };
+    // SAFETY: `p` covers `cap >= cw * ch` pixels; single writer (mainline).
+    let buf = unsafe { core::slice::from_raw_parts_mut(p, cap) };
     crate::framebuffer::shade_into(buf, cw, x0, y0, w, h, a, astride);
 }
 
@@ -222,9 +349,15 @@ pub fn shade_const(x0: usize, y0: usize, w: usize, h: usize, al: u32) {
     if w == 0 || h == 0 {
         return;
     }
+    let Some((p, cap)) = ensure_buf() else {
+        return;
+    };
+    if ch.saturating_mul(cw) > cap {
+        return;
+    }
     add_span(y0, y0 + h);
-    // SAFETY: the canvas is a static array; single writer (mainline).
-    let buf = unsafe { &mut (*addr_of_mut!(BUF)).0 };
+    // SAFETY: `p` covers `cap >= cw * ch` pixels; single writer (mainline).
+    let buf = unsafe { core::slice::from_raw_parts_mut(p, cap) };
     crate::framebuffer::shade_const_into(buf, cw, x0, y0, w, h, al);
 }
 
@@ -232,9 +365,15 @@ pub fn shade_const(x0: usize, y0: usize, w: usize, h: usize, al: u32) {
 pub fn mix(x: usize, y: usize, rgb: u32, al: u32) {
     let (cw, ch) = (width(), height());
     if x < cw && y < ch {
+        let Some((p, cap)) = ensure_buf() else {
+            return;
+        };
+        if ch.saturating_mul(cw) > cap {
+            return;
+        }
         add_span(y, y + 1);
-        // SAFETY: as above.
-        let buf = unsafe { &mut (*addr_of_mut!(BUF)).0 };
+        // SAFETY: `p` covers `cap >= cw * ch` pixels; single writer (mainline).
+        let buf = unsafe { core::slice::from_raw_parts_mut(p, cap) };
         crate::framebuffer::mix_into(buf, y * cw + x, rgb, al);
     }
 }

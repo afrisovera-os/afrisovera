@@ -935,12 +935,13 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     // silently applying `.min()` here.
     let kend = addr_of!(__kernel_end) as usize;
     let ram_end = board::resolved().ram_end() as usize;
-    frame::init(kend, ram_end);
+    let free_start = process::reserve_user_mem(kend, ram_end);
+    frame::init(free_start, ram_end);
     kprintln!(
         "[mansa] frame allocator: {} frames ({} MiB) from {:#x} (RAM top {:#x}, {})",
         frame::total_frames(),
         frame::total_frames() * frame::FRAME_SIZE / (1024 * 1024),
-        kend,
+        frame::base(),
         ram_end,
         board::resolved().ram_src.as_str()
     );

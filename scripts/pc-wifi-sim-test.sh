@@ -8,12 +8,18 @@
 #      image has them (so the check can see them).
 #   2. One QEMU boot of the test image with only an e1000e on user networking:
 #      - at start-up Wi-Fi is the card, nothing is joined, and DHCP waits;
-#      - `wifi scan` lists the three test networks with their security;
+#      - `wifi scan` lists the nine test networks: three AfriSim ones with their security and six open ones with
+#        hostile names (W6: a quote, " ch ", a passphrase prompt's words, the scan header's words, leading
+#        spaces, 32 bytes of UTF-8);
 #      - `wifi connect AfriSim-wpa3` is refused (WPA3 only); `more wifi connect AfriSim` and
 #        `wifi connect AfriSim > f` are each refused by name by the shell (`wifi` is in ASKS_KEY), with no prompt;
 #      - `wifi connect AfriSim`: the crypto self-check runs first (not run yet this boot), the passphrase is asked for
 #        and typed on the serial line, keys are made, the 4-way handshake runs, and DHCP gets 10.0.2.15 over Wi-Fi;
 #      - `wifi status` shows the connection with no bad MIC and no replay; `ping` gets its answer over Wi-Fi;
+#      - `report 10.0.2.2:<port>` sends the field report over Wi-Fi to tools/report-receiver.py on the host. W6's
+#        privacy arm (the security engineer's rule, the architect's verdict of 21 Nov 2026): the received report
+#        holds the scan, yet no BSSID whole, no network name (typed, quoted or listed) and no passphrase
+#        (scripts/lib/wifi-report-privacy.py);
 #      - `wifi disconnect` wipes the keys and `wifi status` says not connected.
 #   The passphrase must never appear in what the PC printed, and the longest stretch with interrupts off under the
 #   Wi-Fi guard, printed by `wifi status`, must stay under 20 ms (the architect's masked rule). The test image is
@@ -33,7 +39,7 @@ grade() { # grade <serial log>
     has() { grep -qE -e "$1" <<< "$S"; }
     has '^\[virtio\] slot [0-9]+: virtio-net \(id=1\), emulated over Wi-Fi \(the test image.s pretend radio\)$' || _f "Wi-Fi is not the network card"
     has '^\[net\] Wi-Fi: no network joined yet' || _f "start-up did not wait for a Wi-Fi network"
-    has '^wifi scan: 3 network\(s\) heard$' || _f "wifi scan did not hear the three networks"
+    has '^wifi scan: 9 network\(s\) heard$' || _f "wifi scan did not hear the nine networks"
     has '^  AfriSim +02:5a:51:4d:00:01 ch +6 +-?[0-9]+ dBm  WPA2-Personal$' || _f "scan: no WPA2 network line"
     has '^  AfriSim-open +02:5a:51:4d:00:02 ch +6 +-?[0-9]+ dBm  open \(no password\)$' || _f "scan: no open network line"
     has '^  AfriSim-wpa3 +02:5a:51:4d:00:03 ch +6 +-?[0-9]+ dBm  WPA3 only \(not yet\)$' || _f "scan: no WPA3 network line"
@@ -66,7 +72,7 @@ grade() { # grade <serial log>
 GOOD="[virtio] slot 0: virtio-net (id=1), emulated over Wi-Fi (the test image's pretend radio)
 [net] Wi-Fi: no network joined yet; \`wifi connect <name>\` joins one and then gets an address
 afrisovera> wifi scan
-wifi scan: 3 network(s) heard
+wifi scan: 9 network(s) heard
   AfriSim                  02:5a:51:4d:00:01 ch  6  -40 dBm  WPA2-Personal
   AfriSim-open             02:5a:51:4d:00:02 ch  6  -40 dBm  open (no password)
   AfriSim-wpa3             02:5a:51:4d:00:03 ch  6  -40 dBm  WPA3 only (not yet)
@@ -123,9 +129,11 @@ selftest() {
     done
     rm -rf "$D"
     echo "  grader selftest: $pass ok / $bad FAIL"
+    "${PY:-python3}" scripts/lib/wifi-report-privacy.py --selftest || bad=$((bad + 1))
     [ $bad -eq 0 ]
 }
 
+PY=python3; command -v python3 > /dev/null || PY=python
 if ! selftest; then echo "PC WIFI-SIM TEST FAILED (grader selftest); no QEMU run spent"; exit 1; fi
 [ "${1:-}" = "--selftest" ] && { echo "PC WIFI-SIM SELFTEST ONLY; no measurement taken"; exit 0; }
 
@@ -134,7 +142,6 @@ for d in "${QEMU_DIR:-}" "/c/Program Files/qemu" "$HOME/qemu/bin"; do
     { [ -x "$d/qemu-system-x86_64" ] || [ -x "$d/qemu-system-x86_64.exe" ]; } && { PATH="$d:$PATH"; break; }
 done
 command -v qemu-system-x86_64 > /dev/null || { echo "PC WIFI-SIM TEST FAILED (harness: qemu-system-x86_64 not on PATH)"; exit 1; }
-PY=python3; command -v python3 > /dev/null || PY=python
 winpath() { if command -v cygpath > /dev/null; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 
 echo "  --- build: the normal PC image, then the Wi-Fi test image in its own target folder ---"
@@ -175,6 +182,18 @@ cp "$VARS" "$W/vars.fd"
 mkdir -p "$W/stick/EFI/BOOT"
 cp "$SIM" "$W/stick/EFI/BOOT/BOOTX64.EFI"
 
+# the field report's receiver on the host (10.0.2.2 from the guest, through the access point's uplink)
+mkdir -p "$W/reports"
+$PY tools/report-receiver.py --bind 127.0.0.1 --port 0 --timeout 60 --out "$(winpath "$W/reports")" > "$W/receiver.log" 2>&1 &
+RPID=$!
+PORT=""
+for _ in $(seq 1 40); do
+    PORT="$(sed -n 's/.*listening on port \([0-9][0-9]*\)$/\1/p' "$W/receiver.log" 2> /dev/null | head -1)"
+    [ -n "$PORT" ] && break
+    sleep 0.25
+done
+[ -n "$PORT" ] || { kill "$RPID" 2> /dev/null; echo "PC WIFI-SIM TEST FAILED (harness: the report receiver never listened)"; exit 1; }
+
 # RDRAND and RDSEED on: the random generator makes secret bytes (the SNonce) only from a strong source and refuses
 # otherwise (QEMU's default CPU has neither; without them the handshake ends "no secret random numbers")
 echo "  --- boot: the test image, an e1000e on user networking as the access point's uplink ---"
@@ -190,14 +209,21 @@ Q=$!
 AFRISH_BOOT_GRACE="${AFRISH_BOOT_GRACE:-10}" "$PY" scripts/shell-demo.py 5474 5475 "$W/shot.png" \
     "wifi scan" "wifi connect AfriSim-wpa3" "more wifi connect AfriSim" "wifi connect AfriSim > wf.txt" \
     ":wifi connect AfriSim\r" ":$PASS\r" \
-    "wifi status" "ping" "wifi disconnect" "wifi status" > "$W/boot.log" 2>&1
+    "wifi status" "ping" "report 10.0.2.2:$PORT" "wifi disconnect" "wifi status" > "$W/boot.log" 2>&1
 kill "$Q" 2> /dev/null
 wait "$Q" 2> /dev/null
+sleep 2
+kill "$RPID" 2> /dev/null
+wait "$RPID" 2> /dev/null
 # the passphrase was sent raw by the driver; only what the PC printed is graded (the driver does not log what it sends)
 tr -d '\r' < "$W/boot.log" | grep -aE '^(wifi |  [A-Za-z0-9]|passphrase|\[net\]|\[virtio\])' | grep -vF -e "$PASS" | sed 's/^/  | /'
 
 echo "  --- grading ---"
-if grade "$W/boot.log"; then
+pfail=0
+echo "  --- the report's privacy (W6) ---"
+$PY scripts/lib/wifi-report-privacy.py "$W/reports" | sed 's/^/  /'
+[ "${PIPESTATUS[0]}" -eq 0 ] || pfail=1
+if grade "$W/boot.log" && [ $pfail -eq 0 ]; then
     rm -rf "$W"
     echo "PC WIFI-SIM TEST PASSED"
     exit 0

@@ -61,7 +61,8 @@ feature, §13), case-insensitive folders (a ro-compat feature reserved for Windo
 |---|---|
 | 0 | the label (§4.1) |
 | 1 to 871 | format 1 or 2's sectors. After a migration (§10) they MUST be left exactly as they were. On a volume formatted as format 3 they are zero. A format 3 writer MUST NOT write them, except `vfsdowngrade` (§10.3). |
-| 872 to 4095 | not used. (A USB stick keeps its partition-table backup at 2048.) |
+| 872 to 4094 | not used. (A USB stick keeps its partition-table backup at 2048.) |
+| 4095 | after a migration with `old copy` (§4.1): the whole sector 0 it replaced, for going back; else not used |
 | 4096 to the end | the area: block b is sectors 4096 + 8b to 4096 + 8b + 7 |
 
 - A partition under 16,384 sectors (8 MiB) MUST NOT be formatted as format 3. It stays format 1 or 2, and the kernel
@@ -87,9 +88,14 @@ feature, §13), case-insensitive folders (a ro-compat feature reserved for Windo
 | 62 | 66 | reserved | 0 |
 | 128 | 64 | old superblock | after a migration: bytes 0 to 63 of the format 1 or 2 sector 0 it replaced; else 0 |
 | 192 | 1 | migrated | 1 after a migration, else 0 |
-| 193 | 315 | reserved | 0 |
+| 193 | 1 | old copy | 1 when sector 4095 holds the whole format 1 or 2 sector 0 the migration replaced (step V4); else 0 |
+| 194 | 2 | reserved | 0 |
+| 196 | 4 | old copy checksum | CRC-32C of sector 4095's 512 bytes when `old copy` is 1; else 0 |
+| 200 | 308 | reserved | 0 |
 | 508 | 4 | checksum | CRC-32C of bytes 0 to 507 |
 
+- **Sector 4095 is reserved for the migration's copy of the replaced sector 0** (`old copy`, step V4). No later
+  layout, feature or tool may use it, on any format 3 volume, whether or not a copy is kept there.
 - The label is written once: at format, or as the last step of a migration (§10.1). It MUST NOT be rewritten while
   the volume is format 3, except to set a feature bit (§13), and then only as its own commit-like step: write,
   flush, read back.
@@ -120,8 +126,16 @@ record's sector or did not.
 | 124 | 4 | CRC-32C of bytes 0 to 123 |
 
 A root record is **valid** when its magic and checksum match, its two pointers name blocks inside the area other than
-0 and 1, its heights are in range, and it sets no incompat bit the reader does not know. Mount uses the valid record
-with the higher generation.
+0 and 1, its heights are in range, and it sets no incompat bit the reader does not know. Also:
+- the generation is at least 1 and **not 2^64 - 1**, so the next commit's generation always exists;
+- the next inode number is at least 2 and at most 2^28;
+- **the inodes in use are fewer than the next inode number** (inode 0 is never used);
+- the blocks in use are at most the area's blocks.
+
+A reader MUST treat a record that breaks any of these as damaged, even when its checksum matches. A record can be
+written whole by a hostile writer, and a value out of range would make the next commit or create overflow. (The
+afrifs_image fuzz campaign found the generation case, 15 Nov 2026.) Mount uses the valid record with the higher
+generation.
 
 ## 5. Structures (normative, Designed)
 
@@ -261,7 +275,8 @@ path limits (§6) and by the tree heights.
 
 Walks every reachable block, checks every pointer, checks every inode's number, kind and folder records (§5.5), and
 compares the reachable set with the free map. It prints counts and each problem, and MUST NOT write. The vectors
-script's checker is a reference for this walk.
+script's checker is a reference for this walk. When the label's `old copy` byte (193) is 1, vfscheck also reads sector 4095 and
+checks its CRC-32C against bytes 196 to 199, so a damaged copy is reported before anyone needs it to go back (step V4).
 
 ## 8. Commit (normative, Designed)
 
@@ -449,6 +464,17 @@ these formats.
   height 4 or the reuse of inode numbers (§5.4), its own plan.
 - A new incompatible layout takes a new format number and, when sector 0 changes meaning, a new magic (AFR-0008
   §10).
+- **Older kernels (the architect's ruling, 16 Nov 2026).** A kernel from before V3 does not know `AFRIVFS2`:
+  - On ARM, its first save writes format 1 over sectors 0 to 872. The area from sector 4096 and both root records
+    survive, but the label is gone, so the volume is hidden.
+  - On the PC, its drivers treat the disk as blank and leave it alone.
+  - So U4's rollback guard counts format 3 as unreadable by every version before V3. updateback and the automatic
+    fall-back to such a version are refused, naming the reason.
+  - `vfsformat` refuses on a trial boot, and its confirmation names the version floor.
+  - Nothing can stop a person booting an old image by hand. **V3's release notes MUST say: "do not boot an older
+    AfriSovera on a disk you formatted with vfsformat v1".**
+  - A manual `vfsrescue` (V4) finds the root records behind a format-1 label, shows what it found, and rewrites the
+    label only with the owner's code. It never runs automatically.
 
 ## 14. Test vectors and suites
 

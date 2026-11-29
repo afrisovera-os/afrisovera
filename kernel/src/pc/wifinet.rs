@@ -2,9 +2,11 @@
 //! seen by the TCP/IP stack through nic.rs exactly like a wired card, and the commands
 //! `wifi scan`, `wifi connect <name>`, `wifi status` and `wifi disconnect`.
 //!
-//! The radio is `crate::air`: pc/wifiradio.rs (the Intel 7265 driver goes there in W5) or, in the test image only,
-//! the pretend radio of pc/wifisim.rs (pc/main.rs picks the file; nothing here depends on which). Without a radio
-//! the commands say there is no Wi-Fi radio AfriSovera drives yet.
+//! The radio is `crate::air`: pc/wifiradio.rs (the Intel 7265 driver, pc/iwm.rs) or, in the test image only, the
+//! pretend radio of pc/wifisim.rs (pc/main.rs picks the file; nothing here depends on which). Without a radio the
+//! commands say so. On a real PC the radio is never found at boot: `wifi up` brings the chip up and then attaches it
+//! here (`attach_radio`) for `wifi scan` and `wifi status` only, and `wifi down` detaches it. A late radio is never
+//! nic.rs's card (that is decided at boot), so only commands, with interrupts on, ever reach it (W6).
 //!
 //! The passphrase (security engineer's and architect's rules, 14 Nov 2026):
 //! - asked for only after `wifi connect`, never taken on the command line, and typed only at this PC's own keyboard
@@ -37,6 +39,8 @@ struct Net {
 }
 
 static mut NET: Option<Net> = None;
+/// NET was set by `attach_radio` after boot (W6), not by `init`: `detach_radio` may take it away again.
+static LATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The longest stretch with interrupts off under `with`, in microseconds (the architect's 20 ms masked rule;
 /// `wifi status` prints it and pc-wifi-sim grades it).
@@ -126,7 +130,8 @@ fn pump() {
         let mut buf = [0u8; 2400];
         let more = with_as("one received frame", |n| {
             let Some(len) = n.air.pop(&mut buf) else { return false };
-            let e = n.st.on_frame(&mut n.air, &buf[..len], -40, 6, now);
+            let (signal, channel) = n.air.meta();
+            let e = n.st.on_frame(&mut n.air, &buf[..len], signal, channel, now);
             buf[..len].fill(0);
             record(n, e);
             true
@@ -177,12 +182,49 @@ pub fn short() -> &'static str {
 // ---- the commands ------------------------------------------------------------------------------------------------
 
 fn present() -> bool {
-    // SAFETY: a read of whether NET was set at start-up
+    // SAFETY: a read of whether NET is set (at start-up, or by `wifi up`)
     let yes = unsafe { (*core::ptr::addr_of!(NET)).is_some() };
     if !yes {
-        crate::kprintln!("wifi: no Wi-Fi radio AfriSovera drives on this PC yet (the Intel 7265 driver is the next step); `wifi` lists the chips");
+        crate::kprintln!("wifi: no Wi-Fi radio is up; on a PC with an Intel Wireless 7265 or 3165, type `wifi up` first (`wifi` lists the chips)");
     }
     yes
+}
+
+/// `wifi up` has brought a chip up: the station gets it as its radio, for `wifi scan` and `wifi status` (W6). True
+/// when a radio is there afterwards.
+pub fn attach_radio() -> bool {
+    use core::sync::atomic::Ordering;
+    // SAFETY: a read of whether NET is set; only commands and start-up write it
+    if unsafe { (*core::ptr::addr_of!(NET)).is_some() } {
+        return true;
+    }
+    let Some(air) = Air::attach() else { return false };
+    crate::wlan::mlme::set_secret_rng(|b| crate::rng::fill_secret(b).is_ok());
+    let mac = crate::wlan::mlme::Radio::mac(&air);
+    if BUSY.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    // SAFETY: BUSY is held; NET was None, so nic.rs never chose Wi-Fi and the timer interrupt never reaches it
+    unsafe { *core::ptr::addr_of_mut!(NET) = Some(Net { st: Station::new(mac), air, event: None, ended: None }) };
+    LATE.store(true, Ordering::Release);
+    BUSY.store(false, Ordering::Release);
+    if crate::nic::set_wifi_active() {
+        crate::virtio::emu_attach_wifi(mac);
+    }
+    true
+}
+
+/// `wifi down`: a radio `attach_radio` gave the station is taken away before the chip stops.
+pub fn detach_radio() {
+    use core::sync::atomic::Ordering;
+    if !LATE.load(Ordering::Acquire) || BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: BUSY is held; a late radio is only ever reached by commands
+    unsafe { *core::ptr::addr_of_mut!(NET) = None };
+    LATE.store(false, Ordering::Release);
+    crate::nic::clear_wifi_if_late();
+    BUSY.store(false, Ordering::Release);
 }
 
 fn security_text(s: Security) -> &'static str {
@@ -239,8 +281,442 @@ fn wait_ms(ms: u64) {
     }
 }
 
+/// Whether a Wi-Fi radio is currently attached (either at boot or after `wifi up`).
+pub fn radio_ready() -> bool {
+    // SAFETY: mainline read of whether NET is Some.
+    unsafe { (*core::ptr::addr_of!(NET)).is_some() }
+}
+
+/// Maximum number of SSID rows surfaced to the Settings GUI list.
+pub const MAX_GUI_SSIDS: usize = 20;
+
+/// Snapshot up to `MAX_GUI_SSIDS` scanned networks for the Settings UI: `(ssid, ssid_len, signal, secured, channel)`.
+pub fn gui_ssids(out: &mut [([u8; 32], usize, i16, bool, u8); MAX_GUI_SSIDS]) -> usize {
+    with(|n| {
+        let mut sorted = [None; crate::wlan::bss::MAX_BSS];
+        let k = n.st.table.sorted(&mut sorted);
+        let mut count = 0usize;
+        for e in sorted[..k].iter().flatten() {
+            let s = e.info.ssid();
+            if s.is_empty()
+                || count >= out.len()
+                || s.iter().all(|&b| b == 0 || b == b' ')
+                || s.iter().any(|&b| b < 0x20 || b == 0x7F)
+            {
+                continue;
+            }
+            let len = s.len().min(32);
+            if (0..count).any(|j| out[j].1 == len && out[j].0[..len] == s[..len]) {
+                continue;
+            }
+            out[count].0 = [0; 32];
+            out[count].0[..len].copy_from_slice(&s[..len]);
+            out[count].1 = len;
+            out[count].2 = e.signal as i16;
+            out[count].3 = !matches!(e.info.security, Security::Open);
+            out[count].4 = e.info.channel;
+            count += 1;
+        }
+        count
+    })
+    .unwrap_or(0)
+}
+
+const WIFI_CONF: &str = "wifi.conf";
+const MAX_SAVED: usize = 8;
+
+#[derive(Clone, Copy)]
+struct SavedNet {
+    ssid: [u8; 32],
+    ssid_len: usize,
+    pmk: [u8; 32],
+}
+
+static mut SAVED: [Option<SavedNet>; MAX_SAVED] = [None; MAX_SAVED];
+static SAVED_LOADED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static WAS_CONNECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static GUI_SCAN_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex(s: &[u8], out: &mut [u8]) -> Option<usize> {
+    if s.is_empty() || s.len() % 2 != 0 || s.len() / 2 > out.len() {
+        return None;
+    }
+    let n = s.len() / 2;
+    for i in 0..n {
+        let hi = hex_val(s[i * 2])?;
+        let lo = hex_val(s[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(n)
+}
+
+fn push_hex(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) -> bool {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    if *pos + bytes.len() * 2 > buf.len() {
+        return false;
+    }
+    for &b in bytes {
+        buf[*pos] = H[(b >> 4) as usize];
+        buf[*pos + 1] = H[(b & 0x0f) as usize];
+        *pos += 2;
+    }
+    true
+}
+
+fn load_saved_once() {
+    use core::sync::atomic::Ordering;
+    if SAVED_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(raw) = crate::vfs::read_full(WIFI_CONF) else { return };
+    let mut slot = 0usize;
+    for line in raw.split(|&b| b == b'\n') {
+        if slot >= MAX_SAVED {
+            break;
+        }
+        let line = if line.ends_with(b"\r") { &line[..line.len() - 1] } else { line };
+        let Some(sep) = line.iter().position(|&b| b == b':') else { continue };
+        let mut entry = SavedNet { ssid: [0; 32], ssid_len: 0, pmk: [0; 32] };
+        let Some(slen) = decode_hex(&line[..sep], &mut entry.ssid) else { continue };
+        if slen == 0 || decode_hex(&line[sep + 1..], &mut entry.pmk) != Some(32) {
+            continue;
+        }
+        entry.ssid_len = slen;
+        // SAFETY: mainline shell/UI context only; timer poll never reads SAVED.
+        unsafe { SAVED[slot] = Some(entry) };
+        slot += 1;
+    }
+}
+
+fn persist_saved() {
+    let mut buf = [0u8; MAX_SAVED * 132];
+    let mut pos = 0usize;
+    // SAFETY: mainline shell/UI context only.
+    unsafe {
+        for slot in SAVED.iter().flatten() {
+            if pos + slot.ssid_len * 2 + 1 + 64 + 1 > buf.len() {
+                break;
+            }
+            push_hex(&mut buf, &mut pos, &slot.ssid[..slot.ssid_len]);
+            buf[pos] = b':';
+            pos += 1;
+            push_hex(&mut buf, &mut pos, &slot.pmk);
+            buf[pos] = b'\n';
+            pos += 1;
+        }
+    }
+    if pos == 0 {
+        let _ = crate::vfs::remove(WIFI_CONF);
+    } else {
+        let _ = crate::vfs::write_full(WIFI_CONF, &buf[..pos]);
+    }
+    if crate::virtio::blk_present() {
+        let _ = crate::vfs::sync_to_disk();
+    }
+}
+
+fn saved_pmk(ssid: &[u8]) -> Option<[u8; 32]> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return None;
+    }
+    load_saved_once();
+    // SAFETY: mainline UI/shell context only.
+    unsafe {
+        SAVED.iter().flatten().find(|e| e.ssid_len == ssid.len() && &e.ssid[..e.ssid_len] == ssid).map(|e| e.pmk)
+    }
+}
+
+fn save_profile(ssid: &[u8], pmk: &[u8; 32]) {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return;
+    }
+    load_saved_once();
+    let mut entry = SavedNet { ssid: [0; 32], ssid_len: ssid.len(), pmk: *pmk };
+    entry.ssid[..ssid.len()].copy_from_slice(ssid);
+    // SAFETY: mainline UI/shell context only.
+    unsafe {
+        if let Some(pos) = SAVED.iter().position(|s| matches!(s, Some(e) if e.ssid_len == ssid.len() && &e.ssid[..e.ssid_len] == ssid)) {
+            for j in (1..=pos).rev() {
+                SAVED[j] = SAVED[j - 1];
+            }
+            SAVED[0] = Some(entry);
+        } else {
+            for j in (1..MAX_SAVED).rev() {
+                SAVED[j] = SAVED[j - 1];
+            }
+            SAVED[0] = Some(entry);
+        }
+    }
+    persist_saved();
+}
+
+/// Whether `ssid` has a remembered key stored in `wifi.conf`.
+pub fn has_saved(ssid: &[u8]) -> bool {
+    saved_pmk(ssid).is_some()
+}
+
+/// Remove a remembered key for `ssid` from memory and `wifi.conf`.
+pub fn forget_saved(ssid: &[u8]) -> bool {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return false;
+    }
+    load_saved_once();
+    let mut removed = false;
+    // SAFETY: mainline UI/shell context only.
+    unsafe {
+        for slot in SAVED.iter_mut() {
+            if let Some(e) = slot {
+                if e.ssid_len == ssid.len() && &e.ssid[..e.ssid_len] == ssid {
+                    crypto::wipe(&mut e.pmk);
+                    *slot = None;
+                    removed = true;
+                }
+            }
+        }
+    }
+    if removed {
+        persist_saved();
+    }
+    removed
+}
+
+fn join_err_text(why: Option<&'static str>) -> &'static str {
+    match why {
+        Some("PHY_CONTEXT") => "Radio join failed at PHY_CONTEXT",
+        Some("MAC_CONTEXT") => "Radio join failed at MAC_CONTEXT",
+        Some("BINDING") => "Radio join failed at BINDING",
+        Some("SCD_QUEUE_CFG") => "Radio join failed at SCD_QUEUE_CFG",
+        Some("ADD_STA") | Some("ADD_STA refused") => "Radio join failed at ADD_STA",
+        Some(other) => other,
+        None => "Could not start radio join",
+    }
+}
+
+/// Check whether the last finished Intel scan went deaf (< 20 frames) while disconnected, and re-run `iwm::up()`.
+fn maybe_heal_scan() {
+    if crate::report::capturing() || !crate::cpu::interrupts_on() || !crate::iwm::present() {
+        return;
+    }
+    let connected = with(|n| n.st.phase != Phase::Idle).unwrap_or(false);
+    let Some(frames) = crate::iwm::take_scan_heal(connected, now_ms()) else {
+        return;
+    };
+    let mut saved: alloc::vec::Vec<crate::wlan::bss::Entry> = alloc::vec::Vec::new();
+    let _ = with(|n| {
+        let mut out = [None; crate::wlan::bss::MAX_BSS];
+        let k = n.st.table.sorted(&mut out);
+        saved.reserve(k);
+        for e in out[..k].iter().flatten() {
+            saved.push(**e);
+        }
+    });
+    crate::kprintln!("wifi scan: heard {} frame(s); restarting card", frames);
+    crate::iwm::up();
+    if !saved.is_empty() {
+        let _ = with(|n| {
+            for e in saved {
+                n.st.table.update(e.info, e.signal, e.last_seen_ms);
+            }
+        });
+    }
+}
+
+/// Start a non-blocking Wi-Fi scan for the desktop UI so mouse and windows stay responsive.
+pub fn gui_scan_start() -> bool {
+    use core::sync::atomic::Ordering;
+    if crate::iwm::present() && (!crate::iwm::healthy() || !radio_ready()) {
+        crate::iwm::up();
+    }
+    if !radio_ready() {
+        return false;
+    }
+    if with(|n| n.air.scan_running()).unwrap_or(false) {
+        if GUI_SCAN_UNTIL.load(Ordering::Acquire) == 0 {
+            GUI_SCAN_UNTIL.store(now_ms().saturating_add(11_000).max(1), Ordering::Release);
+        }
+        pump();
+        return true;
+    }
+    let ok = with(|n| n.st.scan(&mut n.air, now_ms())).unwrap_or(false);
+    if ok {
+        GUI_SCAN_UNTIL.store(now_ms().saturating_add(11_000).max(1), Ordering::Release);
+        pump();
+    }
+    ok
+}
+
+/// Poll an in-flight desktop Wi-Fi scan; `None` if idle, `Some(true)` while active, `Some(false)` when done.
+pub fn gui_scan_poll() -> Option<bool> {
+    use core::sync::atomic::Ordering;
+    let until = GUI_SCAN_UNTIL.load(Ordering::Acquire);
+    if until == 0 {
+        return None;
+    }
+    if !radio_ready() {
+        GUI_SCAN_UNTIL.store(0, Ordering::Release);
+        return Some(false);
+    }
+    pump();
+    if with(|n| n.air.scan_running()).unwrap_or(false) && now_ms() < until {
+        Some(true)
+    } else {
+        GUI_SCAN_UNTIL.store(0, Ordering::Release);
+        pump();
+        maybe_heal_scan();
+        Some(false)
+    }
+}
+
+/// Pump the radio in desktop idle ticks and detect an unexpected Wi-Fi drop once for UI notification.
+pub fn poll_gui_notice() -> Option<(&'static str, bool)> {
+    use core::sync::atomic::Ordering;
+    if !radio_ready() {
+        WAS_CONNECTED.store(false, Ordering::Release);
+        return None;
+    }
+    pump();
+    maybe_heal_scan();
+    let (connected, end_msg) = with(|n| (n.st.phase == Phase::Connected, n.ended.as_ref().map(ended_text)))
+        .unwrap_or((false, None));
+    if connected {
+        WAS_CONNECTED.store(true, Ordering::Release);
+        return None;
+    }
+    if WAS_CONNECTED.swap(false, Ordering::AcqRel) {
+        return Some((end_msg.unwrap_or("Wi-Fi connection lost"), false));
+    }
+    None
+}
+
+/// Connect from the Settings GUI using raw SSID bytes and a typed passphrase buffer (wiped immediately after keygen).
+pub fn gui_connect(name: &[u8], pass: &mut [u8]) -> &'static str {
+    if name.is_empty() || name.len() > 32 {
+        crypto::wipe(pass);
+        return "Invalid network name";
+    }
+    if crate::iwm::present() && (!crate::iwm::healthy() || !radio_ready()) {
+        crate::iwm::up();
+    }
+    let mut pending_save: Option<[u8; 32]> = None;
+    let r = with(|n| {
+        n.event = None;
+        n.st.connect(&mut n.air, name, None, now_ms())
+    })
+    .unwrap_or(Err(NoConnect::Radio));
+    match r {
+        Ok(()) => {
+            crypto::wipe(pass);
+        }
+        Err(NoConnect::NeedsPassphrase) => {
+            if !crypto::kat_passed() {
+                crate::wifi::selftest();
+                if !crypto::kat_passed() {
+                    crypto::wipe(pass);
+                    return "Wi-Fi crypto check failed";
+                }
+            }
+            let mut k = if pass.is_empty() {
+                let Some(saved) = saved_pmk(name) else {
+                    return "Enter Wi-Fi password";
+                };
+                saved
+            } else {
+                let pmk = crypto::pmk_from_typed(pass, name);
+                crypto::wipe(pass);
+                let Ok(pmk) = pmk else {
+                    return "Passphrase must be 8-63 chars";
+                };
+                let raw = pmk.0;
+                drop(pmk);
+                pending_save = Some(raw);
+                raw
+            };
+            let r = with(|n| {
+                n.event = None;
+                n.st.connect(&mut n.air, name, Some(k), now_ms())
+            })
+            .unwrap_or(Err(NoConnect::Radio));
+            crypto::wipe(&mut k);
+            if r.is_err() {
+                if let Some(mut p) = pending_save.take() {
+                    crypto::wipe(&mut p);
+                }
+                let why = with(|n| n.air.join_err()).flatten();
+                return join_err_text(why);
+            }
+        }
+        Err(NoConnect::Unsupported(Security::Wpa3Only)) => {
+            crypto::wipe(pass);
+            return "WPA3-only network (enable WPA2/WPA3)";
+        }
+        Err(NoConnect::NotFound) => {
+            crypto::wipe(pass);
+            return "Network out of range (click Scan)";
+        }
+        Err(NoConnect::Radio) => {
+            crypto::wipe(pass);
+            let why = with(|n| n.air.join_err()).flatten();
+            return join_err_text(why);
+        }
+        Err(_) => {
+            crypto::wipe(pass);
+            return "Network not ready";
+        }
+    }
+    let end = now_ms() + 12_000;
+    let mut ev = None;
+    while now_ms() < end && ev.is_none() {
+        pump();
+        ev = with(|n| n.event.take()).flatten();
+        core::hint::spin_loop();
+    }
+    let res = match ev {
+        Some(Event::Connected) => {
+            if let Some(p) = pending_save.as_ref() {
+                save_profile(name, p);
+            }
+            WAS_CONNECTED.store(true, core::sync::atomic::Ordering::Release);
+            wait_ms(150);
+            dhcp();
+            if crate::virtio::dhcp_ip() != [0; 4] {
+                "Connected! Launching Dira Browser"
+            } else {
+                "Connected to Wi-Fi (no DHCP IP yet)"
+            }
+        }
+        Some(Event::Ended(Ended::Handshake(_))) => "Wrong password or handshake timeout",
+        Some(Event::Ended(Ended::AuthRefused(_))) => "Router refused authentication",
+        Some(Event::Ended(Ended::AssocRefused(_))) => "Router refused association",
+        Some(Event::Ended(Ended::Deauth(_))) => "Disconnected by router (check password)",
+        Some(Event::Ended(Ended::NoAnswer)) => "No answer from router (move closer)",
+        Some(Event::Ended(_)) => "Connection ended",
+        None => {
+            with(|n| {
+                let _ = n.st.disconnect(&mut n.air);
+            });
+            "Timed out waiting for router"
+        }
+    };
+    if let Some(mut p) = pending_save.take() {
+        crypto::wipe(&mut p);
+    }
+    res
+}
+
 /// `wifi scan`: listen to every network in range and list them, strongest first.
 pub fn scan() {
+    if crate::iwm::present() && (!crate::iwm::healthy() || !radio_ready()) {
+        crate::iwm::up();
+    }
     if !present() {
         return;
     }
@@ -250,6 +726,12 @@ pub fn scan() {
         return;
     }
     wait_ms(300);
+    // a real chip listens about 110 ms on each channel; wait for its end notice (the driver stops waiting at 10 s)
+    let end = now_ms() + 11_000;
+    while with(|n| n.air.scan_running()).unwrap_or(false) && now_ms() < end {
+        wait_ms(50);
+    }
+    wait_ms(50); // the last frames heard before the end notice
     with(|n| {
         let mut out = [None; crate::wlan::bss::MAX_BSS];
         let k = n.st.table.sorted(&mut out);
@@ -266,10 +748,11 @@ pub fn scan() {
             );
         }
     });
+    maybe_heal_scan();
 }
 
 /// Read a passphrase from this PC's keyboard or serial line without showing it. None if cancelled (Esc, Ctrl-C).
-fn read_secret(buf: &mut [u8; 64]) -> Option<usize> {
+pub(crate) fn read_secret(buf: &mut [u8; 64]) -> Option<usize> {
     let mut n = 0usize;
     loop {
         let c = loop {
@@ -403,6 +886,8 @@ pub fn connect(ssid: &str) {
             if weaker > 0 {
                 crate::kprintln!("wifi connect: {} weaker-security network(s) with the same name were ignored", weaker);
             }
+            WAS_CONNECTED.store(true, core::sync::atomic::Ordering::Release);
+            wait_ms(150);
             dhcp();
         }
         Some(Event::Ended(e)) => crate::kprintln!("wifi connect: not connected: {}", ended_text(&e)),
@@ -479,6 +964,7 @@ pub fn disconnect() {
     if !present() {
         return;
     }
+    WAS_CONNECTED.store(false, core::sync::atomic::Ordering::Release);
     let e = with(|n| {
         let e = n.st.disconnect(&mut n.air);
         record(n, e);

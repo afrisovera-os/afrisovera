@@ -232,6 +232,10 @@ pub fn ticks() -> u64 {
 // cpu_switch(x0 = &mut prev.sp, x1 = next.sp):
 //   push callee-saved onto current stack, store SP to *x0, load SP from x1,
 //   pop callee-saved, ret — resuming wherever the incoming thread last stopped.
+//   It does NOT save or restore DAIF: the incoming context runs with the IRQ mask its switcher had. So idle can be
+//   running MASKED after a process gave the CPU back from inside its SVC, and a bare `wfi` there wakes on the pending
+//   tick without serving it, a masked spin. Any wait in idle must open IRQs around its `wfi` and put the mask back
+//   (process.rs idle_wait, 22 Nov 2026, the architect's SYS_SLEEP review).
 //
 // thread_trampoline: reached only the *first* time a new thread runs. It unmasks
 // IRQs (so the thread is itself preemptible) then calls entry(arg) via the

@@ -36,7 +36,7 @@ fail=0
 _f() { echo "  FAIL: $1"; fail=1; }
 grep -aqE 'KERNEL PANIC|panicked' <<< "$S" && _f "the kernel panicked"
 LO=0x10040000000
-WANT="0x0 $LO 0x0 0x0 0x5eed 0xffffffffffffffff 0xfffffffffffffffb 0xfffffffffffffffa 0xfffffffffffffffe 0x10040101000 0xffffffffffffffff 0x0 0xfffffffffffffffb 0x10040103000 0x2 0x10040000000 0x10040002000 0x10040004000 0x10040006000 0x10040008000 0xfffffffffffffffa"
+WANT="0x0 $LO 0x0 0x0 0x5eed 0xffffffffffffffff 0xfffffffffffffffb 0xfffffffffffffffa 0xfffffffffffffffe 0x10040101000 0xffffffffffffffff 0x0 0xfffffffffffffffb 0x10040103000 0x2 0x10040000000 0x10040002000 0x10040004000 0x10040006000 0x10040008000 0x1004000a000 0x1004000c000 0x1004000e000 0x10040010000 0x10040012000 0x10040014000 0x10040016000 0x10040018000 0xfffffffffffffffa"
 # only what the program printed after `vmotest` was typed (the boot's own ring-3 tests print [P0] lines too)
 V="$(awk '/^afrisovera> vmotest/{k=1; next} k' <<< "$S")"
 GOT="$(grep -aoE '^\[P0\] 0x[0-9a-f]+$' <<< "$V" | cut -d' ' -f2 | tr '\n' ' ' | sed 's/ $//')"

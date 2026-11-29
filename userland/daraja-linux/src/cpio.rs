@@ -3,12 +3,27 @@
 //! Each entry is a 110-byte header of ASCII hex fields, the name (with its NUL) padded to 4 bytes from the header's
 //! start, then the data padded to 4 bytes; "TRAILER!!!" ends the archive. Only regular files and folders are used;
 //! anything else (links, devices) is skipped, never followed. Every size is checked against the archive before use.
+//!
+//! Written from the GNU cpio "newc" format manual and Linux Documentation/driver-api/early-userspace/buffer-format.rst.
+//! No Linux kernel or C library source was read (the clean-room rule).
 
 /// What a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry<'a> {
     File(&'a [u8]),
     Dir,
+}
+
+/// Metadata from one cpio header, for `stat` / `newfstatat` / `getdents64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    pub ino: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: u64,
+    pub size: usize,
+    pub is_dir: bool,
 }
 
 /// Why an archive was refused.
@@ -49,20 +64,28 @@ fn pad4(n: usize) -> Option<usize> {
 
 /// One archive entry, as it lies in the bytes.
 struct Raw<'a> {
+    idx: usize,
     name: &'a [u8],
     mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
     data: &'a [u8],
 }
 
 /// Walk the archive: calls `f` with each entry until it returns Some, or the trailer.
 fn walk<'a, T>(ar: &'a [u8], mut f: impl FnMut(&Raw<'a>) -> Option<T>) -> Result<Option<T>, Error> {
     let mut at = 0usize;
+    let mut idx = 0usize;
     loop {
         let h = ar.get(at..at.checked_add(HDR).ok_or(Error::Truncated)?).ok_or(Error::BadHeader)?;
         if &h[0..6] != b"070701" {
             return Err(Error::BadHeader);
         }
         let mode = hex8(&h[14..22])?;
+        let uid = hex8(&h[22..30])?;
+        let gid = hex8(&h[30..38])?;
+        let mtime = hex8(&h[46..54])? as u64;
         let filesize = hex8(&h[54..62])? as usize;
         let namesize = hex8(&h[94..102])? as usize;
         if namesize == 0 {
@@ -78,7 +101,8 @@ fn walk<'a, T>(ar: &'a [u8], mut f: impl FnMut(&Raw<'a>) -> Option<T>) -> Result
         if name == b"TRAILER!!!" {
             return Ok(None);
         }
-        if let Some(t) = f(&Raw { name, mode, data }) {
+        idx += 1;
+        if let Some(t) = f(&Raw { idx, name, mode, uid, gid, mtime, data }) {
             return Ok(Some(t));
         }
         at = pad4(data_end).ok_or(Error::Truncated)?;
@@ -128,19 +152,158 @@ pub fn find<'a>(ar: &'a [u8], path: &[u8]) -> Option<Entry<'a>> {
     if path.is_empty() {
         return Some(Entry::Dir);
     }
-    walk(ar, |r| {
+    let mut implied_dir = false;
+    let found = walk(ar, |r| {
         let name = r.name.strip_prefix(b"./").unwrap_or(r.name);
-        if name != path {
-            return None;
+        if name == path {
+            return match r.mode & S_IFMT {
+                S_IFREG => Some(Some(Entry::File(r.data))),
+                S_IFDIR => Some(Some(Entry::Dir)),
+                _ => Some(None), // links and devices: present, but never served
+            };
         }
-        match r.mode & S_IFMT {
-            S_IFREG => Some(Some(Entry::File(r.data))),
-            S_IFDIR => Some(Some(Entry::Dir)),
-            _ => Some(None), // links and devices: present, but never served
+        if matches!(r.mode & S_IFMT, S_IFREG | S_IFDIR)
+            && name.len() > path.len()
+            && name.starts_with(path)
+            && name[path.len()] == b'/'
+        {
+            implied_dir = true;
         }
+        None
     })
     .ok()
     .flatten()
+    .flatten();
+    if found.is_some() {
+        found
+    } else if implied_dir {
+        Some(Entry::Dir)
+    } else {
+        None
+    }
+}
+
+/// Look up metadata for `path` (already normalised; "" is the bundle's root folder).
+pub fn find_stat(ar: &[u8], path: &[u8]) -> Option<Stat> {
+    if path.is_empty() {
+        let root_meta = walk(ar, |r| {
+            let name = r.name.strip_prefix(b"./").unwrap_or(r.name);
+            if name == b"." || name.is_empty() {
+                Some((r.uid, r.gid, r.mtime))
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+        let (uid, gid, mtime) = root_meta.unwrap_or((1000, 1000, 0));
+        return Some(Stat { ino: 1, mode: S_IFDIR | 0o755, uid, gid, mtime, size: 0, is_dir: true });
+    }
+    let mut implied: Option<(u32, u32, u64, usize)> = None;
+    let found = walk(ar, |r| {
+        let name = r.name.strip_prefix(b"./").unwrap_or(r.name);
+        if name == path {
+            let kind = r.mode & S_IFMT;
+            return match kind {
+                S_IFREG => Some(Some(Stat {
+                    ino: 100 + r.idx as u64,
+                    mode: r.mode,
+                    uid: r.uid,
+                    gid: r.gid,
+                    mtime: r.mtime,
+                    size: r.data.len(),
+                    is_dir: false,
+                })),
+                S_IFDIR => Some(Some(Stat {
+                    ino: 100 + r.idx as u64,
+                    mode: r.mode,
+                    uid: r.uid,
+                    gid: r.gid,
+                    mtime: r.mtime,
+                    size: 0,
+                    is_dir: true,
+                })),
+                _ => Some(None),
+            };
+        }
+        if implied.is_none()
+            && matches!(r.mode & S_IFMT, S_IFREG | S_IFDIR)
+            && name.len() > path.len()
+            && name.starts_with(path)
+            && name[path.len()] == b'/'
+        {
+            implied = Some((r.uid, r.gid, r.mtime, r.idx));
+        }
+        None
+    })
+    .ok()
+    .flatten()
+    .flatten();
+    if found.is_some() {
+        found
+    } else if let Some((uid, gid, mtime, idx)) = implied {
+        Some(Stat { ino: 100 + idx as u64, mode: S_IFDIR | 0o755, uid, gid, mtime, size: 0, is_dir: true })
+    } else {
+        None
+    }
+}
+
+/// Extract the direct child segment under `dir` from an archive entry name, plus whether it is a directory.
+fn child_of<'a>(entry_name: &'a [u8], mode: u32, dir: &[u8]) -> Option<(&'a [u8], bool)> {
+    if !matches!(mode & S_IFMT, S_IFREG | S_IFDIR) {
+        return None;
+    }
+    let name = entry_name.strip_prefix(b"./").unwrap_or(entry_name);
+    if name.is_empty() || name == b"." {
+        return None;
+    }
+    let rest = if dir.is_empty() {
+        name
+    } else {
+        name.strip_prefix(dir)?.strip_prefix(b"/")?
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (child, has_slash) = match rest.iter().position(|&c| c == b'/') {
+        Some(i) => (&rest[..i], true),
+        None => (rest, false),
+    };
+    if dir.is_empty() && matches!(child, b"tmp" | b"work" | b"daraja") {
+        return None;
+    }
+    let is_dir = has_slash || (mode & S_IFMT) == S_IFDIR;
+    Some((child, is_dir))
+}
+
+/// Return the `nth` unique direct child under `dir`: `(name, is_dir, inode)`.
+pub fn dir_nth<'a>(ar: &'a [u8], dir: &[u8], nth: usize) -> Option<(&'a [u8], bool, u64)> {
+    let mut seen = 0usize;
+    walk(ar, |r| {
+        let (child, is_dir) = child_of(r.name, r.mode, dir)?;
+        // check if an earlier entry already emitted this child name
+        let dup = walk(ar, |prev| {
+            if prev.idx >= r.idx {
+                return Some(false);
+            }
+            match child_of(prev.name, prev.mode, dir) {
+                Some((c, _)) if c == child => Some(true),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        if dup {
+            return None;
+        }
+        if seen == nth {
+            return Some((child, is_dir, 100 + r.idx as u64));
+        }
+        seen += 1;
+        None
+    })
+    .ok()
     .flatten()
 }
 

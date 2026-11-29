@@ -66,11 +66,22 @@ done
 
 # PC_CPU (optional): a PC CPU model for suites that need a feature the default lacks (pc-userptr: SMAP, -cpu max)
 [ -n "${PC_CPU:-}" ] && args+=(-cpu "$PC_CPU")
+# 22 Nov 2026 (QEMU_ORPHAN_SPREAD_PLAN.md): refuse a port this guest would serve that a leftover guest still holds
+if [ -n "${AFRISH_PORT_HELD:-}" ] && [ -f "$AFRISH_PORT_HELD" ]; then
+    held="$(sh "$AFRISH_PORT_HELD" "${args[@]}")" ||
+        { echo "pc-arch shim: refusing, ${held} is still held (a QEMU an earlier suite left?)" >&2; rm -rf "$ESP"; exit 3; }
+fi
 "$REAL" "${args[@]}" &
 QPID=$!
+# Linux: record the real guest's pid for the walk (a SIGKILL to this wrapper cannot be forwarded and would orphan it;
+# kill_qemu reaps it by the walk's marker, which this guest carries in its -name)
+if [ -d "${QEMU_PIDS_DIR:-}" ] && [ ! -e "/proc/$$/winpid" ]; then
+    echo "$QPID" > "${QEMU_PIDS_DIR}/linux-$QPID" 2>/dev/null
+fi
 # the suite kills THIS process when it is done: pass that on to the real QEMU
-trap 'kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; rm -rf "$ESP"; exit 0' TERM INT HUP
+trap 'kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; rm -rf "$ESP"; rm -f "${QEMU_PIDS_DIR:-/nonexistent}/linux-$QPID"; exit 0' TERM INT HUP
 wait "$QPID"
 rc=$?
 rm -rf "$ESP"
+rm -f "${QEMU_PIDS_DIR:-/nonexistent}/linux-$QPID"
 exit "$rc"

@@ -16,7 +16,6 @@
 //! 8 KiB sent with one WRITE DMA EXT. Each way is checked once against one block at a time (reads
 //! at start-up or claim, writes at the first save, read back); a mismatch or a refusal turns it off.
 
-use crate::mmu;
 use crate::pci;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
@@ -57,7 +56,8 @@ const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 
-// --- DMA structures: 1:1-mapped kernel memory, so their addresses are physical ---
+// --- DMA structures: statics in the kernel image; the HBA is given their device addresses through mem::dma_of and
+// mem::dma_of_val (C2: identity until step 2, checked by phys_of), never their kernel addresses ---
 #[repr(C, align(1024))]
 struct CmdList([u32; 8 * 32]); // 32 headers of 8 dwords
 #[repr(C, align(256))]
@@ -75,6 +75,9 @@ static mut BUF: Buf = Buf([0; 4096]);
 static mut LBS: [u32; 32] = [512; 32];
 
 static mut ABAR: u64 = 0;
+/// The ABAR's physical address, for the listing (ABAR holds the mmio::map pointer, which C2 step 2 moves to the MMIO
+/// slot; as the NIC step's review A).
+static mut ABAR_PA: u64 = 0;
 static mut PCI_AT: (u8, u8, u8) = (0, 0, 0);
 static mut PORTS: u32 = 0;
 static mut VERSION: u32 = 0;
@@ -128,11 +131,11 @@ static mut RESETS: u64 = 0;
 
 fn hba(off: u64) -> u32 {
     // SAFETY: ABAR is mapped uncached by init before any caller runs.
-    unsafe { read_volatile((ABAR + off) as *const u32) }
+    unsafe { read_volatile((ABAR + off) as *const u32) } // c2: an mmio::map address (virtual)
 }
 fn hba_w(off: u64, v: u32) {
     // SAFETY: as hba.
-    unsafe { write_volatile((ABAR + off) as *mut u32, v) }
+    unsafe { write_volatile((ABAR + off) as *mut u32, v) } // c2: an mmio::map address (virtual)
 }
 fn port(p: u32, off: u64) -> u32 {
     hba(0x100 + p as u64 * 0x80 + off)
@@ -181,7 +184,7 @@ fn start(p: u32) -> bool {
     if !stop(p) {
         return false;
     }
-    let (cl, fb) = (addr_of!(CLIST) as u64, addr_of!(RFIS) as u64);
+    let (cl, fb) = (crate::mem::dma_of_val(addr_of!(CLIST)), crate::mem::dma_of_val(addr_of!(RFIS)));
     port_w(p, P_CLB, cl as u32);
     port_w(p, P_CLBU, (cl >> 32) as u32);
     port_w(p, P_FB, fb as u32);
@@ -196,17 +199,18 @@ fn start(p: u32) -> bool {
 
 /// One ATA command through slot 0 with one PRD over BUF (one logical sector). Returns success.
 fn command(p: u32, ata: u8, lba: u64, write: bool) -> bool {
-    xfer(p, ata, lba, 1, addr_of!(BUF) as u64, write)
+    xfer(p, ata, lba, 1, addr_of!(BUF).cast::<u8>(), write)
 }
 
 /// One ATA command of `k` logical sectors through slot 0 with one PRD over `buf` (BUF, RA or WB:
-/// physically contiguous, k * sector size bytes). Returns success.
-fn xfer(p: u32, ata: u8, lba: u64, k: u32, buf: u64, write: bool) -> bool {
+/// physically contiguous, k * sector size bytes; null for a command without data, the flush). Returns success.
+/// The device address is made here, once (C2: mem::dma_of over the transfer's bytes, failing closed).
+fn xfer(p: u32, ata: u8, lba: u64, k: u32, buf: *const u8, write: bool) -> bool {
     if !wait(DRIVE_MS, || port(p, P_TFD) & (TFD_BSY | TFD_DRQ) == 0) {
         crate::kprintln!("[ahci] port {} busy", p);
         return false;
     }
-    let ct = addr_of!(CTBL) as u64;
+    let ct = crate::mem::dma_of_val(addr_of!(CTBL));
     // SAFETY: the DMA structures are ours alone; the HBA reads them only after CI is set.
     unsafe {
         let t = &mut (*addr_of_mut!(CTBL)).0;
@@ -225,10 +229,11 @@ fn xfer(p: u32, ata: u8, lba: u64, k: u32, buf: u64, write: bool) -> bool {
         t[12] = k as u8; // sector count (0 would mean 65536 for a transfer: only the flush, which has no data, sends 0)
         t[13] = (k >> 8) as u8;
         // PRD 0: the buffer, byte count - 1
-        t[0x80..0x84].copy_from_slice(&(buf as u32).to_le_bytes());
-        t[0x84..0x88].copy_from_slice(&((buf >> 32) as u32).to_le_bytes());
-        // byte count - 1: IDENTIFY is always 512 bytes, data is one logical sector
         let bytes = if ata == ATA_IDENTIFY { 512 } else { LBS[p as usize & 31] * k };
+        let dba = if buf.is_null() { 0 } else { crate::mem::dma_of(buf, bytes as usize) };
+        t[0x80..0x84].copy_from_slice(&(dba as u32).to_le_bytes());
+        t[0x84..0x88].copy_from_slice(&((dba >> 32) as u32).to_le_bytes());
+        // byte count - 1: IDENTIFY is always 512 bytes, data is one logical sector
         t[0x8C..0x90].copy_from_slice(&(bytes.max(1) - 1).to_le_bytes()); // unused when there is no PRD (the flush)
         let h = &mut (*addr_of_mut!(CLIST)).0;
         // CFL 5 dwords, W, PRDTL 1 (0 for a command with no data: the cache flush)
@@ -313,14 +318,17 @@ pub fn at() -> Option<(u8, u8, u8)> {
 pub fn init() {
     let Some((b, d, f)) = pci::find_by(8, |b, d, f, id| crate::hwdb::pci_part(BINDS, b, d, f, id).is_some()) else { return };
     let abar = (pci::cfg_read32(b, d, f, 0x24) & !0xF) as u64; // BAR5 (always 32-bit in AHCI)
-    if abar == 0 || !mmu::map_mmio(abar, 0x1100, "ahci-sata") {
+    // the registers through the one door (C2): uncached, refused by name if the ABAR overlaps RAM
+    let regs = if abar == 0 { None } else { crate::mmio::map(abar, 0x1100, crate::mmio::Kind::Uncached, "ahci-sata") };
+    if regs.is_none() {
         crate::kprintln!("[ahci] controller at {:02x}:{:02x}.{} has no usable ABAR", b, d, f);
         return;
     }
     pci::enable(b, d, f, 0x406); // memory decoding + bus mastering, INTx off (polled)
     // SAFETY: init runs once at boot, single core, before any reader.
     unsafe {
-        ABAR = abar;
+        ABAR = regs.map_or(0, |p| p as u64);
+        ABAR_PA = abar;
         PCI_AT = (b, d, f);
     }
     // take the controller from the firmware (BIOS/OS handoff, AHCI 10.6) when it offers one
@@ -332,7 +340,13 @@ pub fn init() {
     }
     hba_w(GHC, hba(GHC) | GHC_AE);
     // a 32-bit-only HBA cannot reach DMA structures above 4 GiB
-    if hba(CAP) & 1 << 31 == 0 && [addr_of!(CLIST) as u64, addr_of!(RFIS) as u64, addr_of!(CTBL) as u64, addr_of!(BUF) as u64, addr_of!(RA) as u64, addr_of!(WB) as u64].iter().any(|&a| a >> 32 != 0) {
+    // the LAST byte each structure's device range reaches (the driver engineer's review A: an 8 KiB RA or WB could
+    // start below 4 GiB and end above it); a refusal reads as never reachable
+    fn last<T>(p: *const T) -> u64 {
+        let n = core::mem::size_of::<T>();
+        crate::mem::dma_check_of(p, n).map_or(u64::MAX, |a| a + n as u64 - 1)
+    }
+    if hba(CAP) & 1 << 31 == 0 && [last(addr_of!(CLIST)), last(addr_of!(RFIS)), last(addr_of!(CTBL)), last(addr_of!(BUF)), last(addr_of!(RA)), last(addr_of!(WB))].iter().any(|&a| a >> 32 != 0) {
         crate::kprintln!("[ahci] the controller has 32-bit DMA and our buffers are above 4 GiB: not used");
         return;
     }
@@ -466,7 +480,7 @@ pub fn init() {
         // for the owner to claim it (`claimdisk sata`)
         let read = command(p, ATA_READ_DMA_EXT, 0, false);
         let s0 = &buf()[..512];
-        let whole = read && &s0[..8] == b"AFRIVFS1";
+        let whole = read && crate::vfs::is_ours(&s0);
         let blank = read && s0.iter().all(|&x| x == 0);
         // a disk with another system on it: used only through AfriSovera's own partition
         // (made by installpart, formatted by formatpart), never outside it
@@ -558,10 +572,10 @@ fn multi_check() {
             (MULTI, MULTIW) = (2, 2);
             return;
         }
-        let ra = addr_of_mut!(RA.0) as *mut u8;
+        let ra = addr_of_mut!(RA.0).cast::<u8>();
         core::ptr::write_bytes(ra, 0xA5, RA_BYTES);
         let bs = LBS[p as usize & 31] as usize;
-        let read_ok = xfer(p, ATA_READ_DMA_EXT, first, k, ra as u64, false);
+        let read_ok = xfer(p, ATA_READ_DMA_EXT, first, k, ra, false);
         let mut same = read_ok;
         for b in 0..k as u64 {
             if !same {
@@ -600,7 +614,7 @@ fn fetch(p: u32, b: u64) -> bool {
             let k = (kmax() as u64).min(end_block().saturating_sub(b)) as u32;
             if k > 1 {
                 RA_N = 0;
-                if xfer(p, ATA_READ_DMA_EXT, b, k, addr_of!(RA.0) as u64, false) {
+                if xfer(p, ATA_READ_DMA_EXT, b, k, addr_of!(RA.0).cast::<u8>(), false) {
                     (RA_AT, RA_N) = (b, k);
                     buf()[..bs].copy_from_slice(&(&*addr_of!(RA.0))[..bs]);
                     RSTATS.2 += 1;
@@ -643,11 +657,11 @@ fn flush() -> bool {
         }
         WB_N = 0;
         let Some(p) = DISK_PORT else { return false };
-        let wb = addr_of!(WB.0) as *const u8;
+        let wb = addr_of!(WB.0).cast::<u8>();
         let bs = LBS[p as usize & 31] as usize;
         let mut done = false;
         if k > 1 && MULTI == 1 && MULTIW != 2 {
-            if xfer(p, ATA_WRITE_DMA_EXT, at, k, wb as u64, true) {
+            if xfer(p, ATA_WRITE_DMA_EXT, at, k, wb, true) {
                 WSTATS.1 += 1;
                 done = true;
                 if MULTIW == 0 {
@@ -696,7 +710,7 @@ fn cache_flush(p: u32) -> bool {
     if wc == 0 {
         return true;
     }
-    let ok = xfer(p, wc, 0, 0, 0, false);
+    let ok = xfer(p, wc, 0, 0, core::ptr::null(), false);
     // SAFETY: scalar counters.
     unsafe {
         FLUSHES.0 += 1;
@@ -773,7 +787,7 @@ fn keep_model(p: u32) {
 fn find_part(p: u32, sectors: u64, lbs: u64) -> Option<(u64, u64)> {
     let (a, l) = crate::gpt::ours_sata(p, sectors, lbs)?;
     let mut s = [0u8; 512];
-    if raw_read(p, a, &mut s) && &s[..8] == b"AFRIVFS1" {
+    if raw_read(p, a, &mut s) && crate::vfs::is_ours(&s) {
         crate::kprintln!("[ahci] port {}: AfriSovera's partition at sector {} ({} MiB) holds our files", p, a, l / 2048);
         return Some((a, l));
     }
@@ -993,10 +1007,10 @@ pub fn table_write_run(p: u32, n: u64, data: &[u8]) -> bool {
             return false;
         }
         RA_N = 0;
-        let (wb, rb) = (addr_of_mut!(WB.0) as *mut u8, addr_of_mut!(RA.0) as *mut u8);
+        let (wb, rb) = (addr_of_mut!(WB.0).cast::<u8>(), addr_of_mut!(RA.0).cast::<u8>());
         core::slice::from_raw_parts_mut(wb, data.len()).copy_from_slice(data);
-        let ok = xfer(p, ATA_WRITE_DMA_EXT, n, c as u32, wb as u64, true)
-            && xfer(p, ATA_READ_DMA_EXT, n, c as u32, rb as u64, false)
+        let ok = xfer(p, ATA_WRITE_DMA_EXT, n, c as u32, wb, true)
+            && xfer(p, ATA_READ_DMA_EXT, n, c as u32, rb, false)
             && core::slice::from_raw_parts(rb, data.len()) == data;
         if !ok {
             crate::kprintln!(
@@ -1016,7 +1030,7 @@ pub fn table_write_run(p: u32, n: u64, data: &[u8]) -> bool {
 /// `lsahci`: the controller and every disk on it.
 pub fn list() {
     // SAFETY: scalar reads of boot-time state.
-    let (abar, (b, d, f), ports, vs, n) = unsafe { (ABAR, PCI_AT, PORTS, VERSION, N_FOUND) };
+    let (abar, (b, d, f), ports, vs, n) = unsafe { (ABAR_PA, PCI_AT, PORTS, VERSION, N_FOUND) };
     if abar == 0 {
         crate::kprintln!("ahci: no AHCI controller");
         return;

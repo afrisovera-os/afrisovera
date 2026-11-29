@@ -182,6 +182,7 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "mesh-crypto",
+ "sha2",
  "x25519-dalek",
  "zeroize",
 ]

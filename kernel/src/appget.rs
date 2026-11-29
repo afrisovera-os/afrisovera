@@ -295,6 +295,11 @@ pub fn run(args: &str, getkey: fn() -> u8) {
             crate::nia::print_caps("  it will NOT get: ", needs & !crate::nia::CAP_V0, "  (nothing withheld)");
         }
     }
+    // The per-app memory cap (afri.memory, OS_REQUESTS item 12): what the app may use of Nia's 64 KiB.
+    match crate::nia::check_memory_cap(bytes) {
+        Ok(Some(cap)) => crate::kprintln!("  memory: {} KiB (afri.memory)", cap / 1024),
+        _ => crate::kprintln!("  memory: the whole 64 KiB (no afri.memory)"),
+    }
     match crate::vfs::read_full(name) {
         Some(old) => crate::kprintln!("  replaces the existing {} ({} bytes)", name, old.len()),
         None => crate::kprintln!("  a new file"),

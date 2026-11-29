@@ -63,9 +63,11 @@ jobs:
           shopt -s nullglob
           for c in tests/compat/win/*.c; do
             n=$(basename "${c%.c}")
-            # reproducible: no timestamp in the PE header, no build id, fixed paths
-            x86_64-w64-mingw32-gcc -O2 -static -s -Wl,--no-insert-timestamp -ffile-prefix-map="$PWD"=. \
-              -o "out/win/$n.exe" "$c"
+            # reproducible: no timestamp in the PE header, no build id, fixed paths, relocatable PE32+ (W0)
+            x86_64-w64-mingw32-gcc -O2 -nostdlib -s \
+              -Wl,--no-insert-timestamp,--dynamicbase,--nxcompat,-e,mainCRTStartup \
+              -ffile-prefix-map="$PWD"=. \
+              -o "out/win/$n.exe" "$c" -lkernel32
             sha256sum "out/win/$n.exe" | cut -d' ' -f1 > "out/win/$n.sha256"
           done
           cp toolchain.txt out/win/
@@ -96,6 +98,7 @@ jobs:
             $n = $exe.BaseName
             $run = Join-Path $env:RUNNER_TEMP "run-$n"
             Copy-Item -Recurse tests/compat/bundle $run
+            New-Item -ItemType Directory -Force (Join-Path $run "tmp") | Out-Null
             $p = Start-Process -FilePath $exe.FullName -WorkingDirectory $run -NoNewWindow -Wait -PassThru `
               -RedirectStandardInput $empty -RedirectStandardOutput "ref/$n.out1" -RedirectStandardError "ref/$n.out2"
             "$($p.ExitCode)" | Out-File "ref/$n.exit" -Encoding ascii

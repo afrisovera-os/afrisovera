@@ -24,10 +24,29 @@ pub const SSID_WPA3: &[u8] = b"AfriSim-wpa3";
 pub const PASS: &[u8] = b"sim-passphrase-1";
 const CHANNEL: u8 = 6;
 
-const NETS: [(&[u8], Mac); 3] = [
+/// Hostile network names for the report's privacy arm (W6, the architect's verdict of 21 Nov 2026): each is open,
+/// heard only by `wifi scan`, and must be masked in every report, with every network listed after it. A quote,
+/// the scan row's own " ch ", a passphrase prompt's words, the scan header's words, leading spaces, and 32 bytes of
+/// UTF-8 (the longest name 802.11 allows).
+pub const HOSTILE: [&[u8]; 6] = [
+    b"Mama's net",
+    b"x ch 6 y",
+    b"passphrase for 'x",
+    b"4 network(s) heard",
+    b"   leading",
+    "ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ".as_bytes(),
+];
+
+const NETS: [(&[u8], Mac); 9] = [
     (SSID_WPA2, [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x01]),
     (SSID_OPEN, [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x02]),
     (SSID_WPA3, [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x03]),
+    (HOSTILE[0], [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x04]),
+    (HOSTILE[1], [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x05]),
+    (HOSTILE[2], [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x06]),
+    (HOSTILE[3], [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x07]),
+    (HOSTILE[4], [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x08]),
+    (HOSTILE[5], [0x02, 0x5A, 0x51, 0x4D, 0x00, 0x09]),
 ];
 /// RSN element data: version 1, group CCMP, pairwise CCMP, AKM PSK, capabilities 0x000C.
 const RSN_PSK: [u8; 20] = [1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 2, 0x0C, 0];
@@ -36,7 +55,7 @@ const RSN_SAE: [u8; 20] = [1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0,
 const SNAP: [u8; 6] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
 const EAPOL: u16 = 0x888E;
 
-const Q: usize = 8;
+const Q: usize = 16; // room for one beacon from each of the nine networks at a scan
 const FMAX: usize = 2400;
 const BEACON_MS: u64 = 100;
 
@@ -112,6 +131,21 @@ impl Air {
         } else {
             None
         }
+    }
+
+    /// The test image's radio is there from start-up; nothing attaches later.
+    pub fn attach() -> Option<Air> {
+        None
+    }
+
+    /// The last popped frame's signal and channel: the test access point is always at -40 dBm on its channel.
+    pub fn meta(&self) -> (i8, u8) {
+        (-40, CHANNEL)
+    }
+
+    /// The test radio's scan is its beacons, pushed at once.
+    pub fn scan_running(&self) -> bool {
+        false
     }
 
     /// One more line for `wifi status`.
@@ -198,7 +232,7 @@ impl Air {
         let mut b = [0u8; 128];
         let mut n = 8; // timestamp
         b[n..n + 2].copy_from_slice(&100u16.to_le_bytes());
-        let cap: u16 = if i == 1 { 0x0401 } else { 0x0411 };
+        let cap: u16 = if i == 0 || i == 2 { 0x0411 } else { 0x0401 }; // only WPA2 and WPA3 are protected
         b[n + 2..n + 4].copy_from_slice(&cap.to_le_bytes());
         n += 4;
         b[n] = 0;
@@ -499,6 +533,11 @@ impl Air {
 }
 
 impl Air {
+    /// No hardware firmware step errors on the simulated radio.
+    pub fn join_err(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The access point hears one frame the station sent (from `tick`).
     fn hear(&mut self, f: &[u8]) {
         let Ok(h) = parse_header(f) else { return };
@@ -559,4 +598,287 @@ impl Radio for Air {
         self.ap.replay = 0;
         self.qn = 0;
     }
+}
+
+pub fn sim_ap_active() -> bool {
+    true
+}
+
+/// Deterministic `wifi-sim` WPA2-CCMP SoftAP wire test: drives full 4-way handshake + CCMP RX/TX
+/// + replay/bad-MIC/unprotected refusals + disassociation `drbg::wipe` using real `wlan::{ap, supp, ccmp}`.
+pub fn sim_ap_wire_test(
+    ap: &mut crate::wlan::ap::ApHost,
+    pass: &mut [u8],
+    ssid: &[u8],
+    ch: u8,
+    fill_rng: &mut dyn FnMut(&mut [u8]) -> bool,
+) -> Result<(), &'static str> {
+    use crate::wlan::eapol::{
+        self, KI_MIC, KI_PAIRWISE, KI_SECURE, KI_VERSION_2, MIC_AT, MIC_LEN,
+    };
+    use crate::wlan::frame::{ST_ASSOC_REQ, ST_AUTH, ST_DISASSOC};
+    use crate::wlan::llc::{ETHERTYPE_EAPOL, SNAP_LEN};
+    use crate::wlan::supp::Supplicant;
+
+    if !crypto::kat_passed() {
+        let mut bad = 0usize;
+        for k in crypto::KINDS {
+            if crypto::run_kind(k).is_err() {
+                bad += 1;
+            }
+        }
+        crypto::set_kat_result(bad == 0);
+        if bad != 0 {
+            crypto::wipe(pass);
+            return Err("Wi-Fi crypto KAT failed");
+        }
+    }
+    let mut pass_copy = [0u8; 64];
+    let plen = pass.len().min(64);
+    pass_copy[..plen].copy_from_slice(&pass[..plen]);
+    let Ok(pmk_ap) = crypto::pmk_from_typed(pass, ssid) else {
+        crypto::wipe(&mut pass_copy);
+        return Err("bad AP passphrase");
+    };
+    let Ok(pmk_sta) = crypto::pmk_from_typed(&mut pass_copy[..plen], ssid) else {
+        return Err("bad STA passphrase");
+    };
+    let mut gtk_raw = [0u8; 16];
+    if !fill_rng(&mut gtk_raw) {
+        return Err("AP RNG failed");
+    }
+    let gtk = crypto::Secret(gtk_raw);
+    crypto::wipe(&mut gtk_raw);
+
+    let bssid = [0x02, 0xAF, 0x50, 0x00, 0x00, 0x01];
+    let sta_mac = [0x02, 0xAA, 0x50, 0x00, 0x00, 0x99];
+    ap.start(bssid, ssid, ch, pmk_ap, gtk)?;
+
+    let mut beacon = [0u8; 256];
+    let blen = ap.beacon_frame(&mut beacon).ok_or("beacon build failed")?;
+    let mut ap_rsn = [0u8; 64];
+    let mut ap_rsn_len = 0usize;
+    let mut own_rsn_ie = [0u8; 64];
+    let mut own_rsn_len = 0usize;
+    if let Ok(bi) = crate::wlan::frame::parse_beacon(&beacon[..blen], ch) {
+        if bi.rsn_len > 0 {
+            let n = bi.rsn_len.min(64);
+            ap_rsn[..n].copy_from_slice(&bi.rsn[..n]);
+            ap_rsn_len = n;
+            own_rsn_ie[0] = 48;
+            own_rsn_ie[1] = n as u8;
+            let c = n.min(62);
+            own_rsn_ie[2..2 + c].copy_from_slice(&bi.rsn[..c]);
+            own_rsn_len = 2 + c;
+        }
+    }
+    if ap_rsn_len == 0 {
+        ap.stop();
+        return Err("beacon missing RSN");
+    }
+
+    let mut supp = Supplicant::new();
+    supp.start(&sta_mac, &bssid, &pmk_sta.0, &ap_rsn[..ap_rsn_len], &own_rsn_ie[..own_rsn_len], 100)
+        .map_err(|_| "supplicant start failed")?;
+
+    struct AirCap {
+        q: [[u8; 512]; 8],
+        len: [usize; 8],
+        n: usize,
+    }
+    let mut air = AirCap { q: [[0u8; 512]; 8], len: [0usize; 8], n: 0 };
+
+    let push_tods = |ap_ref: &mut crate::wlan::ap::ApHost,
+                     f: &[u8],
+                     rng_fn: &mut dyn FnMut(&mut [u8]) -> bool,
+                     out: &mut AirCap| {
+        out.n = 0;
+        let mut rcb = |nonce: &mut [u8; 32]| rng_fn(nonce);
+        ap_ref.on_rx(
+            f,
+            &mut rcb,
+            &mut |tx| {
+                if out.n < 8 && tx.len() <= 512 {
+                    out.q[out.n][..tx.len()].copy_from_slice(tx);
+                    out.len[out.n] = tx.len();
+                    out.n += 1;
+                }
+            },
+            &mut |_| {},
+        );
+    };
+
+    // Refuse non-open auth (SAE alg=3 -> status 13), then Open Auth + AssocReq -> AssocResp + M1.
+    let mut mgmt = [0u8; 64];
+    mgmt[0] = ST_AUTH << 4;
+    mgmt[4..10].copy_from_slice(&bssid);
+    mgmt[10..16].copy_from_slice(&sta_mac);
+    mgmt[16..22].copy_from_slice(&bssid);
+    mgmt[24..30].copy_from_slice(&[3, 0, 1, 0, 0, 0]);
+    push_tods(ap, &mgmt[..30], fill_rng, &mut air);
+    if air.n != 1 || air.len[0] < 30 || air.q[0][28] != 13 || air.q[0][29] != 0 {
+        ap.stop();
+        return Err("non-open ST_AUTH did not return status 13");
+    }
+
+    // Open Auth + AssocReq -> AssocResp + M1
+    mgmt[0] = ST_AUTH << 4;
+    mgmt[10..16].copy_from_slice(&sta_mac);
+    mgmt[24..30].copy_from_slice(&[0, 0, 1, 0, 0, 0]);
+    push_tods(ap, &mgmt[..30], fill_rng, &mut air);
+    if air.n != 1 || air.len[0] < 30 || air.q[0][28] != 0 {
+        ap.stop();
+        return Err("open ST_AUTH failed");
+    }
+
+    mgmt[0] = ST_ASSOC_REQ << 4;
+    mgmt[24..28].copy_from_slice(&[0x11, 0x04, 10, 0]);
+    push_tods(ap, &mgmt[..28], fill_rng, &mut air);
+    if air.n < 2 {
+        ap.stop();
+        return Err("missing M1 after assoc");
+    }
+
+    let mut tods = [0u8; 512];
+    let wrap_tods = |buf: &mut [u8], payload: &[u8]| -> usize {
+        buf[0] = 0x08;
+        buf[1] = 0x01; // ToDS
+        buf[4..10].copy_from_slice(&bssid);
+        buf[10..16].copy_from_slice(&sta_mac);
+        buf[16..22].copy_from_slice(&bssid);
+        buf[24..30].copy_from_slice(&SNAP);
+        buf[30..32].copy_from_slice(&ETHERTYPE_EAPOL.to_be_bytes());
+        buf[32..32 + payload.len()].copy_from_slice(payload);
+        32 + payload.len()
+    };
+
+    // Negative regression: forged zero-key KI_SECURE M4 right after M1 must be refused and leave STA !authorized.
+    let mut m1_eapol = [0u8; 256];
+    let m1_len = air.len[1] - (24 + SNAP_LEN);
+    m1_eapol[..m1_len].copy_from_slice(&air.q[1][24 + SNAP_LEN..air.len[1]]);
+    let m1_parsed = eapol::parse(&m1_eapol[..m1_len]).map_err(|_| "bad M1 from AP")?;
+    let mut forged_m4 = [0u8; 256];
+    let fm4_len = eapol::build(
+        2,
+        KI_VERSION_2 | KI_PAIRWISE | KI_MIC | KI_SECURE,
+        16,
+        m1_parsed.replay,
+        &[0u8; 32],
+        &[],
+        &mut forged_m4,
+    )
+    .map_err(|_| "forged M4 build failed")?;
+    let fm4_mic = crypto::hmac_sha1(&[0u8; 16], &[&forged_m4[..fm4_len]]);
+    forged_m4[MIC_AT..MIC_AT + MIC_LEN].copy_from_slice(&fm4_mic[..16]);
+    let nf = wrap_tods(&mut tods, &forged_m4[..fm4_len]);
+    let bad_before = ap.stats.bad_mic;
+    push_tods(ap, &tods[..nf], fill_rng, &mut air);
+    if ap.associated_count() != 0 || ap.has_authorized_sta(&sta_mac) || ap.stats.bad_mic == bad_before || air.n != 0 {
+        ap.stop();
+        return Err("forged zero-key KI_SECURE M4 was not refused");
+    }
+
+    // Feed M1 -> Supplicant -> M2 -> AP -> M3 -> Supplicant -> M4 -> AP
+    let mut e_out = [0u8; 512];
+    let o2 = supp.on_eapol(&m1_eapol[..m1_len], 110, fill_rng, &mut e_out);
+    let Some(m2_len) = o2.send else {
+        ap.stop();
+        return Err("supplicant did not emit M2");
+    };
+    let n2 = wrap_tods(&mut tods, &e_out[..m2_len]);
+    push_tods(ap, &tods[..n2], fill_rng, &mut air);
+    if air.n == 0 {
+        ap.stop();
+        return Err("AP did not emit M3");
+    }
+    let m3_len = air.len[0] - (24 + SNAP_LEN);
+    let mut m3_eapol = [0u8; 256];
+    m3_eapol[..m3_len].copy_from_slice(&air.q[0][24 + SNAP_LEN..air.len[0]]);
+    let o4 = supp.on_eapol(&m3_eapol[..m3_len], 120, fill_rng, &mut e_out);
+    let Some(m4_len) = o4.send else {
+        ap.stop();
+        return Err("supplicant did not emit M4");
+    };
+    let n4 = wrap_tods(&mut tods, &e_out[..m4_len]);
+    push_tods(ap, &tods[..n4], fill_rng, &mut air);
+    if ap.associated_count() != 1 || supp.state != crate::wlan::supp::State::Done {
+        ap.stop();
+        return Err("4-way handshake did not authorize");
+    }
+
+    let mut rng_cb = |nonce: &mut [u8; 32]| fill_rng(nonce);
+
+    // Unprotected data injection must drop
+    let mut plain_data = [0u8; 64];
+    plain_data[0] = 0x08;
+    plain_data[1] = 0x01;
+    plain_data[4..10].copy_from_slice(&bssid);
+    plain_data[10..16].copy_from_slice(&sta_mac);
+    plain_data[16..22].copy_from_slice(&[0xFF; 6]);
+    plain_data[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0, 0, 0, 0x08, 0x00]);
+    plain_data[32..36].copy_from_slice(b"evil");
+    ap.on_rx(&plain_data[..36], &mut rng_cb, &mut |_| {}, &mut |_| {});
+    if ap.stats.unprotected_drops == 0 {
+        ap.stop();
+        return Err("unprotected data was not dropped");
+    }
+
+    // Encrypted uplink frame + replay rejection + bad MIC rejection
+    let mut tk = [0u8; 16];
+    tk.copy_from_slice(supp.tk().ok_or("no STA TK")?);
+    let mut enc = [0u8; 256];
+    let enc_len = ccmp::encrypt(&tk, 0, 1, &plain_data[..36], &mut enc).map_err(|_| "CCMP encrypt failed")?;
+    let mut got_eth = false;
+    ap.on_rx(&enc[..enc_len], &mut rng_cb, &mut |_| {}, &mut |eth| {
+        if eth.len() >= 18 && &eth[14..18] == b"evil" {
+            got_eth = true;
+        }
+    });
+    if !got_eth {
+        crypto::wipe(&mut tk);
+        ap.stop();
+        return Err("AP failed to decrypt valid CCMP frame");
+    }
+    ap.on_rx(&enc[..enc_len], &mut rng_cb, &mut |_| {}, &mut |_| {});
+    enc[enc_len - 1] ^= 0xFF;
+    ap.on_rx(&enc[..enc_len], &mut rng_cb, &mut |_| {}, &mut |_| {});
+    crypto::wipe(&mut tk);
+    if ap.stats.replays == 0 || ap.stats.bad_mic == 0 {
+        ap.stop();
+        return Err("replay or bad MIC not dropped");
+    }
+
+    // Disassociate -> PTK wiped cleanly; 8 spoofed ASSOC_REQ flood -> eviction works; stop -> PMK/GTK wiped cleanly
+    mgmt[0] = ST_DISASSOC << 4;
+    mgmt[10..16].copy_from_slice(&sta_mac);
+    ap.on_rx(&mgmt[..26], &mut rng_cb, &mut |_| {}, &mut |_| {});
+    if ap.sta_holds_secrets() {
+        ap.stop();
+        return Err("STA PTK not wiped on disassoc");
+    }
+    for k in 0..crate::wlan::ap::MAX_AP_STAS {
+        let fake_mac = [0x02, 0xDE, 0xAD, 0x00, 0x00, k as u8];
+        mgmt[0] = ST_ASSOC_REQ << 4;
+        mgmt[10..16].copy_from_slice(&fake_mac);
+        mgmt[24..28].copy_from_slice(&[0x11, 0x04, 10, 0]);
+        push_tods(ap, &mgmt[..28], fill_rng, &mut air);
+    }
+    mgmt[0] = ST_ASSOC_REQ << 4;
+    mgmt[10..16].copy_from_slice(&sta_mac);
+    mgmt[24..28].copy_from_slice(&[0x11, 0x04, 10, 0]);
+    push_tods(ap, &mgmt[..28], fill_rng, &mut air);
+    if air.n < 2 || ap.associated_count() != 0 {
+        ap.stop();
+        return Err("spoofed ASSOC_REQ flood blocked legitimate STA eviction");
+    }
+    ap.stop();
+    supp.reset();
+    if ap.holds_secrets() || supp.holds_secrets() {
+        return Err("AP secrets not wiped on stop");
+    }
+    crate::kprintln!(
+        "[afrispot] wifi-sim AP wire test: PASS (ch={} wpa2-ccmp 4way=ok unprot={} badmic={} replay={} wipe=ok)",
+        ch, ap.stats.unprotected_drops, ap.stats.bad_mic, ap.stats.replays
+    );
+    Ok(())
 }

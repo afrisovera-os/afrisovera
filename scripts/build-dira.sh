@@ -20,7 +20,7 @@ OC="$(rustc +"$TC" --print sysroot)/lib/rustlib/$(rustc +"$TC" -vV | sed -n 's/^
 ROOT="$PWD"
 (
     cd userland/dira
-    RUSTFLAGS="-C link-arg=--apply-dynamic-relocs --remap-path-prefix=$ROOT=. --remap-path-prefix=$HOME=~" \
+    RUSTFLAGS="--cfg aes_force_soft --cfg polyval_force_soft --cfg poly1305_force_soft --cfg chacha20_force_soft --cfg curve25519_dalek_backend=\"serial\" -C link-arg=--apply-dynamic-relocs --remap-path-prefix=$ROOT=. --remap-path-prefix=$HOME=~" \
         cargo +"$TC" build --target x86_64-unknown-none -q
 )
 ELF=userland/dira/target/x86_64-unknown-none/debug/dira
@@ -28,7 +28,7 @@ ELF=userland/dira/target/x86_64-unknown-none/debug/dira
 BYTES="$(wc -c < "$OUT/dira-x86_64.bin" | tr -d ' ')"
 HASH="$(sha256sum "$OUT/dira-x86_64.bin" | cut -d' ' -f1)"
 # the source, as the files themselves (the build may run from an export without .git)
-SRC="$(cat userland/dira/Cargo.toml userland/dira/build.rs userland/dira/linker-x86_64.ld userland/dira/src/main.rs \
+SRC="$(cat userland/dira/Cargo.toml userland/dira/Cargo.lock userland/dira/build.rs userland/dira/linker-x86_64.ld userland/dira/src/main.rs userland/dira/src/heap.rs userland/dira/src/tls.rs \
     kernel/src/dira/url.rs kernel/src/dira/http.rs kernel/src/dira/html.rs | sha256sum | cut -d' ' -f1)"
 RUSTC="$(rustc +"$TC" -V)"
 {
@@ -45,4 +45,4 @@ RUSTC="$(rustc +"$TC" -V)"
     echo "pub const DIRA_TOOLCHAIN: &str = \"$RUSTC\";"
 } > "$OUT/dira_bin.rs"
 echo "dira: $BYTES bytes, sha256 $HASH, source $SRC, $RUSTC -> $OUT"
-[ "$BYTES" -le $((128 * 1024)) ] || { echo "dira: the program is past its 128 KiB code cap"; exit 1; }
+[ "$BYTES" -le $((1024 * 1024)) ] || { echo "dira: the program is past its 1024 KiB code cap"; exit 1; }

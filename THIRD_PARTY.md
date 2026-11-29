@@ -55,6 +55,14 @@ The licence column is the crates' published licence fields (checked against `car
 2026). No licence in this set is incompatible with
 Apache-2.0.
 
+On `x86_64-unknown-uefi` (the PC kernel saves no SIMD state), `.cargo/config.toml` builds the mesh primitives in
+software-only mode with `--cfg poly1305_force_soft`, `--cfg chacha20_force_soft`, and
+`--cfg curve25519_dalek_backend="serial"`, and `mesh-hpke/Cargo.toml` enables `sha2` `force-soft` under
+`[target.'cfg(target_os = "uefi")'.dependencies]`. `mesh-noise` and `mesh-hpke` refuse to compile for UEFI without
+those cfgs, `scripts/mesh-crypto-test.sh` enforces kernel confinement to `kernel/src/mesh/`, and
+`scripts/pc-nosimd-check.sh` disassembles `mansa-pc.efi` and the mesh `.rlib` files to confirm zero SIMD and zero
+`cpuid`.
+
 ### Wi-Fi primitives (ADR 0007 row "Wi-Fi primitives", architect's verdict 14 Nov 2026)
 
 The PC kernel's Wi-Fi (WPA2-Personal) takes its primitives from these crates, through our path crate
@@ -99,11 +107,80 @@ The host-only crates (never in the kernel image; they build the test programs) a
 | `ryu` 1.0.23 | Apache-2.0 OR BSL-1.0 |
 | `memchr` 2.8.3 | Unlicense OR MIT |
 | `wasi` 0.11.1 (+wasi-snapshot-preview1) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `cc` 1.11.1, `find-msvc-tools` 0.1.15, `once_cell` 1.21.4, `shlex` 2.0.1 (build helpers pinned by `userland/dira`, `afri-httpd`, and `afri-mail`) | Apache-2.0 OR MIT |
 | `sha2` 0.10.8 and `syn` 3.0.10, beside the root lock's 0.10.9 and 2.0.119 (a test crate's lock resolves another version) | Apache-2.0 OR MIT |
 
 Every crate directory carries a licence file. The project's CI runs `cargo audit` over the locks and checks
 `vendor/` equals a fresh `cargo vendor` of them whenever a lock, a manifest or `vendor/` changes, and the public
 copy is published only from a commit that check has passed.
+
+## Dira M2 (HTTPS) crates (the owner's yes 22 Nov 2026; ADR 0007 amendment; only in Dira's ring-3 program)
+
+Downloaded in the cloud, each `.crate` checked against the size and sha256 the owner approved before it was
+unpacked into vendor/. Pulled in by `userland/dira/Cargo.lock`; none of them is in the kernel image.
+
+| Crate | Version | Licence | Use |
+|---|---|---|---|
+| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | TLS 1.3 client (custom provider, no tls12, no std) |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | certificate and key types |
+| `rustls-webpki` | 0.103.17 | ISC | certificate path checking |
+| `untrusted` | 0.9.0 | ISC | rustls-webpki's input reader |
+| `webpki-roots` | 1.0.12 | CDLA-Permissive-2.0 | Mozilla's CCADB root list (data); notice in the release notes |
+| `p256` | 0.13.2 | Apache-2.0 OR MIT | ECDSA P-256 signature checks |
+| `p384` | 0.13.1 | Apache-2.0 OR MIT | ECDSA P-384 signature checks (Let's Encrypt E5/E6, ISRG Root X2) |
+| `ecdsa` | 0.16.9 | Apache-2.0 OR MIT | ECDSA verification |
+| `rsa` | 0.9.10 | MIT OR Apache-2.0 | RSA PKCS#1 v1.5 and PSS verification ONLY (RUSTSEC-2023-0071 does not apply: no private key) |
+| `elliptic-curve` | 0.13.8 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `primeorder` | 0.13.6 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `rfc6979` | 0.4.0 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `der` | 0.7.10 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `sec1` | 0.7.3 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `group` | 0.13.0 | MIT/Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `ff` | 0.13.1 | MIT/Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `base16ct` | 0.2.0 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `crypto-bigint` | 0.5.5 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `spki` | 0.7.3 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `pkcs8` | 0.10.2 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `pkcs1` | 0.7.5 | Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `num-bigint-dig` | 0.8.6 | MIT/Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `num-integer` | 0.1.47 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `num-iter` | 0.1.46 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `libm` | 0.2.16 | MIT | a dependency of the above (signature maths, DER, big integers) |
+| `smallvec` | 1.16.6 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `spin` | 0.9.9 | MIT | a dependency of the above (signature maths, DER, big integers) |
+| `rand` | 0.8.8 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `rand_chacha` | 0.3.1 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `ppv-lite86` | 0.2.21 | MIT OR Apache-2.0 | a dependency of the above (signature maths, DER, big integers) |
+| `zerocopy` | 0.8.64 | BSD-2-Clause OR Apache-2.0 OR MIT | a dependency of the above (signature maths, DER, big integers) |
+| `zerocopy-derive` | 0.8.64 | BSD-2-Clause OR Apache-2.0 OR MIT | derive macros for `zerocopy` (build-time only) |
+| `const-oid` | 0.9.6 | Apache-2.0 OR MIT | OID constants for `der`/`spki`/`pkcs8` |
+| `base64ct` | 1.8.3 | Apache-2.0 OR MIT | constant-time base64 dependency of `spki` |
+| `autocfg` | 1.5.1 | Apache-2.0 OR MIT | build-script probe crate |
+| `ring` | 0.17.14 | ISC AND OpenSSL | optional `rustls` dependency kept in `vendor/` for `cargo vendor --locked` offline parity (never compiled into Dira) |
+| `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | transitive optional lockfile dependency for `ring`/`rand` (never compiled) |
+| `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_i686_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_i686_msvc` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_x86_64_gnu` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_x86_64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+| `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 | transitive optional lockfile dependency (never compiled) |
+
+## AfriHost SC-8b (TLS 1.3 server) crates (ADR 0007 amendment; only in ring-3 `userland/afri-httpd`)
+
+Reuses solely crates already vendored above (`0` new crates in `vendor/`): `rustls` =0.23.46, `rustls-pki-types` =1.16.0, `aes-gcm` =0.10.3, `chacha20poly1305` =0.10.1, `hmac` =0.12.1, `sha2` =0.10.9, `x25519-dalek` =2.0.1, `ed25519-dalek` =2.1.1, `p256` =0.13.2, `aead` =0.5.2, `rand_core` =0.6.4, and `zeroize` =1.9.1. `rsa` is omitted completely so `RUSTSEC-2023-0071` is unreachable; server signing uses `Ed25519` and `ECDSA P-256` only. None of these crates is in the kernel image.
+
+## AfriRelay SC-12a (AFR-0012 Noise KK tunnel) crates (ADR 0007 amendment; only in ring-3 `userland/afri-relay`)
+
+Extends `mesh-noise` and `mesh-crypto` (plus `zeroize` =1.9.1) to ring-3 `userland/afri-relay` (`0` new crates in `vendor/`, sharing exact `x25519-dalek` =2.0.1, `chacha20poly1305` =0.10.1, and `zeroize` =1.9.1 pins). Entropy comes strictly from `SYS_RANDOM_FILL` (`77`, fail-closed), ephemeral and transport keys are zeroed on close, and `scripts/mesh-crypto-test.sh` enforces confinement alongside `kernel/src/mesh/`.
+
+## AfriMail SC-8c (SMTP/SMTPS/IMAPS TLS 1.3 + Ed25519 DKIM) crates (ADR 0007 amendment; only in ring-3 `userland/afri-mail`)
+
+Reuses solely crates already vendored above (`0` new crates in `vendor/`): `rustls` =0.23.46, `rustls-pki-types` =1.16.0, `aes-gcm` =0.10.3, `chacha20poly1305` =0.10.1, `hmac` =0.12.1, `sha2` =0.10.9, `x25519-dalek` =2.0.1, `ed25519-dalek` =2.1.1, `p256` =0.13.2, `aead` =0.5.2, `rand_core` =0.6.4, and `zeroize` =1.9.1. `rsa` is omitted completely so `RUSTSEC-2023-0071` is unreachable; server TLS 1.3 signing uses `Ed25519` and `ECDSA P-256` only, and DKIM exclusively uses RFC 8463 `ed25519-sha256` (`VerifyingKey::verify_strict`). Raw crypto crate imports are confined to `userland/afri-mail/src/tls_srv.rs`, `userland/afri-mail/src/dkim.rs`, and `userland/afri-mail/src/auth.rs`, keeping `userland/afri-mail-proto` completely crate-free. None of these crates is in the kernel image.
 
 ## Device firmware
 
@@ -160,9 +237,10 @@ Technology Research Group at the University of Helsinki (OPUS-MT, EAMT 2020), mo
 | File | What it is | Source, pinned | Licence |
 |---|---|---|---|
 | `kernel/src/afriui/shape_data.rs` (BIDI, JOIN, MIRROR, BRACKET) | Bidi classes, Arabic joining types, mirrored characters and paired brackets, as range tables made by `tools/face/shape_src.py` | Unicode Character Database 16.0.0: `extracted/DerivedBidiClass.txt`, `extracted/DerivedJoiningType.txt`, `BidiMirroring.txt`, `BidiBrackets.txt`, each pinned by sha256 in the tool | Unicode License v3 (allowed, ADR 0007 point 5) |
+| `kernel/src/afriui/cluster_data.rs` (PROPS) | Extended grapheme cluster, Indic conjunct break, emoji and East Asian width range tables for `cell_put_text` (call 69), made by `tools/face/cluster_src.py` | Unicode Character Database 16.0.0: `auxiliary/GraphemeBreakProperty.txt`, `DerivedCoreProperties.txt`, `emoji/emoji-data.txt`, `EastAsianWidth.txt`, each pinned by sha256 in `tools/face/cluster_src.py` | Unicode License v3 (allowed, ADR 0007 point 5) |
 | `kernel/src/afriui/locale_data.rs`, `tools/lang/locale_expected.txt` | Locale data (made by `tools/lang/cldr_src.py`, read by `kernel/src/afriui/locale.rs`): each desk language's cardinal plural rules compiled to integer tests, CLDR's @integer samples, grouping and decimal signs, minimum grouping digits, the size of the groups before the last three (Indian grouping for Hindi, Marathi and Nepali), the default numbering system's digits (Devanagari for Marathi and Nepali), the likely region's hour cycle and the abbreviated am and pm, made by `tools/lang/cldr_src.py` (in the cloud); the expected file is what `desk locale probe` must print | Unicode CLDR 47.0.0 from the `unicode-org/cldr-json` tag `47.0.0`: `cldr-core/supplemental/plurals.json`, `timeData.json`, `likelySubtags.json`, `numberingSystems.json`, and per language `cldr-numbers-full/main/<l>/numbers.json` and `cldr-dates-full/main/<l>/ca-gregorian.json`, each pinned by sha256 in the tool. Twi uses CLDR's `ak` (Akan). U+202F is written as U+00A0 until the desk's font has it | Unicode License v3 (allowed, ADR 0007 point 5) |
 
-`BidiCharacterTest.txt` (same release) is fetched by the cloud job for fuzz-host's conformance test and is not in the
+`BidiCharacterTest.txt` and `auxiliary/GraphemeBreakTest.txt` (same release; the second is also pinned by sha256 in `tools/face/cluster_src.py`) are fetched by the cloud job for fuzz-host's conformance tests and are not in the
 tree. HarfBuzz (MIT, through uharfbuzz 0.57.0, Apache-2.0) and fontTools 4.67.0 (MIT) are tools run in the cloud
 only: the first is the test oracle (`tools/face/shape_expected.txt`), the second reads and subsets the font. Neither
 is shipped or vendored.

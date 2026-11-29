@@ -1,0 +1,13 @@
+# afri-dhcp-proto: allocation-free, #![forbid(unsafe_code)] RFC 2131/2132 DHCPv4 + RFC 4861 ICMPv6 RA
+# parser, lease engine, and packet builder for ring-3 userland/afri-dhcpd (AfriSpot SC-11b, AFR-0001 7.9).
+# Standalone [workspace] with zero crates.io dependencies.
+[package]
+name = "afri-dhcp-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Strict #![no_std] #![forbid(unsafe_code)] DHCPv4 and ICMPv6 RA codec and VLAN lease engine."
+
+[dependencies]
+
+[workspace]

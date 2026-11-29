@@ -16,6 +16,12 @@ license = "Apache-2.0"
 description = "AFR-0011 VFS v1: a copy-on-write file system with checksummed blocks (host-tested; no_std for the kernel)."
 publish = false
 
+# `harness`: the RAM disk and the fuzz entry points (tests, fuzz-host). On by default for the tests and the fuzz
+# targets; the kernel takes the crate with `default-features = false` so it never carries them (architect, V1 verdict).
+[features]
+default = ["harness"]
+harness = []
+
 [dependencies]
 
 # Overflow checks on in every profile, as in the kernel's debug image: an overflow is a finding, not a wrap.

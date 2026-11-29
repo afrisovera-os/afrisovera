@@ -467,7 +467,8 @@ print("harness: the mouse moved on the trial", f.readline().decode().strip())
               sleep 0.1
           done
           sleep 4
-          kill -9 "$q" 2> /dev/null && echo "harness: QEMU killed 4 s after \"$cutline\" (boot $n)" >> "$W/cut.txt" ) &
+          # lint-qemu-kill: ok: a deliberate power cut; $q is the real qemu-system-x86_64 (started directly, no wrapper)
+          kill -9 "$q" 2> /dev/null && echo "harness: QEMU killed 4 s after \"$cutline\" (boot $n)" >> "$W/cut.txt" ) &  # lint-qemu-kill: ok
     fi
     AFRISH_BOOT_GRACE="${AFRISH_BOOT_GRACE:-10}" "$PY" scripts/shell-demo.py "$sp" "$((sp+1))" "$W/shot.png" "${C[@]}" > "$log" 2>&1
     sleep 1

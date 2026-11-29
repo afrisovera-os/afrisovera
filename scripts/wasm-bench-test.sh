@@ -5,8 +5,15 @@
 # themselves are evidence for the plan, not a pass mark: QEMU timing moves with the cloud machine's load.
 set -uo pipefail
 
-BIN="target/aarch64-unknown-none/debug/mansa-kernel"
-cargo build -p mansa-kernel
+# The Ngoma and Hesabu apps are in bench images only (cargo feature bench-apps), built into target/bench-apps so no
+# other suite's build changes; on the PC through the shim, the bench-apps PC kernel.
+export CARGO_TARGET_DIR="$PWD/target/bench-apps"
+BIN="$CARGO_TARGET_DIR/aarch64-unknown-none/debug/mansa-kernel"
+cargo build -p mansa-kernel --features bench-apps 2>&1 | tail -1
+if [ -n "${PC_EFI:-}" ]; then
+    cargo build -p mansa-kernel --bin mansa-pc --features pc,bench-apps --target x86_64-unknown-uefi 2>&1 | tail -1
+    export PC_EFI="$CARGO_TARGET_DIR/x86_64-unknown-uefi/debug/mansa-pc.efi"
+fi
 
 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 256M \
     -global virtio-mmio.force-legacy=false -device ramfb -display none \

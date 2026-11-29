@@ -25,7 +25,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 T="${TMPDIR:-/tmp}"
 
-CHECKS='entry: EFER\.SCE true, CR4\.FSGSBASE off true, LSTAR at syscall_entry true, SFMASK clears IF TF DF AC true|IST: stacks set for NMI, #DB, #MC true, boot core.s gates on IST 2, 3, 4 true, core 1.s gates on none true|bundle names: an entry named daraja/trace found true, the same bytes as a file.s data found false, a cut archive found false|call: nr 0x1234 with arguments 0x11 to 0x66 from rdi rsi rdx r10 r8 r9 reached the hook|int 0x80 from a foreign process refused|syscall with TF set: call 0 arrived, the kernel was not stepped|FS/GS per process: A read 0xa1/0xb2, B read 0xb2/0xa1 \(want 0xa1/0xb2 and 0xb2/0xa1\), the native one faulted on fs:\[0\]|back in the kernel: FS base 0x0, GS base 0x0|a native program.s syscall ended it as an invalid opcode|wrfsbase in a foreign process: an invalid opcode|refused: a foreign process with a handle true, with a grant true, personality 2 true, personality 3 true|step 2: the pair spawned \(a foreign process and its bridge with FPROC, CHAN, the bundle\)|step 2: fp0.s three calls went through its bridge \(3 calls, the last 0x30 with 0x21; want 3, 0x30, 0x21\)|step 2: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|L1\.1: a map where a range with the same rights ends grew it|L1\.1: unmapping the middle page split the range in two \(Ok\(0\), ranges 2, both halves mapped true|L1\.1: P protected to R on its first page \(a split true\), then whole \(Ok\(0\) Ok\(0\)\)|L1\.1: after the start RW to RX Err\(-1\), R to RX Err\(-1\), WRITE asked Err\(-5\)|L1\.1: none gave the frame back \(frames [0-9]+ then [0-9]+\), R after none Err\(-1\), unmap Ok\(0\)|L1\.1: a full table \(128 ranges\) refused both splits \(Err\(-6\) Err\(-6\)\), nothing changed|L1\.1: the program.s write to the page sealed R faulted \(vector 14 at 0x[0-9a-f]+; want 14 at 0x[0-9a-f]+\)|L1\.1: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|frames in use before [0-9]+ and after [0-9]+'
+CHECKS='entry: EFER\.SCE true, CR4\.FSGSBASE off true, LSTAR at syscall_entry true, SFMASK clears IF TF DF AC true|IST: stacks set for NMI, #DB, #MC true, boot core.s gates on IST 2, 3, 4 true, core 1.s gates on none true|bundle names: an entry named daraja/trace found true, the same bytes as a file.s data found false, a cut archive found false|call: nr 0x1234 with arguments 0x11 to 0x66 from rdi rsi rdx r10 r8 r9 reached the hook|int 0x80 from a foreign process refused|syscall with TF set: call 0 arrived, the kernel was not stepped|FS/GS per process: A read 0xa1/0xb2, B read 0xb2/0xa1 \(want 0xa1/0xb2 and 0xb2/0xa1\), the native one faulted on fs:\[0\]|back in the kernel: FS base 0x0, GS base 0x0|a native program.s syscall ended it as an invalid opcode|wrfsbase in a foreign process: an invalid opcode|refused: a foreign process with a handle true, with a grant true, personality 3 true, personality 4 true|step 2: the pair spawned \(a foreign process and its bridge with FPROC, CHAN, the bundle\)|step 2: fp0.s three calls went through its bridge \(3 calls, the last 0x30 with 0x21; want 3, 0x30, 0x21\)|step 2: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|L1\.1: a map where a range with the same rights ends grew it|L1\.1: unmapping the middle page split the range in two \(Ok\(0\), ranges 2, both halves mapped true|L1\.1: P protected to R on its first page \(a split true\), then whole \(Ok\(0\) Ok\(0\)\)|L1\.1: after the start RW to RX Err\(-1\), R to RX Err\(-1\), WRITE asked Err\(-5\)|L1\.1: none gave the frame back \(frames [0-9]+ then [0-9]+\), R after none Err\(-1\), unmap Ok\(0\)|L1\.1: a full table \(128 ranges\) refused both splits \(Err\(-6\) Err\(-6\)\), nothing changed|L1\.1: the program.s write to the page sealed R faulted \(vector 14 at 0x[0-9a-f]+; want 14 at 0x[0-9a-f]+\)|L1\.1: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|W0: personality 2 spawned, GS base 0xc0de57ab, EXITED personality 2, frames [0-9]+ before and [0-9]+ after|frames in use before [0-9]+ and after [0-9]+'
 
 grade() { # grade <serial log>
     local fail=0 S c
@@ -46,7 +46,7 @@ grade() { # grade <serial log>
     if [ -n "$fr" ]; then set -- $fr; [ "$1" = "$2" ] || _f "frames before $1, after $2"; fi
     fr="$(printf '%s\n' "$S" | sed -nE 's/^  PASS L1\.1: frames in use ([0-9]+) before and ([0-9]+) after.*$/\1 \2/p' | tail -1)"
     if [ -n "$fr" ]; then set -- $fr; [ "$1" = "$2" ] || _f "L1.1: frames before $1, after $2"; fi
-    has '^daraja selftest: 23 of 23 PASS$' || _f "no '23 of 23 PASS' summary"
+    has '^daraja selftest: 24 of 24 PASS$' || _f "no '24 of 24 PASS' summary"
     has '^\[daraja\] P[0-9] personality 1 call 0x1234 \(0x11, 0x22, 0x33, 0x44, 0x55, 0x66\); no bridge yet' ||
         _f "no hook line for call 0x1234 with the six arguments in order"
     has '^\[daraja\] P[0-9] int 0x80 refused \(rax 0x1\)' || _f "no refusal line for the foreign int 0x80"
@@ -54,8 +54,8 @@ grade() { # grade <serial log>
     has '^\[P[0-9]\] fault: vector 6 at RIP 0x10000000000 ' || _f "the native syscall did not end as an invalid opcode at USER_BASE"
     has '^  FAIL ' && _f "a FAIL line: $(grep -m1 -aE '^  FAIL ' <<< "$S")"
     has '^\[pc\] (EXCEPTION|PANIC|STACK OVERFLOW)|syscall_entry ran on core 1|panicked' && _f "the kernel stopped: $(grep -m1 -aE '^\[pc\] (EXCEPTION|PANIC|STACK OVERFLOW)|syscall_entry ran on core 1|panicked' <<< "$S")"
-    # step 2: bridge0's results, in order (kernel/src/pc/foreign.rs BRIDGE0_EXPECT)
-    local want="0x0 0xfffffffffffffffb 0xfffffffffffffffb any 0x0 0xfffffffffffffffc 0xfffffffffffffffb 0xfffffffffffffffb 0x0 0x8 0xfffffffffffffffc 0x0 0x0 0xffffffffffffffff 0x10 0xfffffffffffffffb 0x20 0x30 0x3 0x4 0xfffffffffffffffd"
+    # step 2 + W0: bridge0's 21 results, then win2's 5 results (0x2, 0xc0de57ab, 0x3, 0x2, 0x9)
+    local want="0x0 0xfffffffffffffffb 0xfffffffffffffffb any 0x0 0xfffffffffffffffc 0xfffffffffffffffb 0xfffffffffffffffb 0x0 0x8 0xfffffffffffffffc 0x0 0x0 0xffffffffffffffff 0x10 0xfffffffffffffffb 0x20 0x30 0x3 0x4 0xfffffffffffffffd 0x2 0xc0de57ab 0x3 0x2 0x9"
     local got
     # only after the selftest starts: the boot's own IPC tests print [P..] values too
     got="$(sed -n '/^daraja selftest: the foreign-process hook/,$p' <<< "$S" | sed -nE 's/^\[P[0-9]\] (0x[0-9a-f]+)$/\1/p' | tr '\n' ' ')"
@@ -75,7 +75,7 @@ grade() { # grade <serial log>
     has '^\[daraja\] bench: 10000 calls: native-null [0-9]+ us, native-ipc [0-9]+ us, forwarded [0-9]+ us$' || _f "no well-formed '[daraja] bench: 10000 calls: ...' line"
     has '^\[pc\] MANSA-PC BOOT OK$' || _f "no 'MANSA-PC BOOT OK' line"
     if [ $fail -eq 0 ]; then
-        echo "  graded: 23 of 23; $(grep -m1 -aoE 'syscall with TF set: .*$' <<< "$S")"
+        echo "  graded: 24 of 24; $(grep -m1 -aoE 'syscall with TF set: .*$' <<< "$S")"
         echo "  graded: $(grep -m1 -aoE 'FS/GS per process: .*$' <<< "$S")"
     fi
     return $fail
@@ -130,9 +130,9 @@ daraja selftest: the foreign-process hook (AFR-0001 7.7, stage 0 step 1; nothing
   PASS wrfsbase in a foreign process: an invalid opcode (CR4.FSGSBASE off)
 [daraja] NOT spawned: a foreign process holds no handles (AFR-0001 7.7), 1 asked
 [daraja] NOT spawned: a foreign process holds no handles (AFR-0001 7.7), 1 asked
-[daraja] NOT spawned: personality 2 is reserved or unknown (AFR-0001 7.7)
 [daraja] NOT spawned: personality 3 is reserved or unknown (AFR-0001 7.7)
-  PASS refused: a foreign process with a handle true, with a grant true, personality 2 true, personality 3 true
+[daraja] NOT spawned: personality 4 is reserved or unknown (AFR-0001 7.7)
+  PASS refused: a foreign process with a handle true, with a grant true, personality 3 true, personality 4 true
 [daraja] P1 personality 1 with its bridge P0
 [P0] 0x0
 [P0] 0xfffffffffffffffb
@@ -172,8 +172,18 @@ daraja selftest: the foreign-process hook (AFR-0001 7.7, stage 0 step 1; nothing
   PASS L1.1: a full table (128 ranges) refused both splits (Err(-6) Err(-6)), nothing changed
   PASS L1.1: the program'"'"'s write to the page sealed R faulted (vector 14 at 0x10000430000; want 14 at 0x10000430000)
   PASS L1.1: frames in use 812 before and 812 after, reserved pages 0 before and 0 after
+[daraja] P1 personality 2 with its bridge P0
+[P0] 0x2
+[P0] 0xc0de57ab
+[daraja] P1 ended by its bridge, code 9
+[daraja] P1 memory given back (3 pages) while its bridge runs
+[P0] 0x3
+[P0] 0x2
+[P0] 0x9
+[P0] exit 0
+  PASS W0: personality 2 spawned, GS base 0xc0de57ab, EXITED personality 2, frames 812 before and 812 after
   PASS frames in use before 812 and after 812
-daraja selftest: 23 of 23 PASS
+daraja selftest: 24 of 24 PASS
 afrisovera> daraja bench
 [daraja] bench: 10000 calls: native-null 9000 us, native-ipc 41000 us, forwarded 88000 us
 afrisovera> '
@@ -182,7 +192,7 @@ selftest() {
     local D pass=0 bad=0
     D="$(mktemp -d "$T/pc-daraja-selftest.XXXXXX")" || return 1
     printf '%s' "$GOOD" > "$D/good"
-    printf '%s' "$GOOD" | sed 's/23 of 23 PASS/22 of 23 PASS/' > "$D/count"
+    printf '%s' "$GOOD" | sed 's/24 of 24 PASS/23 of 24 PASS/' > "$D/count"
     printf '%s' "$GOOD" | sed 's/(0x11, 0x22, 0x33, 0x44, 0x55, 0x66)/(0x11, 0x22, 0x33, 0xbad, 0x55, 0x66)/' > "$D/rcx"
     printf '%s' "$GOOD" | sed 's/^\[daraja\] P0 int 0x80 refused.*$/[P0] 0x5a5a/' > "$D/int80"
     printf '%s' "$GOOD" | sed 's/  PASS FS\/GS per process: A read 0xa1\/0xb2/  FAIL FS\/GS per process: A read 0xb2\/0xb2/' > "$D/tls"
@@ -194,9 +204,11 @@ selftest() {
     printf '%s' "$GOOD" | grep -v 'memory given back' > "$D/noreap"
     printf '%s' "$GOOD" | sed 's/^  PASS L1.1: the program.s write to the page sealed R faulted (vector 14/  FAIL L1.1: the program'"'"'s write to the page sealed R faulted (vector 0/' > "$D/staletlb"
     printf '%s' "$GOOD" | sed 's/the same bytes as a file.s data found false/the same bytes as a file'"'"'s data found true/' > "$D/bundlename"
+    printf '%s' "$GOOD" | sed 's/^\[P0\] 0xc0de57ab$/[P0] 0x0/' > "$D/win2gs"
+    printf '%s' "$GOOD" | sed '/^\[P0\] 0x3$/{n;s/^\[P0\] 0x2$/[P0] 0x1/}' > "$D/win2exited"
     echo "  --- grader selftest (no QEMU) ---"
     if grade "$D/good" > /dev/null; then pass=$((pass + 1)); else echo "  FAIL selftest: the good log was refused"; grade "$D/good"; bad=$((bad + 1)); fi
-    for f in count rcx int80 tls frames native stepped sealwrite winmap noreap staletlb bundlename; do
+    for f in count rcx int80 tls frames native stepped sealwrite winmap noreap staletlb bundlename win2gs win2exited; do
         if grade "$D/$f" > /dev/null; then echo "  FAIL selftest: the '$f' log was accepted"; bad=$((bad + 1)); else pass=$((pass + 1)); fi
     done
     rm -rf "$D"

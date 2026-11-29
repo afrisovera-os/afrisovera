@@ -95,10 +95,15 @@ fn fill_from(buf: &mut [u8], draw: fn() -> Option<u64>) -> usize {
 struct Pc;
 
 impl Platform for Pc {
-    /// The TPM last (F3 step 3): drawn only when RDSEED and RDRAND are absent or have failed.
-    const STRONG: &'static [&'static str] = &["rdseed", "rdrand", "tpm"];
-    /// 4 bits per byte for all three (F3 step 2a's claim; ADR 0008 1a: the TPM's output passed its own DRBG).
-    const H64: &'static [u32] = &[crate::drbg::H64_DEFAULT, crate::drbg::H64_DEFAULT, crate::drbg::H64_DEFAULT];
+    /// The TPM and virtio-rng last (F3 step 3, SC-1): drawn only when RDSEED and RDRAND are absent or have failed.
+    const STRONG: &'static [&'static str] = &["rdseed", "rdrand", "tpm", "virtio-rng"];
+    /// 4 bits per byte for all four (F3 step 2a's claim; ADR 0008 1a; SC-1 virtio-rng fallback).
+    const H64: &'static [u32] = &[
+        crate::drbg::H64_DEFAULT,
+        crate::drbg::H64_DEFAULT,
+        crate::drbg::H64_DEFAULT,
+        crate::drbg::H64_DEFAULT,
+    ];
     const ARCH: &'static [u8] = b"x86_64";
 
     fn strong(idx: usize, buf: &mut [u8]) -> usize {
@@ -106,6 +111,7 @@ impl Platform for Pc {
             0 => fill_from(buf, rdseed64),
             1 => fill_from(buf, rdrand64),
             2 => crate::tpm::fill(buf),
+            3 => crate::virtio::virtio_entropy(buf),
             _ => 0,
         }
     }
@@ -244,18 +250,27 @@ pub fn cmd_sources() {
         ),
     }
     crate::tpm::sources_line();
-    // F3 step 3: the TPM is counted now, so this line names what is counted on this PC (pc-rngsources grades it).
+    // F3 step 3: the TPM is counted now, and SC-1 adds virtio-rng when attached; pc-rngsources and pc-tpm grade
+    // the exact string without virtio-rng when no virtio-rng device is present.
     let cpu = has_rdseed() || has_rdrand();
     let tpm = crate::tpm::counted();
-    crate::kprintln!(
-        "rng sources: counted now: {}; jitter is not counted yet (ADR 0008 step 2b)",
-        match (cpu, tpm) {
-            (true, true) => "rdseed/rdrand, tpm",
-            (true, false) => "rdseed/rdrand",
-            (false, true) => "tpm",
-            (false, false) => "none, so fill_secret refuses on this PC",
+    let vrng = crate::virtio::rng_present();
+    if !cpu && !tpm && !vrng {
+        crate::kprintln!("rng sources: counted now: none, so fill_secret refuses on this PC; jitter is not counted yet (ADR 0008 step 2b)");
+    } else {
+        crate::kprint!("rng sources: counted now: ");
+        let mut first = true;
+        for (on, name) in [(cpu, "rdseed/rdrand"), (tpm, "tpm"), (vrng, "virtio-rng")] {
+            if on {
+                if !first {
+                    crate::kprint!(", ");
+                }
+                crate::kprint!("{}", name);
+                first = false;
+            }
         }
-    );
+        crate::kprintln!("; jitter is not counted yet (ADR 0008 step 2b)");
+    }
 }
 
 /// `rng secret <n>` (PC, F3 step 3): one fail-closed draw of n bytes (1 to 64) that prints only ok or refused and

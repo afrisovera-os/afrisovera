@@ -178,9 +178,9 @@ fn bytes(p: &Prog) -> &'static [u8] {
     // SAFETY: each pair of labels brackets one program's machine code in .text.
     unsafe {
         let (a, b) = match p {
-            Prog::Hello => (&user_prog_hello as *const u8, &user_prog_hello_end as *const u8),
-            Prog::Snoop => (&user_prog_snoop as *const u8, &user_prog_snoop_end as *const u8),
-            Prog::Cli => (&user_prog_cli as *const u8, &user_prog_cli_end as *const u8),
+            Prog::Hello => (&user_prog_hello as *const u8, &user_prog_hello_end as *const u8), // c2: a code label's own address
+            Prog::Snoop => (&user_prog_snoop as *const u8, &user_prog_snoop_end as *const u8), // c2: a code label's own address
+            Prog::Cli => (&user_prog_cli as *const u8, &user_prog_cli_end as *const u8), // c2: a code label's own address
         };
         core::slice::from_raw_parts(a, b as usize - a as usize)
     }
@@ -204,8 +204,8 @@ pub fn run(p: Prog, arg: u64) -> u64 {
     let dst = CODE_FRAME.load(Ordering::Relaxed);
     // SAFETY: the code frame is the kernel's (1:1 mapped) and ring 3 is not running.
     unsafe {
-        core::ptr::write_bytes(dst as *mut u8, 0xCC, 4096); // int3 filler: a stray jump traps
-        core::ptr::copy_nonoverlapping(code.as_ptr(), dst as *mut u8, code.len());
+        core::ptr::write_bytes(crate::mem::virt_of(dst as u64), 0xCC, 4096); // int3 filler: a stray jump traps
+        core::ptr::copy_nonoverlapping(code.as_ptr(), crate::mem::virt_of(dst as u64), code.len());
         user_enter(CODE_VA, STACK_VA + 4096, arg)
     }
 }

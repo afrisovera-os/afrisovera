@@ -29,8 +29,8 @@ output of each read-only probe, each under `== <command> ==`: date, fwinfo, scre
 acpiinfo, mem, uptime, ifconfig, devices (the Asili list), lsvirtio, lsusb, lsps2, lsnvme, lsahci,
 lside, lse1000, lsrtl, lssd, lshda, wifi, hwscan, usbaddr and camera (the list only; `camera on` is refused
 while a report is being collected). Then the console lines that look like trouble (PANIC,
-EXCEPTION, FAIL, stuck, timed out ...), the boot log (the first 16 KiB printed since power-on), the
-latest 16 KiB of console, and an end line that counts the bytes before it, so a lost or doubled
+EXCEPTION, FAIL, stuck, timed out ...), the boot log (what was printed from power-on until the shell
+started, at most 16 KiB; nothing typed at the shell is ever in it), the latest 16 KiB of console after it, and an end line that counts the bytes before it, so a lost or doubled
 byte is visible on arrival.
 
 A kernel panic halts the PC, so it cannot be sent afterwards; the report says to photograph it.

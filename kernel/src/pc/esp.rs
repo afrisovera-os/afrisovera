@@ -61,6 +61,20 @@ impl Sect for Stick {
     }
 }
 
+/// A removable SD card in the SDHCI or RTSX reader (shell context only, read only).
+#[derive(Clone, Copy)]
+struct SdCard;
+
+impl Sect for SdCard {
+    fn read(&self, n: u64, out: &mut [u8; 512]) -> bool {
+        if crate::sdhci::present() && !crate::sdhci::internal() {
+            crate::sdhci::read_sector(n, out)
+        } else {
+            crate::rtsx::read_sector(n, out)
+        }
+    }
+}
+
 /// Something the FAT writer may write: an internal disk (bootcopy, on the owner's code) or the USB stick
 /// AfriSovera started from (`report save`, report home 13 Nov 2026). `settle` puts what was written on the medium.
 pub(crate) trait SectW: Sect {
@@ -105,20 +119,108 @@ impl SectW for BootStick {
     }
 }
 
-/// A FAT32 file system as its boot sector describes it. Sector numbers are 512-byte sectors
-/// of the disk.
+/// A FAT16 or FAT32 file system as its boot sector describes it. Sector numbers are 512-byte sectors
+/// of the disk. Internal ESP operations open FAT32 only via [`Fat::open`]; removable sticks accept
+/// both FAT16 and FAT32 via [`Fat::open_stick`].
 struct Fat<D: Sect = Disk> {
     dk: D,
-    part: u64,     // the partition's first 512-byte sector
-    bps: u64,      // bytes per FAT sector
-    spc: u64,      // FAT sectors per cluster
-    fat0: u64,     // the first FAT's first 512-byte sector
-    fat512: u64,   // one FAT's length in 512-byte sectors
+    part: u64,         // the partition's first 512-byte sector
+    bps: u64,          // bytes per FAT sector
+    spc: u64,          // FAT sectors per cluster
+    fat0: u64,         // the first FAT's first 512-byte sector
+    fat512: u64,       // one FAT's length in 512-byte sectors
     nfats: u64,
-    data0: u64,    // cluster 2's first 512-byte sector
-    clusters: u64, // data clusters (numbered 2 ..= clusters + 1)
-    root: u32,
-    plen: u64, // the partition's length in 512-byte sectors, as opened
+    fat16: bool,       // true on FAT16 (16-bit entries, fixed root dir), false on FAT32
+    root0: u64,        // first 512-byte sector of the FAT16 root folder (0 on FAT32)
+    root_secs512: u64, // length of the FAT16 root folder in 512-byte sectors (0 on FAT32)
+    data0: u64,        // cluster 2's first 512-byte sector
+    clusters: u64,     // data clusters (numbered 2 ..= clusters + 1)
+    root: u32,         // root folder cluster on FAT32 (0 on FAT16)
+    plen: u64,         // the partition's length in 512-byte sectors, as opened
+}
+
+/// Where a folder lives: fixed FAT16 root sectors, or a cluster chain starting at `c`.
+#[derive(Clone, Copy)]
+enum DirAt {
+    Root,
+    Cluster(u32),
+}
+
+/// Streaming LFN/8.3 directory entry decoder across 512-byte sectors.
+struct DirParse {
+    lfn: [u8; 64],
+    lfn_n: usize,
+    lfn_sum: Option<u8>,
+}
+
+impl DirParse {
+    fn new() -> Self {
+        Self { lfn: [0u8; 64], lfn_n: 0, lfn_sum: None }
+    }
+
+    fn feed(&mut self, s: &[u8; 512], fat16: bool, f: &mut dyn FnMut(&Ent) -> bool) -> bool {
+        for e in s.chunks(32) {
+            if e[0] == 0 {
+                return true; // the end of the directory
+            }
+            if e[0] == 0xE5 {
+                self.lfn_sum = None;
+                continue;
+            }
+            if e[11] == 0x0F {
+                // a long-name piece: 13 UTF-16 characters, the last piece first
+                let seq = (e[0] & 0x1F) as usize;
+                if e[0] & 0x40 != 0 {
+                    self.lfn.fill(0);
+                    self.lfn_n = 0;
+                    self.lfn_sum = Some(e[13]);
+                }
+                if seq == 0 || self.lfn_sum != Some(e[13]) {
+                    self.lfn_sum = None;
+                    continue;
+                }
+                let offs = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+                for (i, &o) in offs.iter().enumerate() {
+                    let ch = u16le(e, o);
+                    let at = (seq - 1) * 13 + i;
+                    if ch == 0 || ch == 0xFFFF || at >= self.lfn.len() {
+                        continue;
+                    }
+                    self.lfn[at] = if (0x20..0x7F).contains(&ch) { ch as u8 } else { b'?' };
+                    self.lfn_n = self.lfn_n.max(at + 1);
+                }
+                continue;
+            }
+            let mut short = [0u8; 11];
+            short.copy_from_slice(&e[..11]);
+            let sum = short.iter().fold(0u8, |s, &x| (s >> 1 | s << 7).wrapping_add(x));
+            let clus = if fat16 {
+                u16le(e, 26) as u32
+            } else {
+                (u16le(e, 20) as u32) << 16 | u16le(e, 26) as u32
+            };
+            let mut ent = Ent {
+                short,
+                long: [0; 64],
+                long_n: 0,
+                attr: e[11],
+                clus,
+                size: u32le(e, 28),
+            };
+            if self.lfn_sum == Some(sum) && self.lfn_n > 0 && !self.lfn[..self.lfn_n].contains(&0) {
+                ent.long = self.lfn;
+                ent.long_n = self.lfn_n;
+            }
+            self.lfn_sum = None;
+            if ent.attr & 0x08 != 0 || short[0] == b'.' {
+                continue; // the volume label, "." and ".."
+            }
+            if f(&ent) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// One directory entry: its 8.3 name, its long name if it has one (ASCII, '?' for others),
@@ -162,9 +264,17 @@ impl Ent {
 }
 
 impl<D: Sect> Fat<D> {
-    /// The boot sector of the partition at `part` (512-byte sectors), `len` sectors long:
-    /// a FAT32 we can trust, or why not.
+    /// Open a FAT32 partition at `part` (512-byte sectors), `len` sectors long.
     fn open(dk: D, part: u64, len: u64) -> Result<Fat<D>, &'static str> {
+        Self::open_with(dk, part, len, false)
+    }
+
+    /// Open a removable stick's FAT16 or FAT32 file system at `part` (512-byte sectors), `len` sectors long.
+    fn open_stick(dk: D, part: u64, len: u64) -> Result<Fat<D>, &'static str> {
+        Self::open_with(dk, part, len, true)
+    }
+
+    fn open_with(dk: D, part: u64, len: u64, allow_fat16: bool) -> Result<Fat<D>, &'static str> {
         let mut s = [0u8; 512];
         if !dk.read(part, &mut s) {
             return Err("could not read its first sector");
@@ -176,35 +286,58 @@ impl<D: Sect> Fat<D> {
         let spc = s[13] as u64;
         let rsvd = u16le(&s, 14) as u64;
         let nfats = s[16] as u64;
-        let root_ents = u16le(&s, 17);
+        let root_ents = u16le(&s, 17) as u64;
         let tot16 = u16le(&s, 19) as u64;
-        let fat16sz = u16le(&s, 22);
+        let fat16sz = u16le(&s, 22) as u64;
         let tot = if tot16 != 0 { tot16 } else { u32le(&s, 32) as u64 };
-        let fatsz = u32le(&s, 36) as u64;
+        let fat32sz = u32le(&s, 36) as u64;
         if !matches!(bps, 512 | 1024 | 2048 | 4096) || !spc.is_power_of_two() || spc > 128 || rsvd == 0 || !(1..=2).contains(&nfats) {
             return Err("holds no FAT file system we know");
         }
-        if root_ents != 0 || fat16sz != 0 || fatsz == 0 {
-            return Err("is FAT12/FAT16, not FAT32 (not changed by AfriSovera)");
-        }
         let per = bps / 512;
-        if tot * per > len {
+        if tot == 0 || tot.saturating_mul(per) > len {
             return Err("has a file system larger than the partition: not trusted");
         }
-        let meta = rsvd + nfats * fatsz;
+        let (fat16, fatsz, root_secs, root) = if fat16sz != 0 {
+            if !allow_fat16 {
+                return Err("is FAT12/FAT16, not FAT32 (not changed by AfriSovera)");
+            }
+            if root_ents == 0 {
+                return Err("has a damaged FAT16 root folder: not trusted");
+            }
+            (true, fat16sz, (root_ents * 32).div_ceil(bps), 0)
+        } else {
+            if root_ents != 0 || fat32sz == 0 {
+                return Err("is FAT12/FAT16, not FAT32 (not changed by AfriSovera)");
+            }
+            (false, fat32sz, 0, u32le(&s, 44))
+        };
+        let root0_fat = rsvd + nfats * fatsz;
+        let meta = root0_fat + root_secs;
         if meta >= tot {
-            return Err("has a damaged FAT32 boot sector: not trusted");
+            return Err("has a damaged FAT boot sector: not trusted");
         }
         let clusters = (tot - meta) / spc;
-        if clusters < 65525 {
-            return Err("is too small to be FAT32 (FAT16 by its size): not changed");
-        }
-        if (clusters + 2) * 4 > fatsz * bps {
-            return Err("has a FAT too short for its clusters: not trusted");
-        }
-        let root = u32le(&s, 44);
-        if root < 2 || root as u64 >= clusters + 2 || u16le(&s, 42) != 0 {
-            return Err("has a damaged FAT32 boot sector: not trusted");
+        if fat16 {
+            if clusters < 4085 {
+                return Err("is FAT12, not FAT16 or FAT32");
+            }
+            if clusters >= 65525 {
+                return Err("has a damaged FAT16 cluster count: not trusted");
+            }
+            if (clusters + 2) * 2 > fatsz * bps {
+                return Err("has a FAT too short for its clusters: not trusted");
+            }
+        } else {
+            if clusters < 65525 {
+                return Err("is too small to be FAT32 (FAT16 by its size): not changed");
+            }
+            if (clusters + 2) * 4 > fatsz * bps {
+                return Err("has a FAT too short for its clusters: not trusted");
+            }
+            if root < 2 || root as u64 >= clusters + 2 || u16le(&s, 42) != 0 {
+                return Err("has a damaged FAT32 boot sector: not trusted");
+            }
         }
         Ok(Fat {
             dk,
@@ -214,6 +347,9 @@ impl<D: Sect> Fat<D> {
             fat0: part + rsvd * per,
             fat512: fatsz * per,
             nfats,
+            fat16,
+            root0: if fat16 { part + root0_fat * per } else { 0 },
+            root_secs512: if fat16 { root_secs * per } else { 0 },
             data0: part + meta * per,
             clusters,
             root,
@@ -225,6 +361,30 @@ impl<D: Sect> Fat<D> {
         self.bps * self.spc
     }
 
+    fn per_sec(&self) -> u64 {
+        if self.fat16 { 256 } else { 128 }
+    }
+
+    fn eoc(&self) -> u32 {
+        if self.fat16 { 0xFFFF } else { EOC }
+    }
+
+    fn is_eoc(&self, v: u32) -> bool {
+        if self.fat16 { v >= 0xFFF8 } else { v >= 0x0FFF_FFF8 }
+    }
+
+    fn fat_get(&self, s: &[u8; 512], j: usize) -> u32 {
+        if self.fat16 {
+            u16le(s, j * 2) as u32
+        } else {
+            u32le(s, j * 4) & 0x0FFF_FFFF
+        }
+    }
+
+    fn root_at(&self) -> DirAt {
+        if self.fat16 { DirAt::Root } else { DirAt::Cluster(self.root) }
+    }
+
     /// The partition's length in 512-byte sectors, as it was opened.
     fn len(&self) -> u64 {
         self.plen
@@ -232,12 +392,12 @@ impl<D: Sect> Fat<D> {
 
     /// The FAT entry of cluster `c` (first FAT copy).
     fn next(&self, c: u32) -> Option<u32> {
-        let at = c as u64 * 4;
+        let ep = self.per_sec();
         let mut s = [0u8; 512];
-        if !self.dk.read(self.fat0 + at / 512, &mut s) {
+        if !self.dk.read(self.fat0 + c as u64 / ep, &mut s) {
             return None;
         }
-        Some(u32le(&s, (at % 512) as usize) & 0x0FFF_FFFF)
+        Some(self.fat_get(&s, (c as u64 % ep) as usize))
     }
 
     /// (free clusters, the FAT copies equal, closed cleanly), or why it cannot be counted.
@@ -248,6 +408,7 @@ impl<D: Sect> Fat<D> {
         let (mut a, mut b) = ([0u8; 512], [0u8; 512]);
         let (mut free, mut same, mut clean) = (0u64, true, false);
         let last = self.clusters + 1; // the highest cluster number
+        let ep = self.per_sec();
         for k in 0..self.fat512 {
             if !self.dk.read(self.fat0 + k, &mut a) {
                 return Err("could not read its FAT");
@@ -260,111 +421,81 @@ impl<D: Sect> Fat<D> {
                     same = false;
                 }
             }
-            for j in 0..128u64 {
-                let c = k * 128 + j;
-                let v = u32le(&a, (j * 4) as usize) & 0x0FFF_FFFF;
+            for j in 0..ep {
+                let c = k * ep + j;
+                let v = self.fat_get(&a, j as usize);
                 if c == 1 {
-                    // bit 27: closed cleanly; bit 26: no disk errors (FAT32 only)
-                    let raw = u32le(&a, 4);
-                    clean = raw & 0x0800_0000 != 0 && raw & 0x0400_0000 != 0;
+                    clean = if self.fat16 {
+                        v & 0xC000 == 0xC000
+                    } else {
+                        // bit 27: closed cleanly; bit 26: no disk errors
+                        let raw = u32le(&a, 4);
+                        raw & 0x0800_0000 != 0 && raw & 0x0400_0000 != 0
+                    };
                 } else if c >= 2 && c <= last && v == 0 {
                     free += 1;
                 }
             }
-            if (k + 1) * 128 > last {
+            if (k + 1) * ep > last {
                 break;
             }
         }
         Ok((free, same, clean))
     }
 
-    /// Every entry of the directory starting at cluster `c`; `f` returns true to stop.
+    /// Every entry of the directory at `at`; `f` returns true to stop.
     /// Err if the directory's cluster chain is damaged or a read fails.
-    fn dir(&self, mut c: u32, f: &mut dyn FnMut(&Ent) -> bool) -> Result<(), &'static str> {
-        let mut lfn = [0u8; 64];
-        let mut lfn_n = 0usize;
-        let mut lfn_sum: Option<u8> = None;
-        let mut steps = 0u64;
-        let per = self.bps / 512;
-        loop {
-            if c < 2 || c as u64 > self.clusters + 1 {
-                return Err("a folder's cluster chain is damaged");
-            }
-            let first = self.data0 + (c as u64 - 2) * self.spc * per;
-            for k in 0..self.spc * per {
-                let mut s = [0u8; 512];
-                if !self.dk.read(first + k, &mut s) {
-                    return Err("could not read a folder");
-                }
-                for e in s.chunks(32) {
-                    if e[0] == 0 {
-                        return Ok(()); // the end of the directory
+    fn dir_at(&self, at: DirAt, f: &mut dyn FnMut(&Ent) -> bool) -> Result<(), &'static str> {
+        let mut parse = DirParse::new();
+        let mut s = [0u8; 512];
+        match at {
+            DirAt::Root => {
+                for k in 0..self.root_secs512 {
+                    if !self.dk.read(self.root0 + k, &mut s) {
+                        return Err("could not read the top folder");
                     }
-                    if e[0] == 0xE5 {
-                        lfn_sum = None;
-                        continue;
-                    }
-                    if e[11] == 0x0F {
-                        // a long-name piece: 13 UTF-16 characters, the last piece first
-                        let seq = (e[0] & 0x1F) as usize;
-                        if e[0] & 0x40 != 0 {
-                            lfn.fill(0);
-                            lfn_n = 0;
-                            lfn_sum = Some(e[13]);
-                        }
-                        if seq == 0 || lfn_sum != Some(e[13]) {
-                            lfn_sum = None;
-                            continue;
-                        }
-                        let offs = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-                        for (i, &o) in offs.iter().enumerate() {
-                            let ch = u16le(e, o);
-                            let at = (seq - 1) * 13 + i;
-                            if ch == 0 || ch == 0xFFFF || at >= lfn.len() {
-                                continue;
-                            }
-                            lfn[at] = if (0x20..0x7F).contains(&ch) { ch as u8 } else { b'?' };
-                            lfn_n = lfn_n.max(at + 1);
-                        }
-                        continue;
-                    }
-                    let mut short = [0u8; 11];
-                    short.copy_from_slice(&e[..11]);
-                    let sum = short.iter().fold(0u8, |s, &x| (s >> 1 | s << 7).wrapping_add(x));
-                    let mut ent = Ent {
-                        short,
-                        long: [0; 64],
-                        long_n: 0,
-                        attr: e[11],
-                        clus: (u16le(e, 20) as u32) << 16 | u16le(e, 26) as u32,
-                        size: u32le(e, 28),
-                    };
-                    if lfn_sum == Some(sum) && lfn_n > 0 && !lfn[..lfn_n].contains(&0) {
-                        ent.long = lfn;
-                        ent.long_n = lfn_n;
-                    }
-                    lfn_sum = None;
-                    if ent.attr & 0x08 != 0 || short[0] == b'.' {
-                        continue; // the volume label, "." and ".."
-                    }
-                    if f(&ent) {
+                    if parse.feed(&s, self.fat16, f) {
                         return Ok(());
                     }
                 }
+                Ok(())
             }
-            steps += 1;
-            match self.next(c) {
-                Some(n) if n >= 0x0FFF_FFF8 => return Ok(()),
-                Some(n) if steps <= self.clusters => c = n,
-                _ => return Err("a folder's cluster chain is damaged"),
+            DirAt::Cluster(mut c) => {
+                let mut steps = 0u64;
+                let per = self.bps / 512;
+                loop {
+                    if c < 2 || c as u64 > self.clusters + 1 {
+                        return Err("a folder's cluster chain is damaged");
+                    }
+                    let first = self.data0 + (c as u64 - 2) * self.spc * per;
+                    for k in 0..self.spc * per {
+                        if !self.dk.read(first + k, &mut s) {
+                            return Err("could not read a folder");
+                        }
+                        if parse.feed(&s, self.fat16, f) {
+                            return Ok(());
+                        }
+                    }
+                    steps += 1;
+                    match self.next(c) {
+                        Some(n) if self.is_eoc(n) => return Ok(()),
+                        Some(n) if steps <= self.clusters => c = n,
+                        _ => return Err("a folder's cluster chain is damaged"),
+                    }
+                }
             }
         }
     }
 
-    /// The sub-folder `name` of the folder at cluster `c`: Some(its cluster), None if absent.
-    fn sub(&self, c: u32, name: &str) -> Result<Option<(u32, bool)>, &'static str> {
+    /// Every entry of the directory starting at cluster `c`; `f` returns true to stop.
+    fn dir(&self, c: u32, f: &mut dyn FnMut(&Ent) -> bool) -> Result<(), &'static str> {
+        self.dir_at(DirAt::Cluster(c), f)
+    }
+
+    /// The sub-folder or file `name` inside `at`: Some((first cluster, is_dir)), None if absent.
+    fn sub_at(&self, at: DirAt, name: &str) -> Result<Option<(u32, bool)>, &'static str> {
         let mut found = None;
-        self.dir(c, &mut |e| {
+        self.dir_at(at, &mut |e| {
             if e.is(name) {
                 found = Some((e.clus, e.attr & 0x10 != 0));
                 return true;
@@ -372,6 +503,11 @@ impl<D: Sect> Fat<D> {
             false
         })?;
         Ok(found)
+    }
+
+    /// The sub-folder `name` of the folder at cluster `c`: Some(its cluster), None if absent.
+    fn sub(&self, c: u32, name: &str) -> Result<Option<(u32, bool)>, &'static str> {
+        self.sub_at(DirAt::Cluster(c), name)
     }
 
     /// Bytes used by the files directly in the folder at cluster `c`.
@@ -387,9 +523,8 @@ impl<D: Sect> Fat<D> {
     }
 }
 
-/// An EFI system partition found in a healthy GPT: (entry number, first and last LBA, its
-/// unique GUID as stored).
-fn esps<D: Sect>(dk: D, cap512: u64, bs: u64, out: &mut [(u64, u64, u64, [u8; 16]); 4]) -> Result<usize, &'static str> {
+/// Partitions of `ptype` in a healthy GPT: (entry number, first and last LBA, unique GUID).
+fn esps_of<D: Sect>(dk: D, cap512: u64, bs: u64, ptype: &[u8; 16], out: &mut [(u64, u64, u64, [u8; 16]); 4]) -> Result<usize, &'static str> {
     let per = (bs / 512).max(1);
     let blocks = cap512 / per;
     let mut s = [0u8; 512];
@@ -429,7 +564,7 @@ fn esps<D: Sect>(dk: D, cap512: u64, bs: u64, out: &mut [(u64, u64, u64, [u8; 16
             let e = &s[(j * esz) as usize..((j + 1) * esz) as usize];
             crc = gpt::crc_feed(crc, e);
             idx += 1;
-            if e[..16] == gpt::ESP_TYPE && n < out.len() {
+            if e[..16] == *ptype && n < out.len() {
                 let mut g = [0u8; 16];
                 g.copy_from_slice(&e[16..32]);
                 out[n] = (idx, u64le(e, 32), u64le(e, 40), g);
@@ -441,6 +576,12 @@ fn esps<D: Sect>(dk: D, cap512: u64, bs: u64, out: &mut [(u64, u64, u64, [u8; 16
         return Err("the GPT's entries are damaged (CRC), and a damaged table is never changed");
     }
     Ok(n)
+}
+
+/// An EFI system partition found in a healthy GPT: (entry number, first and last LBA, its
+/// unique GUID as stored).
+fn esps<D: Sect>(dk: D, cap512: u64, bs: u64, out: &mut [(u64, u64, u64, [u8; 16]); 4]) -> Result<usize, &'static str> {
+    esps_of(dk, cap512, bs, &gpt::ESP_TYPE, out)
 }
 
 fn kib(b: u64) -> u64 {
@@ -765,32 +906,42 @@ impl<D: Sect> Fat<D> {
 
     /// The FAT entry of `c`, the FAT sector kept in `cache` between calls.
     fn next_c(&self, c: u32, cache: &mut (u64, [u8; 512])) -> Option<u32> {
-        let k = c as u64 / 128;
+        let ep = self.per_sec();
+        let k = c as u64 / ep;
         if cache.0 != k {
             if !self.dk.read(self.fat0 + k, &mut cache.1) {
                 return None;
             }
             cache.0 = k;
         }
-        Some(u32le(&cache.1, (c as usize % 128) * 4) & 0x0FFF_FFFF)
+        Some(self.fat_get(&cache.1, (c as u64 % ep) as usize))
     }
 }
 
 impl<D: SectW> Fat<D> {
+    fn fat_set(&self, s: &mut [u8; 512], j: usize, v: u32) {
+        if self.fat16 {
+            s[j * 2..j * 2 + 2].copy_from_slice(&(v as u16).to_le_bytes());
+        } else {
+            let old = u32le(s, j * 4);
+            s[j * 4..j * 4 + 4].copy_from_slice(&((old & 0xF000_0000) | (v & 0x0FFF_FFFF)).to_le_bytes());
+        }
+    }
+
     /// FAT sector `k` (512 bytes) written to every FAT copy (they were checked equal).
     fn fat_put(&self, k: u64, s: &[u8; 512]) -> bool {
         (0..self.nfats).all(|i| self.dk.write(self.fat0 + i * self.fat512 + k, s))
     }
 
-    /// FAT entry `c` = `v` in every copy, its top four bits kept.
+    /// FAT entry `c` = `v` in every copy (keeping top 4 reserved bits on FAT32).
     fn link(&self, c: u32, v: u32) -> bool {
-        let (k, o) = (c as u64 / 128, (c as usize % 128) * 4);
+        let ep = self.per_sec();
+        let (k, j) = (c as u64 / ep, (c as u64 % ep) as usize);
         let mut s = [0u8; 512];
         if !self.dk.read(self.fat0 + k, &mut s) {
             return false;
         }
-        let old = u32le(&s, o);
-        s[o..o + 4].copy_from_slice(&((old & 0xF000_0000) | v).to_le_bytes());
+        self.fat_set(&mut s, j, v);
         self.fat_put(k, &s)
     }
 
@@ -804,7 +955,7 @@ impl<D: SectW> Fat<D> {
             }
             n += 1;
             match self.next_c(c, &mut cache)? {
-                v if v >= 0x0FFF_FFF8 => return Some(n),
+                v if self.is_eoc(v) => return Some(n),
                 0 => return None,
                 v => c = v,
             }
@@ -822,27 +973,26 @@ impl<D: SectW> Fat<D> {
     /// end) is written into each cluster BEFORE its FAT entry changes. The chain's first cluster.
     fn take(&self, need: u64, data: &mut impl Source) -> Result<u32, &'static str> {
         let last = self.clusters + 1;
+        let ep = self.per_sec();
         let cb = self.cluster_bytes() as usize;
         let (mut first, mut prev, mut got) = (0u32, 0u32, 0u64);
         // the run being gathered in BIG: its first sector and how many sectors
         let (mut ps, mut pn) = (0u64, 0usize);
         let mut a = [0u8; 512];
         for k in 0..self.fat512 {
-            if k * 128 > last {
+            if k * ep > last {
                 break;
             }
             if !self.dk.read(self.fat0 + k, &mut a) {
                 return Err("could not read the FAT");
             }
             let mut changed = false;
-            for j in 0..128u64 {
-                let c = k * 128 + j;
+            for j in 0..ep {
+                let c = k * ep + j;
                 if c < 2 || c > last {
                     continue;
                 }
-                let o = (j * 4) as usize;
-                let v = u32le(&a, o);
-                if v & 0x0FFF_FFFF != 0 {
+                if self.fat_get(&a, j as usize) != 0 {
                     continue;
                 }
                 let base = self.at(c as u32);
@@ -870,13 +1020,11 @@ impl<D: SectW> Fat<D> {
                     pn += n;
                     q += n as u64;
                 }
-                a[o..o + 4].copy_from_slice(&((v & 0xF000_0000) | EOC).to_le_bytes());
+                self.fat_set(&mut a, j as usize, self.eoc());
                 changed = true;
                 if prev != 0 {
-                    if prev as u64 / 128 == k {
-                        let po = (prev as usize % 128) * 4;
-                        let pv = u32le(&a, po);
-                        a[po..po + 4].copy_from_slice(&((pv & 0xF000_0000) | c as u32).to_le_bytes());
+                    if prev as u64 / ep == k {
+                        self.fat_set(&mut a, (prev as u64 % ep) as usize, c as u32);
                     } else {
                         // the data reaches the disk before any FAT entry points at it
                         if pn > 0 && !self.put_big(ps, pn) {
@@ -915,10 +1063,11 @@ impl<D: SectW> Fat<D> {
 
     /// Marks the chain from `c` free in every FAT copy (checked whole first by chain_len).
     fn release(&self, mut c: u32) -> bool {
+        let ep = self.per_sec();
         let mut k = u64::MAX;
         let mut a = [0u8; 512];
         for _ in 0..=self.clusters {
-            let ck = c as u64 / 128;
+            let ck = c as u64 / ep;
             if ck != k {
                 if k != u64::MAX && !self.fat_put(k, &a) {
                     return false;
@@ -928,11 +1077,11 @@ impl<D: SectW> Fat<D> {
                 }
                 k = ck;
             }
-            let o = (c as usize % 128) * 4;
-            let v = u32le(&a, o);
-            a[o..o + 4].copy_from_slice(&(v & 0xF000_0000).to_le_bytes());
-            match v & 0x0FFF_FFFF {
-                n if n >= 0x0FFF_FFF8 => return self.fat_put(k, &a),
+            let j = (c as u64 % ep) as usize;
+            let v = self.fat_get(&a, j);
+            self.fat_set(&mut a, j, 0);
+            match v {
+                n if self.is_eoc(n) => return self.fat_put(k, &a),
                 n if n >= 2 && n as u64 <= self.clusters + 1 => c = n,
                 _ => return false,
             }
@@ -940,33 +1089,57 @@ impl<D: SectW> Fat<D> {
         false
     }
 
-    /// Every 32-byte slot of the folder at cluster `c` (to its chain's end) as (512-byte
-    /// sector, offset, slot); `f` returns true to stop.
-    fn slots(&self, mut c: u32, f: &mut dyn FnMut(u64, usize, &[u8]) -> bool) -> Result<(), &'static str> {
-        let mut steps = 0u64;
-        loop {
-            if c < 2 || c as u64 > self.clusters + 1 {
-                return Err("a folder's cluster chain is damaged");
+    fn scan_slot_sec(&self, sec: u64, f: &mut dyn FnMut(u64, usize, &[u8]) -> bool) -> Result<bool, &'static str> {
+        let mut s = [0u8; 512];
+        if !self.dk.read(sec, &mut s) {
+            return Err("could not read a folder");
+        }
+        for (i, e) in s.chunks(32).enumerate() {
+            if f(sec, i * 32, e) {
+                return Ok(true);
             }
-            let first = self.at(c);
-            for k in 0..self.c512() {
-                let mut s = [0u8; 512];
-                if !self.dk.read(first + k, &mut s) {
-                    return Err("could not read a folder");
-                }
-                for (i, e) in s.chunks(32).enumerate() {
-                    if f(first + k, i * 32, e) {
+        }
+        Ok(false)
+    }
+
+    /// Every 32-byte slot of the folder at `at` (to its end) as (512-byte sector, offset, slot); `f` returns true to stop.
+    fn slots_at(&self, at: DirAt, f: &mut dyn FnMut(u64, usize, &[u8]) -> bool) -> Result<(), &'static str> {
+        match at {
+            DirAt::Root => {
+                for k in 0..self.root_secs512 {
+                    if self.scan_slot_sec(self.root0 + k, f)? {
                         return Ok(());
                     }
                 }
+                Ok(())
             }
-            steps += 1;
-            match self.next(c) {
-                Some(n) if n >= 0x0FFF_FFF8 => return Ok(()),
-                Some(n) if steps <= self.clusters => c = n,
-                _ => return Err("a folder's cluster chain is damaged"),
+            DirAt::Cluster(mut c) => {
+                let mut steps = 0u64;
+                loop {
+                    if c < 2 || c as u64 > self.clusters + 1 {
+                        return Err("a folder's cluster chain is damaged");
+                    }
+                    let first = self.at(c);
+                    for k in 0..self.c512() {
+                        if self.scan_slot_sec(first + k, f)? {
+                            return Ok(());
+                        }
+                    }
+                    steps += 1;
+                    match self.next(c) {
+                        Some(n) if self.is_eoc(n) => return Ok(()),
+                        Some(n) if steps <= self.clusters => c = n,
+                        _ => return Err("a folder's cluster chain is damaged"),
+                    }
+                }
             }
         }
+    }
+
+    /// Every 32-byte slot of the folder at cluster `c` (to its chain's end) as (512-byte
+    /// sector, offset, slot); `f` returns true to stop.
+    fn slots(&self, c: u32, f: &mut dyn FnMut(u64, usize, &[u8]) -> bool) -> Result<(), &'static str> {
+        self.slots_at(DirAt::Cluster(c), f)
     }
 
     /// One 32-byte slot (sector `n`, offset `o`) replaced by `e`, or its first byte by `e[0]`
@@ -980,9 +1153,12 @@ impl<D: SectW> Fat<D> {
         self.dk.write(n, &s)
     }
 
-    /// FSInfo's free-cluster count moved by `delta` when the partition keeps one (its
-    /// signatures right and the count known); otherwise left as it is.
+    /// FSInfo's free-cluster count moved by `delta` when the partition keeps one (FAT32 only, its
+    /// signatures right and the count known); no-op on FAT16.
     fn fsinfo(&self, delta: i64) -> bool {
+        if self.fat16 {
+            return true;
+        }
         let mut s = [0u8; 512];
         if !self.dk.read(self.part, &mut s) {
             return false;
@@ -1048,9 +1224,9 @@ impl<D: SectW> Fat<D> {
             off += cb;
             let n = self.next_c(c, &mut cache).ok_or("could not read the FAT")?;
             if off >= file.len() {
-                return if n >= 0x0FFF_FFF8 { Ok(d) } else { Err("afrisovera.efi's chain is too long") };
+                return if self.is_eoc(n) { Ok(d) } else { Err("afrisovera.efi's chain is too long") };
             }
-            if n >= 0x0FFF_FFF8 || n == 0 {
+            if self.is_eoc(n) || n == 0 {
                 return Err("afrisovera.efi's chain is too short");
             }
             c = n;
@@ -1418,17 +1594,17 @@ pub(crate) enum FwRead {
 impl<D: Sect> Fat<D> {
     /// The firmware file `name`, exactly `want` bytes, into `out[..want]`.
     fn fw_file(&self, name: &str, want: usize, out: &mut [u8]) -> FwRead {
-        let mut c = self.root;
+        let mut cur = self.root_at();
         for d in FW_DIR {
-            match self.sub(c, d) {
-                Ok(Some((k, true))) => c = k,
+            match self.sub_at(cur, d) {
+                Ok(Some((k, true))) => cur = DirAt::Cluster(k),
                 Ok(Some((_, false))) => return FwRead::Bad("a folder on the way to it is a file"),
                 Ok(None) => return FwRead::Missing,
                 Err(why) => return FwRead::Bad(why),
             }
         }
         let mut found = None;
-        if let Err(why) = self.dir(c, &mut |e| {
+        if let Err(why) = self.dir_at(cur, &mut |e| {
             if e.is(name) {
                 found = Some((e.clus, e.size, e.attr));
                 return true;
@@ -1456,7 +1632,7 @@ impl<D: Sect> Fat<D> {
         // SAFETY: shell context only (the `firmware` command and drivers' setup from it), one reader at a time
         // (fwdb::load holds its lock around this call).
         let chain = unsafe { &mut *core::ptr::addr_of_mut!(CHAIN) };
-        let (mut fs, mut fbuf) = (u64::MAX, [0u8; 512]); // the FAT sector last read
+        let mut cache = (u64::MAX, [0u8; 512]);
         let (mut c, mut off) = (first, 0usize);
         for i in 0..need {
             if c < 2 || c as u64 > self.clusters + 1 {
@@ -1479,16 +1655,10 @@ impl<D: Sect> Fat<D> {
             if i + 1 == need {
                 break;
             }
-            let fat_at = c as u64 * 4;
-            let sec = self.fat0 + fat_at / 512;
-            if sec != fs {
-                if !self.dk.read(sec, &mut fbuf) {
-                    return FwRead::Bad("its FAT could not be read");
-                }
-                fs = sec;
-            }
-            let n = u32le(&fbuf, (fat_at % 512) as usize) & 0x0FFF_FFFF;
-            if n >= 0x0FFF_FFF8 {
+            let Some(n) = self.next_c(c, &mut cache) else {
+                return FwRead::Bad("its FAT could not be read");
+            };
+            if self.is_eoc(n) {
                 return FwRead::Bad("its cluster chain ends before the file's size");
             }
             c = n; // 0, 1, a bad-cluster mark or a number past the end is refused at the top of the loop
@@ -1504,17 +1674,36 @@ impl<D: Sect> Fat<D> {
     }
 }
 
-/// The firmware file `name` (from fwdb.rs only), exactly `want` bytes, into `out[..want]`: from the USB stick
-/// first, then every internal disk, in the first EFI system partition that has it. The disk it came from is
-/// written into `from`. Shell context only.
+/// The firmware file `name` (from fwdb.rs only), exactly `want` bytes, into `out[..want]`: from UEFI pre-load,
+/// then USB stick / removable SD card, then every internal disk, in the first EFI system partition that has it.
 pub(crate) fn read_file(name: &str, want: usize, out: &mut [u8], from: &mut [u8; 32]) -> FwRead {
-    // the stick (the usual way AfriSovera is started today), then the internal disks; a FAT32 stick is not a VFS
-    // stick, so it is reached by msc_attached (14 Nov 2026), not msc_present
+    if crate::uefi::boot_fw(name, want, out) {
+        *from = [0; 32];
+        from[..9].copy_from_slice(b"uefi boot");
+        return FwRead::Read;
+    }
+    // the stick (the usual way AfriSovera is started today), then removable SD card, then internal disks; a FAT32
+    // stick is not a VFS stick, so it is reached by msc_attached (14 Nov 2026), not msc_present
     if crate::xhci::msc_attached() {
         let r = fw_on_stick(name, want, out);
         if !matches!(r, FwRead::Missing) {
             *from = [0; 32];
             from[..9].copy_from_slice(b"usb stick");
+            return r;
+        }
+    }
+    let sd_cap = if crate::sdhci::present() && !crate::sdhci::internal() {
+        Some(crate::sdhci::capacity())
+    } else if crate::rtsx::present() {
+        Some(crate::rtsx::capacity())
+    } else {
+        None
+    };
+    if let Some(cap) = sd_cap {
+        let r = fw_on_removable(SdCard, cap, 512, name, want, out);
+        if !matches!(r, FwRead::Missing) {
+            *from = [0; 32];
+            from[..7].copy_from_slice(b"sd card");
             return r;
         }
     }
@@ -1529,13 +1718,47 @@ pub(crate) fn read_file(name: &str, want: usize, out: &mut [u8], from: &mut [u8;
     FwRead::Missing
 }
 
-/// The file on one disk's EFI system partitions (Missing when none has it, or the disk has none we can read).
-fn fw_on_disk<D: Sect>(dk: D, cap: u64, bs: u64, name: &str, want: usize, out: &mut [u8]) -> FwRead {
+/// Microsoft Basic Data GPT partition GUID (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
+const GPT_BASIC_DATA: [u8; 16] = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
+
+fn fw_on_gpt_type<D: Sect>(dk: D, cap: u64, bs: u64, ptype: &[u8; 16], allow_fat16: bool, name: &str, want: usize, out: &mut [u8]) -> FwRead {
     let mut found = [(0u64, 0u64, 0u64, [0u8; 16]); 4];
-    let Ok(n) = esps(dk, cap, bs, &mut found) else { return FwRead::Missing };
     let per = (bs / 512).max(1);
-    for &(_, a, z, _) in &found[..n] {
-        let Ok(fat) = Fat::open(dk, a * per, (z - a + 1) * per) else { continue };
+    if let Ok(n) = esps_of(dk, cap, bs, ptype, &mut found) {
+        for &(_, a, z, _) in &found[..n] {
+            let Ok(fat) = Fat::open_with(dk, a * per, (z - a + 1) * per, allow_fat16) else { continue };
+            match fat.fw_file(name, want, out) {
+                FwRead::Missing => continue,
+                r => return r,
+            }
+        }
+    }
+    FwRead::Missing
+}
+
+/// The file on one disk's EFI system partitions, or MBR FAT partitions if the disk uses MBR.
+fn fw_on_disk_with<D: Sect>(dk: D, cap: u64, bs: u64, allow_fat16: bool, name: &str, want: usize, out: &mut [u8]) -> FwRead {
+    let mut s = [0u8; 512];
+    if !dk.read(0, &mut s) || s[510] != 0x55 || s[511] != 0xAA {
+        return FwRead::Missing;
+    }
+    let per = (bs / 512).max(1);
+    if (0..4).any(|i| s[446 + 16 * i + 4] == 0xEE) {
+        return fw_on_gpt_type(dk, cap, bs, &gpt::ESP_TYPE, allow_fat16, name, want, out);
+    }
+    let cap512 = cap.saturating_mul(per);
+    for i in 0..4 {
+        let e = &s[446 + 16 * i..446 + 16 * (i + 1)];
+        let (a, n) = (u32le(e, 8) as u64 * per, u32le(e, 12) as u64 * per);
+        let type_ok = if allow_fat16 {
+            matches!(e[4], 0x01 | 0x04 | 0x06 | 0x0B | 0x0C | 0x0E | 0xEF)
+        } else {
+            matches!(e[4], 0x0B | 0x0C | 0xEF)
+        };
+        if !type_ok || a == 0 || n == 0 || a.saturating_add(n) > cap512 {
+            continue;
+        }
+        let Ok(fat) = Fat::open_with(dk, a, n, allow_fat16) else { continue };
         match fat.fw_file(name, want, out) {
             FwRead::Missing => continue,
             r => return r,
@@ -1544,36 +1767,35 @@ fn fw_on_disk<D: Sect>(dk: D, cap: u64, bs: u64, name: &str, want: usize, out: &
     FwRead::Missing
 }
 
-/// The file on the USB stick. A stick made the way make-pc-usb.sh says (Windows' Format, FAT32) has either no
-/// partition table at all (the FAT32 starts at sector 0) or an MBR with one FAT32 partition; a GPT stick is
-/// read like an internal disk. Each start and length is checked against the stick's size.
-fn fw_on_stick(name: &str, want: usize, out: &mut [u8]) -> FwRead {
-    let cap = crate::xhci::msc_capacity();
-    if let Ok(fat) = Fat::open(Stick, 0, cap) {
-        return fat.fw_file(name, want, out);
+fn fw_on_disk<D: Sect>(dk: D, cap: u64, bs: u64, name: &str, want: usize, out: &mut [u8]) -> FwRead {
+    fw_on_disk_with(dk, cap, bs, false, name, want, out)
+}
+
+/// The file on a removable medium (USB stick or SD card): whole-disk FAT16/FAT32 (no partition table),
+/// GPT EFI / Basic Data partitions, or MBR FAT16 / FAT32 / ESP partitions.
+fn fw_on_removable<D: Sect>(dk: D, cap: u64, bs: u64, name: &str, want: usize, out: &mut [u8]) -> FwRead {
+    if let Ok(fat) = Fat::open_stick(dk, 0, cap) {
+        let r = fat.fw_file(name, want, out);
+        if !matches!(r, FwRead::Missing) {
+            return r;
+        }
+    }
+    let r = fw_on_disk_with(dk, cap, bs, true, name, want, out);
+    if !matches!(r, FwRead::Missing) {
+        return r;
     }
     let mut s = [0u8; 512];
-    if !Stick.read(0, &mut s) || s[510] != 0x55 || s[511] != 0xAA {
-        return FwRead::Missing;
-    }
-    if (0..4).any(|i| s[446 + 16 * i + 4] == 0xEE) {
-        return fw_on_disk(Stick, cap, crate::xhci::msc_block_size(), name, want, out);
-    }
-    let per = (crate::xhci::msc_block_size() / 512).max(1); // MBR numbers count the stick's own blocks
-    for i in 0..4 {
-        let e = &s[446 + 16 * i..446 + 16 * (i + 1)];
-        let (a, n) = (u32le(e, 8) as u64 * per, u32le(e, 12) as u64 * per);
-        // 0x0B and 0x0C: FAT32; 0xEF: an EFI system partition on an MBR disk
-        if !matches!(e[4], 0x0B | 0x0C | 0xEF) || a == 0 || n == 0 || a + n > cap {
-            continue;
-        }
-        let Ok(fat) = Fat::open(Stick, a, n) else { continue };
-        match fat.fw_file(name, want, out) {
-            FwRead::Missing => continue,
-            r => return r,
-        }
+    if dk.read(0, &mut s) && s[510] == 0x55 && s[511] == 0xAA && (0..4).any(|i| s[446 + 16 * i + 4] == 0xEE) {
+        return fw_on_gpt_type(dk, cap, bs, &GPT_BASIC_DATA, true, name, want, out);
     }
     FwRead::Missing
+}
+
+/// The file on the USB stick. A stick made the way make-pc-usb.sh says (Windows' Format, FAT32) has either no
+/// partition table at all (the FAT32 starts at sector 0) or an MBR with one FAT32 partition; a GPT stick is
+/// read across both EFI System and Basic Data partitions. Each start and length is checked against the stick's size.
+fn fw_on_stick(name: &str, want: usize, out: &mut [u8]) -> FwRead {
+    fw_on_removable(Stick, crate::xhci::msc_capacity(), crate::xhci::msc_block_size(), name, want, out)
 }
 
 // --- `report save`: the field report written to the USB stick AfriSovera started from (report home, 13 Nov 2026,
@@ -1591,11 +1813,11 @@ fn fw_on_stick(name: &str, want: usize, out: &mut [u8]) -> FwRead {
 const SAVE_MAX: u32 = 64;
 const SAVE_DIR: &[u8; 11] = b"AFREPORT   ";
 
-/// (start, length) in 512-byte sectors of each FAT32 the stick may hold: the whole stick (no partition table), the
-/// FAT32 partitions of an MBR, or the EFI system partitions of a GPT; how many.
+/// (start, length) in 512-byte sectors of each FAT16 or FAT32 partition the stick may hold: whole-disk
+/// (no partition table), MBR FAT16/FAT32/ESP partitions, or GPT EFI System / Basic Data partitions.
 fn stick_parts(out: &mut [(u64, u64); 4]) -> usize {
     let cap = crate::xhci::msc_capacity();
-    if Fat::open(Stick, 0, cap).is_ok() {
+    if Fat::open_stick(Stick, 0, cap).is_ok() {
         out[0] = (0, cap);
         return 1;
     }
@@ -1607,17 +1829,27 @@ fn stick_parts(out: &mut [(u64, u64); 4]) -> usize {
     let per = (bs / 512).max(1);
     if (0..4).any(|i| s[446 + 16 * i + 4] == 0xEE) {
         let mut found = [(0u64, 0u64, 0u64, [0u8; 16]); 4];
-        let Ok(n) = esps(Stick, cap, bs, &mut found) else { return 0 };
-        for (i, &(_, a, z, _)) in found[..n].iter().enumerate() {
-            out[i] = (a * per, (z - a + 1) * per);
+        let mut k = 0;
+        for ptype in [&gpt::ESP_TYPE, &GPT_BASIC_DATA] {
+            let Ok(n) = esps_of(Stick, cap, bs, ptype, &mut found) else { continue };
+            for &(_, a, z, _) in &found[..n] {
+                if k < out.len() {
+                    out[k] = (a * per, (z - a + 1) * per);
+                    k += 1;
+                }
+            }
         }
-        return n;
+        return k;
     }
     let mut k = 0;
     for i in 0..4 {
         let e = &s[446 + 16 * i..446 + 16 * (i + 1)];
         let (a, n) = (u32le(e, 8) as u64 * per, u32le(e, 12) as u64 * per);
-        if matches!(e[4], 0x0B | 0x0C | 0xEF) && a != 0 && n != 0 && a + n <= cap {
+        if matches!(e[4], 0x01 | 0x04 | 0x06 | 0x0B | 0x0C | 0x0E | 0xEF)
+            && a != 0
+            && n != 0
+            && a.checked_add(n).is_some_and(|end| end <= cap)
+        {
             out[k] = (a, n);
             k += 1;
         }
@@ -1668,10 +1900,10 @@ fn txt_name(n: u32, ext: &[u8; 3]) -> Option<[u8; 11]> {
     Some(s)
 }
 
-/// The number of an 8.3 name `<digits>.TXT` or `<digits>.BIN` (one numbering for both: a report and a saved table
-/// set never share a number).
+/// The number of an 8.3 name `<digits>.TXT`, `<digits>.BIN`, or `<digits>.REQ` (one numbering for all three:
+/// a report, a saved table set, and an exported driver request never share a number).
 fn txt_number(short: &[u8; 11]) -> Option<u32> {
-    if &short[8..] != b"TXT" && &short[8..] != b"BIN" {
+    if &short[8..] != b"TXT" && &short[8..] != b"BIN" && &short[8..] != b"REQ" {
         return None;
     }
     let digits = short[..8].iter().take_while(|&&c| c != b' ').count();
@@ -1692,7 +1924,7 @@ impl<D: Sect> Fat<D> {
     /// The file at `path` (backslashes, from the root) starts with the first `cmp` bytes of `want` and is exactly
     /// `want.len()` bytes long: the boot file AfriSovera was started from is on this file system.
     fn holds(&self, path: &str, want: &[u8], cmp: usize) -> Result<bool, &'static str> {
-        let mut c = self.root;
+        let mut cur = self.root_at();
         let parts = path.split('\\').filter(|p| !p.is_empty());
         let n = parts.clone().count();
         if n == 0 {
@@ -1700,7 +1932,7 @@ impl<D: Sect> Fat<D> {
         }
         for (i, name) in parts.enumerate() {
             let mut got = None;
-            self.dir(c, &mut |e| {
+            self.dir_at(cur, &mut |e| {
                 if e.is(name) {
                     got = Some((e.clus, e.attr, e.size));
                     return true;
@@ -1712,7 +1944,7 @@ impl<D: Sect> Fat<D> {
                 if attr & 0x10 == 0 {
                     return Ok(false);
                 }
-                c = clus;
+                cur = DirAt::Cluster(clus);
                 continue;
             }
             if attr & 0x10 != 0 || size as usize != want.len() {
@@ -1741,7 +1973,7 @@ impl<D: Sect> Fat<D> {
                     off = to;
                 }
                 match self.next_c(cl, &mut cache) {
-                    Some(nx) if nx >= 0x0FFF_FFF8 => break,
+                    Some(nx) if self.is_eoc(nx) => break,
                     Some(nx) if nx >= 2 => cl = nx,
                     _ => return Ok(false),
                 }
@@ -1788,9 +2020,9 @@ impl<D: Sect> Fat<D> {
             }
             let nx = self.next_c(c, &mut cache).ok_or("could not read the FAT")?;
             if off >= want.len() {
-                return if nx >= 0x0FFF_FFF8 { Ok(()) } else { Err("the file's chain is too long") };
+                return if self.is_eoc(nx) { Ok(()) } else { Err("the file's chain is too long") };
             }
-            if nx >= 0x0FFF_FFF8 || nx == 0 {
+            if self.is_eoc(nx) || nx == 0 {
                 return Err("the file's chain is too short");
             }
             c = nx;
@@ -1808,6 +2040,287 @@ pub fn report_save(body: &[u8]) -> bool {
 /// hwscan::acpi_save, written the same way as \AFREPORT\<n>.BIN.
 pub fn acpi_save(body: &[u8]) -> bool {
     stick_save("acpisave", body, b"BIN")
+}
+
+/// `hwscan export-req [yes <code>]` (DRV-AI-2 Slice 3): write an anonymous `missing-drivers.req` payload
+/// to the removable USB stick AfriSovera started from as `\AFREPORT\<n>.REQ`, gated by `trial::on_trial()`,
+/// removable-boot-stick verification, and the owner's 4-hex confirmation code (`agreed`).
+pub fn req_save(body: &[u8], given: Option<&str>) -> bool {
+    const CMD: &str = "hwscan export-req";
+    if crate::trial::on_trial() {
+        crate::kprintln!("{}: refused on a trial boot; nothing written", CMD);
+        return false;
+    }
+    use crate::uefi::Medium;
+    match crate::uefi::boot_medium() {
+        Medium::Usb => {}
+        Medium::Other(k) => {
+            crate::kprintln!("{}: AfriSovera started from {} (not a USB stick), and {} writes only to the USB stick it started from; nothing written", CMD, k, CMD);
+            return false;
+        }
+        Medium::Unknown => {
+            crate::kprintln!("{}: the firmware did not say what AfriSovera started from, so nothing is written (it writes only to the USB stick it started from)", CMD);
+            return false;
+        }
+    }
+    if !crate::xhci::msc_attached() {
+        crate::kprintln!("{}: AfriSovera started from a USB stick, but the stick is not reachable now; nothing written", CMD);
+        return false;
+    }
+    let Some(own) = crate::uefi::own_image() else {
+        crate::kprintln!("{}: the boot file was not kept at power-on, so the stick it came from cannot be recognised; nothing written", CMD);
+        return false;
+    };
+    let mut parts = [(0u64, 0u64); 4];
+    let np = stick_parts(&mut parts);
+    let mut fat = None;
+    for &(a, n) in &parts[..np] {
+        let Ok(f) = Fat::open_stick(Stick, a, n) else { continue };
+        if let Ok(true) = f.holds(crate::uefi::own_path(), own, 64 * 1024) {
+            fat = Some(f);
+            break;
+        }
+    }
+    let Some(seen) = fat else {
+        crate::kprintln!("{}: the USB stick plugged in is not the one AfriSovera started from; nothing written", CMD);
+        return false;
+    };
+    let free0 = match seen.free() {
+        Err(why) => {
+            crate::kprintln!("{}: the stick's file system {}; nothing written", CMD, why);
+            return false;
+        }
+        Ok((_, false, _)) => {
+            crate::kprintln!("{}: the stick's two FAT copies differ; nothing written", CMD);
+            return false;
+        }
+        Ok((_, _, false)) => {
+            crate::kprintln!("{}: the stick was not closed cleanly; nothing written", CMD);
+            return false;
+        }
+        Ok((free0, true, true)) => free0,
+    };
+    let mut c = gpt::crc_feed(0xFFFF_FFFF, b"export-req");
+    c = gpt::crc_feed(c, &seen.part.to_le_bytes());
+    c = gpt::crc_feed(c, &free0.to_le_bytes());
+    c = gpt::crc_feed(c, body);
+    let want = !c & 0xFFFF;
+    if !agreed(CMD, given, want) {
+        return false;
+    }
+    stick_save(CMD, body, b"REQ")
+}
+
+/// Read `\EFI\afrisovera\drivers\MANIFEST.idx` or `\MANIFEST.idx` from a plugged-in USB stick into a private buffer
+/// (copy-before-check F1, bounded to `max_bytes`), or Err why none was read. Read-only.
+pub fn read_driver_catalog(max_bytes: usize) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    if !crate::xhci::msc_attached() {
+        return Err("no USB stick attached");
+    }
+    let mut parts = [(0u64, 0u64); 4];
+    let np = stick_parts(&mut parts);
+    if np == 0 {
+        return Err("the USB stick has no readable FAT16 or FAT32 partition");
+    }
+    let paths: [&[&str]; 2] = [
+        &["EFI", "afrisovera", "drivers", "MANIFEST.idx"],
+        &["MANIFEST.idx"],
+    ];
+    for &(a, n) in &parts[..np] {
+        let Ok(fat) = Fat::open_stick(Stick, a, n) else { continue };
+        for path in paths {
+            match fat.read_bounded(path, max_bytes) {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => continue,
+                Err(why) => return Err(why),
+            }
+        }
+    }
+    Err("no MANIFEST.idx found on USB stick (\\EFI\\afrisovera\\drivers\\MANIFEST.idx or \\MANIFEST.idx)")
+}
+
+impl<D: Sect> Fat<D> {
+    fn read_bounded(&self, path: &[&str], max_bytes: usize) -> Result<Option<alloc::vec::Vec<u8>>, &'static str> {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let mut cur = self.root_at();
+        for &d in &path[..path.len() - 1] {
+            match self.sub_at(cur, d)? {
+                Some((k, true)) => cur = DirAt::Cluster(k),
+                Some((_, false)) => return Ok(None),
+                None => return Ok(None),
+            }
+        }
+        let target = path[path.len() - 1];
+        let mut found = None;
+        self.dir_at(cur, &mut |e| {
+            if e.is(target) {
+                found = Some((e.clus, e.size, e.attr));
+                return true;
+            }
+            false
+        })?;
+        let Some((first, size, attr)) = found else {
+            return Ok(None);
+        };
+        if attr & 0x10 != 0 {
+            return Err("MANIFEST.idx path is a folder, not a file");
+        }
+        let want = size as usize;
+        let min_bytes = crate::drvidx::HDR_LEN + crate::drvidx::TRAILER_LEN;
+        if max_bytes == 0 || want < min_bytes || want > max_bytes {
+            return Err("MANIFEST.idx size is outside catalog bounds");
+        }
+        if first < 2 || first as u64 > self.clusters + 1 {
+            return Err("MANIFEST.idx cluster chain points outside the partition");
+        }
+        let per = self.bps / 512;
+        let cb = self.cluster_bytes() as usize;
+        if per == 0 || cb == 0 {
+            return Err("MANIFEST.idx partition has invalid cluster size");
+        }
+        // Check the 8-byte AFRIDRV1 header magic on stack before any heap allocation.
+        let mut head_sec = [0u8; 512];
+        if !self.dk.read(self.at(first), &mut head_sec) {
+            return Err("could not read a sector of MANIFEST.idx");
+        }
+        if &head_sec[..crate::drvidx::MAGIC.len()] != crate::drvidx::MAGIC {
+            return Err("MANIFEST.idx header magic is not AFRIDRV1");
+        }
+        let need = want.div_ceil(cb);
+        // Walk and validate the full cluster chain (length + no loops) with fallible reserve before allocating `out`.
+        let mut seen: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        seen.try_reserve_exact(need).map_err(|_| "not enough kernel heap for catalog")?;
+        let mut cache = (u64::MAX, [0u8; 512]);
+        let mut c = first;
+        for i in 0..need {
+            if c < 2 || c as u64 > self.clusters + 1 {
+                return Err("MANIFEST.idx cluster chain points outside the partition");
+            }
+            seen.push(c);
+            if i + 1 == need {
+                break;
+            }
+            let Some(n) = self.next_c(c, &mut cache) else {
+                return Err("could not read the stick FAT for MANIFEST.idx");
+            };
+            if self.is_eoc(n) {
+                return Err("MANIFEST.idx cluster chain ended before file size");
+            }
+            c = n;
+        }
+        seen.sort_unstable();
+        if seen.windows(2).any(|w| w[0] == w[1]) {
+            return Err("MANIFEST.idx cluster chain loops back on itself");
+        }
+        drop(seen);
+
+        let mut out = alloc::vec::Vec::new();
+        out.try_reserve_exact(want).map_err(|_| "not enough kernel heap for catalog")?;
+        let mut c = first;
+        for i in 0..need {
+            if c < 2 || c as u64 > self.clusters + 1 {
+                return Err("MANIFEST.idx cluster chain points outside the partition");
+            }
+            let at = self.at(c);
+            for k in 0..self.spc * per {
+                if out.len() >= want {
+                    break;
+                }
+                let n = (want - out.len()).min(512);
+                if i == 0 && k == 0 {
+                    out.extend_from_slice(&head_sec[..n]);
+                    continue;
+                }
+                let mut s = [0u8; 512];
+                if !self.dk.read(at + k, &mut s) {
+                    return Err("could not read a sector of MANIFEST.idx");
+                }
+                out.extend_from_slice(&s[..n]);
+            }
+            if i + 1 == need {
+                break;
+            }
+            let Some(n) = self.next_c(c, &mut cache) else {
+                return Err("could not read the stick FAT for MANIFEST.idx");
+            };
+            if self.is_eoc(n) {
+                return Err("MANIFEST.idx cluster chain ended before file size");
+            }
+            c = n;
+        }
+        Ok(Some(out))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MockCatalogStick {
+    size: u32,
+    magic: [u8; 8],
+    fat_c2: u16,
+    fat_c3: u16,
+}
+
+impl Sect for MockCatalogStick {
+    fn read(&self, n: u64, out: &mut [u8; 512]) -> bool {
+        out.fill(0);
+        match n {
+            0 => {
+                out[11..13].copy_from_slice(&512u16.to_le_bytes());
+                out[13] = 1;
+                out[14..16].copy_from_slice(&1u16.to_le_bytes());
+                out[16] = 1;
+                out[17..19].copy_from_slice(&16u16.to_le_bytes());
+                out[19..21].copy_from_slice(&5000u16.to_le_bytes());
+                out[22..24].copy_from_slice(&20u16.to_le_bytes());
+                out[510] = 0x55;
+                out[511] = 0xAA;
+                true
+            }
+            1 => {
+                out[4..6].copy_from_slice(&self.fat_c2.to_le_bytes());
+                out[6..8].copy_from_slice(&self.fat_c3.to_le_bytes());
+                true
+            }
+            21 => {
+                out[0..11].copy_from_slice(b"MANIFESTIDX");
+                out[11] = 0x20;
+                out[26..28].copy_from_slice(&2u16.to_le_bytes());
+                out[28..32].copy_from_slice(&self.size.to_le_bytes());
+                true
+            }
+            22 => {
+                out[..8].copy_from_slice(&self.magic);
+                true
+            }
+            23 => true,
+            _ => false,
+        }
+    }
+}
+
+/// Selftest for `Fat::read_bounded`: verifies size bounds, stack magic check, and short/looping chain
+/// rejection before large `out` allocation.
+pub(crate) fn read_bounded_selftest() -> bool {
+    let max_b = crate::drvidx::MAX_CATALOG_BYTES;
+    let case = |size: u32, magic: [u8; 8], fat_c2: u16, fat_c3: u16| {
+        let dk = MockCatalogStick { size, magic, fat_c2, fat_c3 };
+        let Ok(fat) = Fat::open_stick(dk, 0, 5000) else {
+            return Err("open_stick failed");
+        };
+        fat.read_bounded(&["MANIFEST.idx"], max_b)
+    };
+    let too_small = case(159, *crate::drvidx::MAGIC, 0xFFFF, 0xFFFF).is_err();
+    let oversized = case(max_b as u32 + 1, *crate::drvidx::MAGIC, 0xFFFF, 0xFFFF).is_err();
+    let bad_magic = case(max_b as u32, *b"NOTAF123", 0xFFFF, 0xFFFF).is_err();
+    let short_chain = case(max_b as u32, *crate::drvidx::MAGIC, 0xFFFF, 0xFFFF).is_err();
+    let loop_chain = case(1024, *crate::drvidx::MAGIC, 2, 0xFFFF).is_err();
+    let good = matches!(
+        case(600, *crate::drvidx::MAGIC, 3, 0xFFFF),
+        Ok(Some(ref v)) if v.len() == 600 && &v[..8] == crate::drvidx::MAGIC
+    );
+    too_small && oversized && bad_magic && short_chain && loop_chain && good
 }
 
 /// The one door (ARCHITECT_REVIEWS 14 Nov): `body` as a new file \AFREPORT\<n>.<ext> on the USB stick AfriSovera
@@ -1838,19 +2351,19 @@ fn stick_save(who: &'static str, body: &[u8], ext: &[u8; 3]) -> bool {
     let np = stick_parts(&mut parts);
     let mut fat = None;
     for &(a, n) in &parts[..np] {
-        let Ok(f) = Fat::open(Stick, a, n) else { continue };
+        let Ok(f) = Fat::open_stick(Stick, a, n) else { continue };
         if let Ok(true) = f.holds(crate::uefi::own_path(), own, 64 * 1024) {
             fat = Some(f);
             break;
         }
     }
     let Some(seen) = fat else {
-        crate::kprintln!("{}: the USB stick plugged in is not the one AfriSovera started from (its FAT32 does not hold this boot file); nothing written", who);
+        crate::kprintln!("{}: the USB stick plugged in is not the one AfriSovera started from (no FAT16 or FAT32 partition on it holds this boot file); nothing written", who);
         return false;
     };
     // the one door: the only place the stick is opened for writing, after both checks above
-    let Ok(fat) = Fat::open(BootStick(()), seen.part, seen.len()) else {
-        crate::kprintln!("{}: the stick's FAT32 could not be opened again; nothing written", who);
+    let Ok(fat) = Fat::open_stick(BootStick(()), seen.part, seen.len()) else {
+        crate::kprintln!("{}: the stick's file system could not be opened again; nothing written", who);
         return false;
     };
     match fat.free() {
@@ -1873,7 +2386,7 @@ fn stick_save(who: &'static str, body: &[u8], ext: &[u8; 3]) -> bool {
     // \AFREPORT: there or not, the reports in it, a free slot
     let mut dir: Option<u32> = None;
     let mut not_dir = false;
-    let r = fat.dir(fat.root, &mut |e| {
+    let r = fat.dir_at(fat.root_at(), &mut |e| {
         if &e.short == SAVE_DIR {
             if e.attr & 0x10 != 0 {
                 dir = Some(e.clus);
@@ -1895,7 +2408,10 @@ fn stick_save(who: &'static str, body: &[u8], ext: &[u8; 3]) -> bool {
     let (mut count, mut high) = (0u32, 0u32);
     let mut slot = None;
     let mut ended = false;
-    let home = dir.unwrap_or(fat.root);
+    let home = match dir {
+        Some(dc) => DirAt::Cluster(dc),
+        None => fat.root_at(),
+    };
     if let Some(dc) = dir {
         let r = fat.dir(dc, &mut |e| {
             if let Some(n) = txt_number(&e.short) {
@@ -1915,7 +2431,7 @@ fn stick_save(who: &'static str, body: &[u8], ext: &[u8; 3]) -> bool {
             return false;
         }
     }
-    let r = fat.slots(home, &mut |n, o, e| {
+    let r = fat.slots_at(home, &mut |n, o, e| {
         if e[0] == 0 {
             ended = true;
         }
@@ -1988,7 +2504,7 @@ fn stick_save(who: &'static str, body: &[u8], ext: &[u8; 3]) -> bool {
         return false;
     }
     // read it all back from the stick (a fresh look at the file system)
-    let back = Fat::open(Stick, fat.part, fat.len()).and_then(|f| {
+    let back = Fat::open_stick(Stick, fat.part, fat.len()).and_then(|f| {
         let dc = dir.ok_or("the folder is not known")?;
         f.reads_back(dc, &name, fc, body)?;
         let (free, same, clean) = f.free()?;

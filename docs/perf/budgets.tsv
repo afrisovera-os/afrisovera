@@ -3,7 +3,10 @@
 # Metrics ending _mibs, _kibs_host or _bytes are better when higher: their limit is a floor. All others are ceilings.
 # The limits are the owner-facing promises; the tolerances catch a slowdown the day it lands.
 *	boot.kernel_ms	-	15	yes	kernel clock at the prompt, 1 GHz instruction clock
-pc	boot.kernel_ms	3000	15	yes	PC: under 3 s of kernel time to the shell (5.59 s on master, 2.58 s after the AHCI fix); next target 1.5 s
+pc	boot.kernel_ms	3000	25	yes	PC: under 3 s to the shell (the owner's promise, kept). Compared at a loose 25% only (architect, 22 Nov), above the runner's spread: the rig reads it with `uptime` after the prompt, a 0.3 s host pause and the serial line, and under -icount sleep=on the guest clock runs with the host while idle, so it carries the runner's latency (570 to 660 ms on one release kernel across machines, about 16%). boot.steps_total_ms is compared at 10% beside it; this row still watches time outside the named steps
+pc-rel	boot.kernel_ms	3000	25	yes	the release kernel: the same promise, the same loose 25% and the same reason as pc
+pc	boot.steps_total_ms	-	10	yes	the kernel's own boot steps, timed by the kernel (no host wait in it): 12 release boots of two kernels on one machine read 329 ms every time (22 Nov, W6)
+pc-rel	boot.steps_total_ms	-	10	yes	the same for the release kernel
 arm	boot.kernel_ms	2000	15	yes	phone/board: under 2 s
 *	mem.idle_total_kib	-	10	yes	image + frames in use at the idle prompt
 pc	mem.idle_total_kib	262144	10	yes	PC: the whole OS idles in 256 MiB or less (6% of a 4 GB laptop)
@@ -17,7 +20,7 @@ pc	mem.apps_rerun_growth_kib	0	-	no	the same 3 apps again leave nothing more (PC
 pc	mem.vmo_left_kib	0	-	yes	frames a finished ring-3 program keeps after its memory objects (vmotest, AFR-0001 7.6): none
 pc	vmo.map1m_us	-	15	no	map a 1 MiB memory object (frames taken, zeroed, not executable); compared once a baseline is kept
 pc	vmo.map16m_us	-	15	no	the same for 16 MiB (a Dira tab)
-*	compat.*	-	10	no	Daraja per-call ns (daraja bench): refused native call, native IPC, forwarded foreign call, forwarding's own share; C2's per-step A/B judges null and IPC at 2%
+*	compat.*	-	10	no	Daraja per-call ns (daraja bench, best of 5 silent rounds since da6b96a3): graded again. One kernel booted 3 times read the same each time (release: ipc 1742, null 153; debug: ipc 4014, null 197; 22 Nov). C2's per-step A/B judges null and IPC at 2%
 *	mem.apps_rerun_growth_kib	-	0	no	ARM: 72 KiB per 3-app run today (kernel stacks, process.rs, shared ARM file); target 0, never more
 *	image.total	-	5	yes	kernel RAM: code + data + zeroed data
 *	image.text	-	5	no
@@ -38,3 +41,6 @@ arm-rel	draw.desk.touch-*.full_us	-	15	no	the same on the release build
 *	net.sink_kibs_host	-	-	no	host clock: varies with the runner (31 MB to 12 MB seen), tracked only
 *	net.sink_bytes	-	-	no	host clock: varies with the runner (31 MB to 12 MB seen), tracked only
 *	boot.host_s	-	-	no	the runner's speed, informational only
+arm	stack.boot_deepest_b	-	-	no	the boot stack's deepest use in bytes, from the stackwater suite, of 1 MiB; tracked so the margin stays explained (95,856 B = 9%, ccb48928, the cloud runner with virtio-sound so the `say HELLO` voice path ran). A runner without virtio-sound skips that path and reads lower (stackwater now prints the runner and marks that a LOWER BOUND): compare like with like
+arm	image.bss_headroom_bytes	-	-	no	the gap from the end of the loaded sections to .bss: now 64-byte aligned in linker.ld after USER_MEM moved out of the image to boot-time 2 MiB-aligned DRAM, so .bss no longer steps in 2 MiB jumps (tracked only)
+arm-rel	image.bss_headroom_bytes	-	-	no	the gap from the end of the loaded sections to .bss: now 64-byte aligned in linker.ld after USER_MEM moved out of the image to boot-time 2 MiB-aligned DRAM, so .bss no longer steps in 2 MiB jumps (tracked only)

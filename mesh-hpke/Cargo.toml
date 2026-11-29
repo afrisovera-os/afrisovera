@@ -31,4 +31,15 @@ mesh-crypto = { path = "../mesh-crypto" }
 # Already in the tree through chacha20poly1305 (same pinned version): used to wipe secrets (F1).
 zeroize = { version = "=1.9.1", default-features = false }
 
+# On UEFI, unify sha2 with force-soft so ed25519-dalek never compiles sha2::x86 SIMD/cpuid paths (ADR 0007, SC-1).
+[target.'cfg(target_os = "uefi")'.dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(poly1305_force_soft)',
+    'cfg(chacha20_force_soft)',
+    'cfg(curve25519_dalek_backend, values("serial"))',
+] }
+
 [workspace]

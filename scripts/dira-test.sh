@@ -19,7 +19,8 @@ cd "$(dirname "$0")/.."
 T="${TMPDIR:-/tmp}"
 PY="${PY:-python3}"
 PORT="${DIRA_PORT:-18731}"
-DIRA_HASH="${DIRA_HASH-0e9b879da68aba57}" # the window after the walk, the same on ARM and PC (the cloud runner 13 Nov); empty = printed only
+DIRA_HASH="${DIRA_HASH-0e9b879da68aba57}" # ARM M1 window after the walk; PC is M2 ("plain HTTP, not private " on row 0)
+DIRA_PC_HASH="${DIRA_PC_HASH-}"
 PG=scripts/lib/dira-pages
 G="http://10.0.2.2:$PORT"
 
@@ -67,7 +68,7 @@ STEPS=(
     "gui" "desk mode pointer"
     "&dira $G/index.html" "@[dira] $G/index.html: 200" "~1.5" "!page"
     ":32" ":0d" "@[dira] $G/about.html: 200" "~1.5" "!about"
-    ":68" "~3"
+    ":68" "+[dira] $G/index.html: 200" "~1"
     ":20" "~1" ":6b" "~1"
     ":67" "~0.5" $(typed "$G/plain.txt") ":0d" "@[dira] $G/plain.txt: 200" "~1.5" "!plain"
     ":393939" ":0d" "~1"
@@ -139,7 +140,11 @@ grade() { # grade <serial log> <kernel> <shot dir>
         [ $((ha - hb)) -le 8192 ] || _f "big page: the heap high-water rose by $((ha - hb)) bytes (more than 8 KiB)" "$K"
         [ "$ua" -le $((ub + 1024)) ] || _f "big page: $((ua - ub)) bytes of heap left in use after it" "$K"
     fi
-    has "$(run "dira text https://10.0.2.2/" "$S")" "| Secure pages (https://) are not supported yet." "https"
+    if [ "$K" = pc ]; then
+        has "$(run "dira text https://10.0.2.2/" "$S")" "| No answer from the server." "https (M2)"
+    else
+        has "$(run "dira text https://10.0.2.2/" "$S")" "| Secure pages (https://) are not supported yet." "https"
+    fi
     has "$(run "dira text http://10.0.2.2:1/" "$S")" "| No answer from the server." "nothing listening"
     R="$(run "dira text $G/slow" "$S")"
     has "$R" "| No answer from the server." "a server that never answers"
@@ -174,9 +179,11 @@ grade() { # grade <serial log> <kernel> <shot dir>
     hasre "$R" "^\[dira\] $G/plain.txt: 200 OK" "typed address"
     has "$R" "[dira] closed (q)" "q closed"
     hasre "$R" "^\[desk\] cell window closed: the app ended \(0 event\(s\) dropped, grid hash [0-9a-f]{16}\)$" "window end"
-    local h; h="$(printf '%s\n' "$R" | grep -aoE 'grid hash [0-9a-f]{16}' | tail -1 | cut -d' ' -f3)"
+    local h want_h="$DIRA_HASH"
+    [ "$K" = pc ] && want_h="$DIRA_PC_HASH"
+    h="$(printf '%s\n' "$R" | grep -aoE 'grid hash [0-9a-f]{16}' | tail -1 | cut -d' ' -f3)"
     echo "  $K: grid hash $h"
-    if [ -n "$DIRA_HASH" ] && [ "$h" != "$DIRA_HASH" ]; then _f "grid hash $h, not $DIRA_HASH" "$K"; fi
+    if [ -n "$want_h" ] && [ "$h" != "$want_h" ]; then _f "grid hash $h, not $want_h" "$K"; fi
     hasre "$(run "desk verify" "$S")" "^\[desk\] verify: 0 of [0-9]+ rows differ" "desk verify"
     R="$(run "dira $G/slow?close" "$S")"
     hasre "$R" "^\[dira\] stopped loading \(the close box\): [0-9]{1,2} ms after it was asked, [0-9]{4} ms after the load began$" "a close request stops a hanging load"

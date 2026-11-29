@@ -1,0 +1,37 @@
+# daraja-win: the clean-room Windows bridge of Daraja (stage W0, AFR-0001 7.8). A sandboxed native AfriSovera
+# program that loads a relocatable PE32+ executable with afri-pe, sets up split TEB/PEB and sealed stub DLLs, and
+# answers its Win32 console/file calls with AfriSovera services.
+#
+# no_std, no dependencies beyond afri-pe, no unsafe in library modules.
+# Written from: Microsoft Learn PE/COFF format specification, Microsoft x64 ABI specification, and Microsoft Learn
+# Win32 API documentation (GetStdHandle, WriteFile, CreateFileW, ReadFile, CloseHandle, GetCommandLineW,
+# GetLastError, ExitProcess, System Error Codes). No Wine, ReactOS, Darling, or Windows SDK source or binary
+# disassembly was read (the clean-room rule).
+#
+# The empty [workspace] table detaches this crate from the kernel workspace. Host tests: scripts/daraja-win-test.sh
+[package]
+name = "daraja-win"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Daraja's clean-room Windows bridge: loads relocatable PE32+ programs and translates W0 Win32 calls."
+
+[dependencies]
+afri-pe = { path = "../afri-pe" }
+
+[[bin]]
+name = "daraja-win"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+
+[workspace]

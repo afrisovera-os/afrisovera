@@ -548,7 +548,7 @@ pub fn init() {
         unsafe { BLANK = read && s0.iter().all(|&x| x == 0) };
         // a disk with another system on it: used only through AfriSovera's own partition
         // (made by installpart, formatted by formatpart), never outside it
-        read && (&s0[..8] == b"AFRIVFS1" || (!unsafe { BLANK } && find_part()))
+        read && (crate::vfs::is_ours(&s0) || (!unsafe { BLANK } && find_part()))
     };
     // SAFETY: as above.
     unsafe { USABLE = usable };
@@ -1084,7 +1084,7 @@ pub fn claim() -> bool {
 fn find_part() -> bool {
     let Some((a, l)) = crate::gpt::ours_nvme() else { return false };
     let mut p0 = [0u8; 512];
-    if raw_read(a, &mut p0) && &p0[..8] == b"AFRIVFS1" {
+    if raw_read(a, &mut p0) && crate::vfs::is_ours(&p0) {
         // SAFETY: scalar state, boot context.
         unsafe { PART = (a, l) };
         crate::kprintln!("[nvme] AfriSovera's partition at sector {} ({} MiB) holds our files", a, l / 2048);

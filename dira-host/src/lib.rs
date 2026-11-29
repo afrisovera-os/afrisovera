@@ -6,6 +6,9 @@ pub mod url;
 pub mod http;
 #[path = "../../kernel/src/dira/html.rs"]
 pub mod html;
+/// Dira's heap (M2): userland/dira/src/heap.rs, unchanged; tests/heap.rs runs it against a model.
+#[path = "../../userland/dira/src/heap.rs"]
+pub mod heap;
 
 #[cfg(test)]
 mod tests {
@@ -139,7 +142,7 @@ mod tests {
         assert!(r.error.is_some());
         let (r, _) = http_in(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n123456789\r\n"]);
         assert!(r.error.is_some());
-        let big = vec![b'a'; 5000];
+        let big = vec![b'a'; 70_000]; // past the 64 KiB header cap, never terminated
         let mut m = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
         m.extend_from_slice(&big);
         let (r, _) = http_in(&[&m]);

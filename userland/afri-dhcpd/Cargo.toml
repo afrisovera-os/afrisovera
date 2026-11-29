@@ -1,0 +1,22 @@
+# userland/afri-dhcpd: unprivileged ring-3 LAN/VLAN DHCPv4 & SLAAC RA daemon (AfriSpot SC-11b).
+# Zero crates.io dependencies; uses #![forbid(unsafe_code)] afri-dhcp-proto for all wire parsing.
+[package]
+name = "afri-dhcpd"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+afri-dhcp-proto = { path = "../afri-dhcp-proto" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+debug = false
+codegen-units = 1
+incremental = false
+
+[workspace]

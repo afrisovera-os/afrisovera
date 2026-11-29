@@ -133,6 +133,39 @@ impl Write for Tee {
     }
 }
 
+/// A private run's own text (security-model.md section 12): the screen always shows it; the PL011 only in a build
+/// that is not a release (`private_serial`).
+struct PrivateTee;
+impl Write for PrivateTee {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if private_serial() {
+            Uart.write_str_bytes(s);
+        }
+        crate::framebuffer::console_write(s);
+        Ok(())
+    }
+}
+
+/// Whether a serial line may carry private text (and a picked file's name, desk.rs): on the phone, a debug build
+/// that is not a release only. Not fw_cfg: on ARM it is MMIO at 0x0902_0000, which on a real board can be ordinary
+/// RAM made to look like QEMU's signature (the architect, 22 Nov). So a release image never sends it to any serial
+/// line, the Pi's debug header included.
+pub const fn private_serial() -> bool {
+    cfg!(debug_assertions) && !cfg!(feature = "release")
+}
+
+/// A private run's own text: `_print` through `PrivateTee`, so only this print is private. `app` is for the PC's
+/// `report` count line; the phone has no report.
+pub fn print_private(_app: &str, args: core::fmt::Arguments) {
+    let prev = console_lock();
+    if crate::shell::capturing() {
+        crate::shell::capture(args); // the person's own `> file` or pager
+    } else {
+        let _ = PrivateTee.write_fmt(args);
+    }
+    console_unlock(prev);
+}
+
 // --- Interrupt-driven RX (2.87) ---------------------------------------------
 // A single-producer (the RX ISR) / single-consumer (the shell/getc) ring. The
 // producer only advances HEAD, the consumer only advances TAIL, so on this

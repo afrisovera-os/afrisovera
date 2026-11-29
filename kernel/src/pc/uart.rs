@@ -268,6 +268,12 @@ pub fn rx_irq() {
     }
 }
 
+/// Nothing typed waits in the console input ring (read from an interrupt too: a heuristic, never a lock).
+pub fn rx_empty() -> bool {
+    // SAFETY: two plain word reads; a stale answer only decides who gets one key.
+    unsafe { core::ptr::addr_of!(RX_HEAD).read_volatile() == core::ptr::addr_of!(RX_TAIL).read_volatile() }
+}
+
 /// One received byte, if one is waiting (from the ring, else from the port).
 pub fn getc() -> Option<u8> {
     let flags: u64;
@@ -343,20 +349,61 @@ pub fn fresh_line() {
     }
 }
 
+/// 0: not asked yet; 1: COM1 may carry private text (the test rig's fw_cfg opt/afrisovera/test-grants); 2: it may not.
+static PRIVATE_COM1: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Whether a serial line may carry private text: on the PC, COM1 under the QEMU test rig only (fw_cfg is an I/O port,
+/// and real hardware answers 0xFF there, so the check is safe; the architect, 22 Nov). Asked once.
+pub fn private_serial() -> bool {
+    match PRIVATE_COM1.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let yes = crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants");
+            PRIVATE_COM1.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+/// Every sink. `private` (security-model.md section 12) names a private run whose own text this is: then it goes to
+/// the screen alone (the scrollback, the framebuffer console, the screen) and to COM1 only under the QEMU test rig;
+/// never to `report` (which keeps and sends text), only its line count, and never to a USB serial cable (a wire to
+/// another machine). The kernel's own lines about the run stay ordinary prints.
+fn tee(s: &str, private: Option<&str>) {
+    if let Some(&b) = s.as_bytes().last() {
+        AT_LINE_START.store(b == b'\n', Ordering::Relaxed);
+    }
+    crate::conback::live(); // a scrolled-back console comes back first (conback.rs)
+    crate::conback::feed(s);
+    match private {
+        Some(app) => crate::report::note_private(app, s), // counted, never kept
+        None => crate::report::feed(s),                     // kept for `report` (the boot log and the latest lines)
+    }
+    if private.is_none() || private_serial() {
+        let _ = Com1.write_str(s);
+    }
+    crate::early_write(s); // the boot trail on the real screen, until the shell starts
+    if private.is_none() {
+        crate::xhci::serial_write(s); // and a USB serial cable, when one is plugged in
+    }
+    crate::framebuffer::console_write(s);
+    crate::screen::mark();
+}
+
 struct Tee;
 impl Write for Tee {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        if let Some(&b) = s.as_bytes().last() {
-            AT_LINE_START.store(b == b'\n', Ordering::Relaxed);
-        }
-        crate::conback::live(); // a scrolled-back console comes back first (conback.rs)
-        crate::conback::feed(s);
-        crate::report::feed(s); // kept for `report` (the boot log and the latest lines)
-        let _ = Com1.write_str(s);
-        crate::early_write(s); // the boot trail on the real screen, until the shell starts
-        crate::xhci::serial_write(s); // and a USB serial cable, when one is plugged in
-        crate::framebuffer::console_write(s);
-        crate::screen::mark();
+        tee(s, None);
+        Ok(())
+    }
+}
+
+/// A private run's own text (`print_private`), with the run's name for `report`'s count line.
+struct PrivateTee<'a>(&'a str);
+impl Write for PrivateTee<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        tee(s, Some(self.0));
         Ok(())
     }
 }
@@ -391,6 +438,28 @@ pub fn _print(args: core::fmt::Arguments) {
         crate::helpview::feed(args); // `help <word>` / `help <page>` (helpview.rs)
     } else {
         let _ = Tee.write_fmt(args);
+    }
+    PRINT_LOCK.store(false, Ordering::Release);
+    if flags & 0x200 != 0 {
+        crate::cpu::sti();
+    }
+}
+
+/// A private run's own text (security-model.md section 12): `_print` through `PrivateTee`, so only this print is
+/// private and no other core's line is ever taken for one. `app` names the run in `report`'s count line.
+pub fn print_private(app: &str, args: core::fmt::Arguments) {
+    let flags: u64;
+    // SAFETY: save RFLAGS and mask interrupts on this core for the length of the print.
+    unsafe { core::arch::asm!("pushfq; pop {}; cli", out(reg) flags) };
+    while PRINT_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    if crate::shell::capturing() {
+        crate::shell::capture(args); // the person's own `> file` or pager: their screen and their file
+    } else if crate::helpview::on() && !crate::shell::paging() {
+        crate::helpview::feed(args);
+    } else {
+        let _ = PrivateTee(app).write_fmt(args);
     }
     PRINT_LOCK.store(false, Ordering::Release);
     if flags & 0x200 != 0 {

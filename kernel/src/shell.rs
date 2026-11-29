@@ -29,30 +29,49 @@ pub fn run() -> ! {
 /// and only this prompt's read takes its line: a command's own key wait (`cpu_getc`, the pager, appget's y) never
 /// does, so the desk never answers a question the person did not see (the architect, 14 Nov).
 static AT_PROMPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HAS_TYPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The shell is idle at its prompt, with nothing typed.
+/// The shell is idle at its prompt (not running a command, pager or interactive sub-prompt).
 pub fn at_prompt() -> bool {
     AT_PROMPT.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// The prompt's key wait: a key, or the line a Circle tile asked for (only while nothing is typed). A key typed after
-/// a tile was clicked wins, and the tile's line is dropped.
-fn prompt_getc(len: usize) -> Result<u8, &'static str> {
+/// Partial characters have been typed on the current shell prompt line.
+pub fn has_partial_line() -> bool {
+    HAS_TYPED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The prompt's key wait: a key, or the line a Circle tile / Files Open / Dira button asked for.
+/// `desk::idle()` runs BEFORE `uart::getc()` so GUI input fields (`wifi_typing`) consume keys first,
+/// and on a laptop without a serial test rig, background keys are ignored unless Terminal is focused.
+fn prompt_getc(len: &mut usize) -> Result<u8, &'static str> {
     use core::sync::atomic::Ordering::Relaxed;
     end_catch();
-    AT_PROMPT.store(len == 0, Relaxed);
+    AT_PROMPT.store(true, Relaxed);
+    HAS_TYPED.store(*len > 0, Relaxed);
     loop {
+        crate::desk::idle(); // the desktop's input events and redraws (desk.rs): runs first so GUI fields get keys
+        if let Some(line) = crate::desk::launch_take() {
+            while *len > 0 {
+                crate::kprint!("\u{8} \u{8}");
+                *len -= 1;
+            }
+            HAS_TYPED.store(false, Relaxed);
+            AT_PROMPT.store(false, Relaxed);
+            return Err(line);
+        }
+        if crate::desk::wifi_typing_active() {
+            crate::uart::note_idle_wfi();
+            crate::cpu::wfi();
+            continue;
+        }
         if let Some(c) = crate::uart::getc() {
+            if !crate::desk::shell_takes_keys() {
+                continue;
+            }
             AT_PROMPT.store(false, Relaxed);
             crate::desk::launch_drop();
             return Ok(c);
-        }
-        crate::desk::idle(); // the desktop's input events and redraws (desk.rs): a tile is clicked here
-        if len == 0 {
-            if let Some(line) = crate::desk::launch_take() {
-                AT_PROMPT.store(false, Relaxed);
-                return Err(line);
-            }
         }
         crate::uart::note_idle_wfi();
         crate::cpu::wfi();
@@ -63,7 +82,7 @@ fn prompt_getc(len: usize) -> Result<u8, &'static str> {
 fn read_line(buf: &mut [u8; MAX_LINE]) -> &str {
     let mut len = 0;
     loop {
-        let c = match prompt_getc(len) {
+        let c = match prompt_getc(&mut len) {
             Ok(c) => c,
             Err(line) => {
                 // a Circle tile's line, shown as typed so the person sees what ran
@@ -564,6 +583,11 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             // PC's is shell_pc's.
             crate::process::run_net_test();
         }
+        "rt3test" => {
+            // calls 77 random_fill and 78 time_now for EL0 (AFR-0001 7.6; suite arm-rt3); the test rig only. The
+            // PC's is shell_pc's.
+            crate::process::run_rt_test();
+        }
         "dnsa" => {
             // ARM's checked DNS (S5c): a random id and port from the entropy source, or a named refusal without one
             crate::process::dns_a_shell(rest.trim());
@@ -596,6 +620,12 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             crate::kprintln!("[syssleep] running EL0 app that sleeps via a syscall...");
             crate::process::run_sleep_demo();
             crate::kprintln!("[syssleep] EL0 sleep syscall returned; app exited");
+        }
+        #[cfg(not(feature = "pc"))]
+        "sleepgap" => {
+            // suite sleep-masked: an EL0 SYS_SLEEP of 1000 ms and the longest gap between timer ticks meanwhile;
+            // `sleepgap kill`: the sleeper ended while asleep is never woken (the PC's own `sleepgap` is in shell_pc)
+            crate::process::run_sleep_gap(rest.trim() == "kill");
         }
         "edit" => {
             // Interactive EL0 app: keystrokes are routed to its window. It runs
@@ -632,6 +662,10 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
                 crate::virtio::blk_selftest();
             }
         }
+        // AFR-0011 V3: the new file system
+        "vfsformat" => crate::vfs::cmd_vfsformat(rest),
+        "vfscheck" => crate::vfs::cmd_vfscheck(),
+        "weights" => crate::vfs::cmd_weights(rest),
         "blkflush" => {
             // AFR-0011 V2: ask the disk in use to confirm that every write so far is on its medium. Writes nothing.
             let name = crate::virtio::blk_name();
@@ -751,6 +785,16 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
         "ps" => {
             // Read-only snapshot of the kernel process table (state per slot).
             crate::process::dump_table();
+            if let Some(name) = crate::desk::running_app_name() {
+                crate::kprintln!("[desk] foreground app: {} (type 'kill' to end it)", name);
+            }
+        }
+        "kill" => {
+            if crate::desk::end_running_app() {
+                crate::kprintln!("kill: ended foreground desktop app");
+            } else {
+                crate::kprintln!("kill: no foreground desktop app running");
+            }
         }
         "uuid" => cmd_uuid(line, cmd, rest),
         "factor" => cmd_factor(line, cmd, rest),
@@ -7302,6 +7346,20 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             crate::process::run_niavm_sandbox();
             crate::kprintln!("[niavm] sandbox test done");
         }
+        #[cfg(feature = "test-apps")]
+        "openwith" => {
+            // A8's suite (nia-openwith): store an open-with record the way Files' Open will. Test images only.
+            let mut it = rest.splitn(2, ' ');
+            let (name, app) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            // ow1..ow3 (A8), ow4..ow6 (the grant through A6's calls, nia-openwith)
+            const OW: [&str; 6] = ["ow1.wasm", "ow2.wasm", "ow3.wasm", "ow4.wasm", "ow5.wasm", "ow6.wasm"];
+            let app: &'static str = OW.iter().copied().find(|n| *n == app).unwrap_or("");
+            if app.is_empty() || crate::nia::open_with(name.as_bytes(), app).is_err() {
+                crate::kprintln!("openwith: usage openwith <a name of 1 to 24 bytes> <ow1.wasm to ow6.wasm>");
+            } else {
+                crate::kprintln!("openwith: {} for {}", name, app);
+            }
+        }
         "appget" => {
             // Install a Nia app from the network: appget <ip> <port> <name> <sha256> (appget.rs).
             crate::appget::run(rest, cpu_getc);
@@ -7538,7 +7596,11 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             } else if vfs::write(name, content.as_bytes()) {
                 crate::kprintln!("wrote {} bytes to {}", content.len(), name);
             } else {
-                crate::kprintln!("write: failed (name too long or filesystem full)");
+                if let Some(r) = vfs::new_name_refusal(name) {
+                    crate::kprintln!("write: refused: {}; nothing written", r.text());
+                } else {
+                    crate::kprintln!("write: failed (name too long or filesystem full)");
+                }
             }
         }
         "touch" => {
@@ -7550,7 +7612,11 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             } else if vfs::touch(name) {
                 crate::kprintln!("touched {}", name);
             } else {
-                crate::kprintln!("touch: failed (name too long or filesystem full)");
+                if let Some(r) = vfs::new_name_refusal(name) {
+                    crate::kprintln!("touch: refused: {}; nothing written", r.text());
+                } else {
+                    crate::kprintln!("touch: failed (name too long or filesystem full)");
+                }
             }
         }
         "rm" => {
@@ -7575,7 +7641,11 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
                         if vfs::write(dst, data) {
                             crate::kprintln!("copied {} -> {} ({} bytes)", src, dst, n);
                         } else {
-                            crate::kprintln!("cp: write failed (name too long or filesystem full)");
+                            if let Some(r) = vfs::new_name_refusal(dst) {
+                                crate::kprintln!("cp: refused: {}; nothing written", r.text());
+                            } else {
+                                crate::kprintln!("cp: write failed (name too long or filesystem full)");
+                            }
                         }
                     }
                 }
@@ -7596,7 +7666,11 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
                             vfs::remove(src);
                             crate::kprintln!("moved {} -> {}", src, dst);
                         } else {
-                            crate::kprintln!("mv: write failed (name too long or filesystem full)");
+                            if let Some(r) = vfs::new_name_refusal(dst) {
+                                crate::kprintln!("mv: refused: {}; nothing written", r.text());
+                            } else {
+                                crate::kprintln!("mv: write failed (name too long or filesystem full)");
+                            }
                         }
                     }
                 }
@@ -7663,7 +7737,6 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             // granted (it draws values) then denied (the kernel refuses).
             crate::nia::rand_demo();
         }
-        #[cfg(not(feature = "pc"))]
         "mesh" => {
             // Sovereign Mesh Phase 0 (AFR-0009, kernel/src/mesh/): `mesh id`, `mesh forget`, `mesh selftest`,
             // `mesh listen [port] [secs]`, `mesh send <ip>[:port] <text>`. Port defaults to 4401.

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The Andika tile in the Circle (afriui.md section 32, cell windows stage 4), on both kernels.
 #
-# The Circle holds the four system apps and Andika, a bundled app that passed the boot check, evenly round the ring.
+# The Circle holds the four system apps and Andika, Hati and Hesabu, bundled apps that passed the boot check, evenly round the ring.
 # A tile starts its app the way typing would: the shell's own prompt takes the tile's constant line, `nia andika.wasm`,
 # shows it as typed and runs it. The architect's rule (14 Nov): only the prompt's read takes it, never a command's key
 # wait, so while the shell is busy the tile is dim and a click shows a toast and queues nothing. This suite:
-#   `desk circle` lists five tiles, Andika fifth; the keyboard walk reaches it; Enter on it while the `desk key enter`
+#   `desk circle` lists seven tiles, Andika fifth; the keyboard walk reaches it; Enter on it while the `desk key enter`
 #     command runs is refused (the shell is busy);
 #   `desk later 500 tile andika.wasm` taps the tile once the shell waits at its prompt: the line appears as typed and
 #     Andika's cell window opens signed; a tile tapped while Andika runs (`desk cell plan ... tile andika.wasm`) is
@@ -40,7 +40,7 @@ grade() { # grade <serial log> <kernel name> <arm|pc>
     has() { grep -aqxF "$1" <<< "$S" || _f "no line: $1" "$2"; }
     count() { grep -acxF "$1" <<< "$S"; }
     grep -aqE 'PANIC|panicked|\[nia\] TRAP' <<< "$S" && _f "the kernel panicked, faulted or the app trapped" "$2"
-    has "[desk] circle: 5 tiles: files terminal settings about andika.wasm; app tiles dim (the shell is busy)" "$2"
+    has "[desk] circle: 7 tiles: files terminal settings about andika.wasm hati.wasm hesabu.wasm; app tiles dim (the shell is busy)" "$2"
     has "[desk] circle: andika.wasm" "$2"
     # the prompt was printed before the tile's tap, so the line shows on its own (in the Terminal, after the prompt)
     n="$(grep -acE '^(afrisovera> )?nia andika\.wasm$' <<< "$S")"
@@ -63,7 +63,7 @@ grade() { # grade <serial log> <kernel name> <arm|pc>
         has "appget: install v2.wasm? type y" "$2"
         has "appget: cancelled; nothing written" "$2"
     fi
-    has "[desk] circle: 5 tiles: files terminal settings about andika.wasm; app tiles dim (the shell is busy)" "$2"
+    has "[desk] circle: 7 tiles: files terminal settings about andika.wasm hati.wasm hesabu.wasm; app tiles dim (the shell is busy)" "$2"
     # two verifies: after the runs, and with the Circle open while the shell is busy (its app tile dim)
     n="$(grep -acE '^\[desk\] verify: 0 of [0-9]+ rows differ after a full redraw' <<< "$S")"
     [ "$n" -eq 2 ] || _f "$n of 2 desk verify runs found 0 rows differ" "$2"
@@ -71,7 +71,7 @@ grade() { # grade <serial log> <kernel name> <arm|pc>
 }
 
 GREEN="afrisovera> desk circle
-[desk] circle: 5 tiles: files terminal settings about andika.wasm; app tiles dim (the shell is busy)
+[desk] circle: 7 tiles: files terminal settings about andika.wasm hati.wasm hesabu.wasm; app tiles dim (the shell is busy)
 afrisovera> desk key right
 [desk] circle: andika.wasm
 afrisovera> desk key enter
@@ -100,7 +100,7 @@ appget: install v2.wasm? type y
 [desk] circle: andika.wasm not started, the shell is busy
 appget: cancelled; nothing written
 afrisovera> desk circle
-[desk] circle: 5 tiles: files terminal settings about andika.wasm; app tiles dim (the shell is busy)
+[desk] circle: 7 tiles: files terminal settings about andika.wasm hati.wasm hesabu.wasm; app tiles dim (the shell is busy)
 afrisovera> desk verify
 [desk] verify: 0 of 480 rows differ after a full redraw (12 partial frame(s) drawn before it)
 afrisovera> desk launcher
@@ -125,7 +125,7 @@ selftest() {
     case_ pc-green green "$(grep -v 'appget' <<< "$GREEN" | awk '/v2.wasm/{next} 1' | awk 'BEGIN{n=0} /not started/{n++; if (n==4) next} 1')" pc
     case_ empty red ""
     case_ panic red "$(printf '%s\nKERNEL PANIC at desk.rs\n' "$GREEN")"
-    case_ four-tiles red "$(sed 's/5 tiles: files terminal settings about andika.wasm/4 tiles: files terminal settings about/' <<< "$GREEN")"
+    case_ four-tiles red "$(sed 's/7 tiles: files terminal settings about andika.wasm hati.wasm hesabu.wasm/4 tiles: files terminal settings about/' <<< "$GREEN")"
     case_ walk-short red "$(grep -vx '\[desk\] circle: andika.wasm' <<< "$GREEN")"
     case_ ran-once red "$(one 'nia andika.wasm')"
     case_ ran-thrice red "$(printf '%s\nafrisovera> nia andika.wasm\n' "$GREEN")"

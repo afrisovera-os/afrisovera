@@ -85,6 +85,56 @@ pub fn lang_refused() -> Option<&'static str> {
 /// 2 24-hour. Kept here so the next config write carries it.
 static CLOCK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// The `screen ui` choices a `ui=` line may hold (afriui.md section 29, slice 2, the architect: strict, written only
+/// when chosen, like `clock24=`; it wins over auto at every boot).
+pub const UI_CHOICES: [&str; 8] = ["1", "1.25", "1.5", "1.75", "2", "2x-blocks", "3x-blocks", "4x-blocks"];
+/// The person's scale this boot once chosen: 0 none yet (the file says), 1 auto (no line), 2 + i UI_CHOICES[i].
+static UI: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// What a `ui=` line says: Some(choice) for one of UI_CHOICES, None when there is no line; anything else is
+/// Err(the value), and the screen then takes auto.
+pub fn ui_in(text: &str) -> Result<Option<&'static str>, &str> {
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ui=") {
+            let v = v.trim();
+            return match UI_CHOICES.iter().find(|&&c| c == v) {
+                Some(&c) => Ok(Some(c)),
+                None => Err(v),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// The person's scale: Some(choice), or None for auto (not chosen, or the saved line is damaged).
+pub fn ui() -> Option<&'static str> {
+    match UI.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => crate::vfs::read_str(CONF).and_then(|s| ui_in(s).ok().flatten()),
+        1 => None,
+        n => UI_CHOICES.get(n as usize - 2).copied(),
+    }
+}
+
+/// A saved `ui=` value that is not a scale, if there is one (the screen says so at boot).
+#[allow(dead_code)] // the ARM kernel has no screen ui
+pub fn ui_damaged() -> Option<&'static str> {
+    crate::vfs::read_str(CONF).and_then(|s| ui_in(s).err())
+}
+
+/// The person chose a scale (`screen ui`): keep it; None (auto) removes the line.
+#[allow(dead_code)] // the ARM kernel has no screen ui
+pub fn set_ui(choice: Option<&str>) -> Result<(), &'static str> {
+    let n = match choice {
+        None => 1,
+        Some(c) => match UI_CHOICES.iter().position(|&x| x == c) {
+            Some(i) => 2 + i as u8,
+            None => return Err("not a scale"),
+        },
+    };
+    UI.store(n, core::sync::atomic::Ordering::Relaxed);
+    persist(saved_boots(), lang())
+}
+
 /// What a `clock24=` line says (LANGUAGES_PLAN.md stage 5b, the architect's Q3): Some(true) for `1`, Some(false) for
 /// `0`, None when there is no line. Anything else is Err(the value): strict like `lang=`, and the clock then follows
 /// the language.
@@ -138,6 +188,7 @@ pub fn render<'a>(
     boots: u32,
     lang: &str,
     clock24: Option<bool>,
+    ui: Option<&str>,
 ) -> Result<&'a str, &'static str> {
     let lang = if lang_ok(lang) { lang } else { "en" };
     // the clock's line only once the person has chosen; until then the file is exactly what it was
@@ -149,11 +200,15 @@ pub fn render<'a>(
     fmtbuf::render(
         buf,
         format_args!(
-            "hostname=afrisovera\nip={}.{}.{}.{}\ngw={}.{}.{}.{}\ndns={}.{}.{}.{}\nboots={}\nlang={}\n{}",
+            "hostname=afrisovera\nip={}.{}.{}.{}\ngw={}.{}.{}.{}\ndns={}.{}.{}.{}\nboots={}\nlang={}\n{}{}{}{}",
             ip[0], ip[1], ip[2], ip[3],
             gw[0], gw[1], gw[2], gw[3],
             dns[0], dns[1], dns[2], dns[3],
-            boots, lang, clock
+            boots, lang, clock,
+            // the scale's line only once the person has chosen one (section 29, slice 2)
+            if ui.is_some() { "ui=" } else { "" },
+            ui.unwrap_or(""),
+            if ui.is_some() { "\n" } else { "" }
         ),
     )
 }
@@ -174,6 +229,7 @@ fn persist(boots: u32, lang: &str) -> Result<(), &'static str> {
         boots,
         lang,
         clock24(),
+        ui(),
     )?;
     // Checked rather than dropped: `vfs::write` has always returned whether it took the
     // file, and a config that was never written is exactly the state the next boot would
@@ -266,7 +322,7 @@ pub fn selftest() {
     let mut buf = [0u8; CONF_MAX];
     // The baseline: the fixed buffer produces exactly the bytes `format!` used to.
     // Byte-for-byte, because the next boot re-reads and parses this text.
-    let exact = match render(&mut buf, IP, GW, DNS, 7, "en", None) {
+    let exact = match render(&mut buf, IP, GW, DNS, 7, "en", None, None) {
         Ok(s) => {
             let n = s.len();
             case_ok(&mut pass, &mut total, s == EXPECT,
@@ -283,16 +339,16 @@ pub fn selftest() {
     // The boundary, on both sides — the whole reason the check is a refusal and not a
     // truncation. One byte short must lose the WHOLE write, not the last character:
     // "boots=7\n" cut to "boots=" parses on the next boot, and lies.
-    let fits = matches!(render(&mut buf[..exact], IP, GW, DNS, 7, "en", None), Ok(s) if s == EXPECT);
+    let fits = matches!(render(&mut buf[..exact], IP, GW, DNS, 7, "en", None, None), Ok(s) if s == EXPECT);
     case_ok(&mut pass, &mut total, exact > 0 && fits,
         "a buffer of exactly the rendered length is served, to the last byte");
     case_ok(&mut pass, &mut total,
-        exact > 0 && render(&mut buf[..exact - 1], IP, GW, DNS, 7, "en", None) == Err(fmtbuf::BOUND_BUF),
+        exact > 0 && render(&mut buf[..exact - 1], IP, GW, DNS, 7, "en", None, None) == Err(fmtbuf::BOUND_BUF),
         "one byte short is REFUSED by name — never written short, never half a key=value");
     // ...and every smaller buffer likewise: no length below the fit may report success.
     let mut all_refuse = exact > 0;
     for n in 0..exact {
-        all_refuse &= render(&mut buf[..n], IP, GW, DNS, 7, "en", None).is_err();
+        all_refuse &= render(&mut buf[..n], IP, GW, DNS, 7, "en", None, None).is_err();
     }
     case_ok(&mut pass, &mut total, all_refuse,
         "EVERY buffer below the fit refuses; none reports a partial render as a success");
@@ -302,7 +358,7 @@ pub fn selftest() {
     // still fits the buffer with room to spare. If this case ever fails, the boot path
     // has acquired a bound it can actually hit.
     let mut wide = [0u8; CONF_MAX];
-    let widest = render(&mut wide, [255; 4], [255; 4], [255; 4], u32::MAX, "abcdefgh", Some(true))
+    let widest = render(&mut wide, [255; 4], [255; 4], [255; 4], u32::MAX, "abcdefgh", Some(true), Some("4x-blocks"))
         .map(|s| s.len())
         .unwrap_or(usize::MAX);
     case_ok(&mut pass, &mut total, widest <= CONF_MAX,
@@ -310,7 +366,7 @@ pub fn selftest() {
 
     // the clock's line (stage 5b): written only once chosen, read back as written, anything else refused by name
     let mut cb = [0u8; CONF_MAX];
-    let chosen = render(&mut cb, IP, GW, DNS, 7, "en", Some(false)).unwrap_or("");
+    let chosen = render(&mut cb, IP, GW, DNS, 7, "en", Some(false), None).unwrap_or("");
     case_ok(&mut pass, &mut total,
         chosen.ends_with("lang=en\nclock24=0\n") && clock24_in(chosen) == Ok(Some(false))
             && clock24_in(EXPECT) == Ok(None) && clock24_in("clock24=1\n") == Ok(Some(true)),
@@ -319,6 +375,20 @@ pub fn selftest() {
         clock24_in("clock24=yes\n") == Err("yes") && clock24_in("clock24=\n") == Err("")
             && clock24_in("clock24=10\n") == Err("10"),
         "a clock24 line that is not 0 or 1 is refused by name, and the clock follows the language");
+    // the scale's line (afriui.md section 29, slice 2): written only once chosen, read back as written, strict
+    let mut ub = [0u8; CONF_MAX];
+    let with_ui = render(&mut ub, IP, GW, DNS, 7, "en", None, Some("1.5")).unwrap_or("");
+    case_ok(&mut pass, &mut total,
+        with_ui.ends_with("lang=en\nui=1.5\n") && ui_in(with_ui) == Ok(Some("1.5")) && ui_in(EXPECT) == Ok(None)
+            && UI_CHOICES.iter().all(|&c| {
+                let mut b = [0u8; CONF_MAX];
+                render(&mut b, IP, GW, DNS, 7, "en", None, Some(c)).map(|t| ui_in(t) == Ok(Some(c))).unwrap_or(false)
+            }),
+        "a ui line is written only once chosen, and every scale reads back as written");
+    case_ok(&mut pass, &mut total,
+        ui_in("ui=3\n") == Err("3") && ui_in("ui=\n") == Err("") && ui_in("ui=1.3\n") == Err("1.3")
+            && ui_in("ui=auto\n") == Err("auto"),
+        "a ui line that is not a scale is refused by name, and the screen takes auto");
 
     // stage 6: the test language is never kept, so a config naming it reads as English (the architect, 15 Nov)
     case_ok(&mut pass, &mut total,

@@ -15,20 +15,25 @@ fn absent(what: &str) {
 /// shell, P1.. are the ring-3 slots of `pc/proc.rs` (free or dead once the boot proof ran).
 pub fn dump_table() {
     let rows = crate::proc::table();
+    let show_len = if rows.len() > 5 && rows[5..].iter().all(|(s, _)| *s == "free") {
+        5
+    } else {
+        rows.len()
+    };
     crate::kprintln!("  SLOT  STATE     KIND    PREEMPT");
     crate::kprintln!("  P0    runnable  idle    no");
     let (mut runnable, mut blocked, mut dead) = (1u32, 0u32, 0u32);
-    for (i, (state, slices)) in rows.iter().enumerate() {
+    for (i, (state, slices)) in rows[..show_len].iter().enumerate() {
         match *state {
             "runnable" => runnable += 1,
-            "blk-send" | "blk-recv" => blocked += 1,
+            "blk-send" | "blk-recv" | "wait-gate" | "in-call" | "wait-chan" => blocked += 1,
             _ => dead += 1,
         }
         crate::kprintln!("  P{}    {:8}  {:6}  {}", i + 1, state, "ring3", if *slices > 0 { "yes" } else { "no" });
     }
     crate::kprintln!(
         "ps: {} slots, {} runnable, {} blocked, {} dead",
-        rows.len() + 1, runnable, blocked, dead
+        show_len + 1, runnable, blocked, dead
     );
     // the ARM row: every spawn costs a 16 KiB kernel stack from the heap (pc/proc.rs)
     crate::kprintln!(
@@ -165,6 +170,7 @@ pub fn run_sgi_el0_probe() { absent("SGI probe from EL0") }
 pub fn run_cell_test() { absent("ARM cell window test (the PC's own is `celltest3` in shell_pc, suite pc-cell3)") }
 pub fn run_net_test() { absent("ARM network test (the PC's own is `nettest3` in shell_pc, suite pc-net3)") }
 pub fn run_rt79_test() { absent("ARM clock test (the PC's own is `rt79test` in shell_pc, suite pc-rt79)") }
+pub fn run_rt_test() { absent("ARM random_fill and time_now test (the PC's own is `rt3test` in shell_pc, suite pc-rt3)") }
 pub fn dns_a_shell(_name: &str) { absent("ARM checked DNS (the PC asks through its lease: dira)") }
 pub fn run_vmo_test() { absent("ARM process memory test (the PC's own is `vmotest` in shell_pc, suite pc-vmo)") }
 /// `panprobe` (G2 part 2 step 2, ARM): the PC's probe is `smapprobe` (suite pc-userptr).
@@ -185,4 +191,23 @@ pub fn run_sleep_demo() {
     } else {
         crate::kprintln!("[pc] syssleep: the process did not exit cleanly");
     }
+}
+/// `sleepgap` (suite pc-sleep-masked): a ring-3 process sleeps 1000 ms by SYS_SLEEP; the line gives what it slept and
+/// the longest gap between two timer ticks meanwhile, the longest stretch with interrupts masked (rule: 20 ms).
+pub fn run_sleep_gap() {
+    let Some(pid) = crate::proc::spawn(crate::proc::code(crate::proc::Prog::Sleep1s), &[], false) else {
+        crate::kprintln!("[sleep] sleepgap: could not create the process");
+        return;
+    };
+    let t0 = crate::timer::cycles();
+    crate::cpu::tick_gap_reset();
+    crate::cpu::cli();
+    let exited = crate::proc::run_all();
+    crate::cpu::sti();
+    let gap = crate::cpu::tick_gap_max_us();
+    let ms = crate::timer::cycles().wrapping_sub(t0) * 1000 / crate::timer::hz().max(1);
+    crate::kprintln!(
+        "[sleep] P{} slept by SYS_SLEEP(1000); the run took {} ms; the longest gap between ticks {} us{}",
+        pid, ms, gap, if exited == 1 { "" } else { "; the process did not exit cleanly" }
+    );
 }

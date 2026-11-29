@@ -396,7 +396,10 @@ pub fn run_script(disk: RamDisk, ops: &[Op], dirty_cap: usize) -> (Fs<RamDisk>, 
 // ---------------------------------------------------------------------------------------------------------------
 // Fuzz entry points
 
-/// A populated, committed test image: a few folders and files, one of them past the direct pointers.
+/// A populated, committed test image: a few folders and files, one of them past the direct pointers (a single-
+/// indirect block). Kept small on purpose: every block it uses lies below area block 40, so the image target's
+/// 64-block window and the meta target's 41 blocks hold all of it (the fuzz control of 15 Nov found the image
+/// target's seed cut off when a 300 KiB file pushed the second commit's metadata past block 64).
 pub fn sample_image() -> RamDisk {
     let mut fs = Fs::format(RamDisk::new(TEST_SECTORS), [9; 16], T0).expect("format");
     let home = fs.lookup(ROOT_INO, b"home").expect("home");
@@ -404,7 +407,7 @@ pub fn sample_image() -> RamDisk {
     let a = fs.create(docs, b"a.txt", KIND_FILE, true).expect("a");
     fs.write_at(a, 0, b"hello").expect("write a");
     let big = fs.create(home, b"big.bin", KIND_FILE, true).expect("big");
-    fs.write_at(big, 0, &pattern(300 * 1024, 3)).expect("write big");
+    fs.write_at(big, 0, &pattern(40 * 1024, 3)).expect("write big");
     fs.sync().expect("sync");
     let apps = fs.lookup(ROOT_INO, b"apps").expect("apps");
     let x = fs.create(apps, b"x", KIND_FOLDER, true).expect("x");
@@ -453,39 +456,162 @@ fn exercise(fs: &mut Fs<RamDisk>) {
     }
 }
 
-/// Target `afrifs_image`: any bytes as a whole image (sector 0, then area blocks 0, 1, 2 and so on).
-pub fn fuzz_image(data: &[u8]) {
-    let mut d = RamDisk::new(TEST_SECTORS);
-    let mut chunks = Vec::new();
-    if !data.is_empty() {
-        let mut s = [0u8; SECTOR];
-        let n = data.len().min(SECTOR);
-        s[..n].copy_from_slice(&data[..n]);
-        chunks.push((0u64, s.to_vec()));
-        let mut blk = 0u64;
-        let mut at = n;
-        while at < data.len() && blk < 64 {
-            let mut b = vec![0u8; BLOCK];
-            let k = (data.len() - at).min(BLOCK);
-            b[..k].copy_from_slice(&data[at..at + k]);
-            chunks.push((AREA_START + blk * (BLOCK / SECTOR) as u64, b));
-            at += k;
-            blk += 1;
+// ---------------------------------------------------------------------------------------------------------------
+// Checksum fix-up: every structure is checksummed, so a random change is refused at the door and the code behind
+// the checks is never reached. In fix-up mode the targets recompute every checksum after mutating, from the leaves
+// up, so mount and the reader trust the mutated structures and their bounds checks are what is tested.
+
+fn read_blk(d: &mut RamDisk, blk: u64) -> Vec<u8> {
+    let mut b = vec![0u8; BLOCK];
+    let _ = d.read(AREA_START + blk * (BLOCK / SECTOR) as u64, &mut b);
+    b
+}
+
+fn write_blk(d: &mut RamDisk, blk: u64, b: &[u8]) {
+    let _ = d.write(AREA_START + blk * (BLOCK / SECTOR) as u64, b);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Leaf {
+    /// file or folder data: no pointers inside
+    Data,
+    /// an inode block: each inode's 11 pointers are trees of their own
+    Inodes,
+    /// a free-map leaf
+    Bitmap,
+}
+
+struct Fixer {
+    area: u64,
+    done: BTreeMap<u64, u32>,
+    budget: u32,
+}
+
+impl Fixer {
+    /// Recomputes the checksums under pointer `p` (a tree of height `h` whose leaves are `leaf`) and returns the
+    /// pointer with its own checksum fixed. Bounded: each block once, at most `budget` blocks.
+    fn fix(&mut self, d: &mut RamDisk, p: Ptr, h: u32, leaf: Leaf) -> Ptr {
+        if p.blk < 2 || p.blk >= self.area || h > 3 {
+            return p;
         }
+        if let Some(&c) = self.done.get(&p.blk) {
+            return Ptr { crc: c, ..p };
+        }
+        if self.budget == 0 {
+            return p;
+        }
+        self.budget -= 1;
+        self.done.insert(p.blk, 0);
+        let mut b = read_blk(d, p.blk);
+        if h > 0 {
+            for slot in 0..BLOCK / 16 {
+                let c = Ptr::decode(&b, 16 * slot);
+                if !c.is_null() {
+                    self.fix(d, c, h - 1, leaf).encode(&mut b, 16 * slot);
+                }
+            }
+        } else if leaf == Leaf::Inodes {
+            for k in 0..BLOCK / 256 {
+                for s in 0..11usize {
+                    let o = 256 * k + 48 + 16 * s;
+                    let c = Ptr::decode(&b, o);
+                    if !c.is_null() {
+                        let ch = if s < 8 { 0 } else { s as u32 - 7 };
+                        self.fix(d, c, ch, Leaf::Data).encode(&mut b, o);
+                    }
+                }
+            }
+        }
+        write_blk(d, p.blk, &b);
+        let c = crc32c(&b);
+        self.done.insert(p.blk, c);
+        Ptr { crc: c, ..p }
     }
-    for (s, b) in chunks {
-        let _ = d.write(s, &b);
+}
+
+/// Makes every checksum on the disk match what it covers: the label, both root records and every block reached.
+pub fn fix_checksums(d: &mut RamDisk) {
+    let mut s0 = d.sector(0);
+    if &s0[0..8] != LABEL_MAGIC {
+        return;
+    }
+    let c = crc32c(&s0[..508]);
+    s0[508..512].copy_from_slice(&c.to_le_bytes());
+    d.set_sector(0, s0);
+    let mut a8 = [0u8; 8];
+    a8.copy_from_slice(&s0[24..32]);
+    let area = u64::from_le_bytes(a8).min(d.sectors().saturating_sub(AREA_START) / (BLOCK / SECTOR) as u64);
+    let mut fx = Fixer { area, done: BTreeMap::new(), budget: 4096 };
+    for slot in 0..2u64 {
+        let mut r = read_blk(d, slot);
+        if &r[0..8] != ROOT_MAGIC {
+            continue;
+        }
+        let ih = r[48] as u32;
+        let mh = r[49] as u32;
+        let ip = fx.fix(d, Ptr::decode(&r, 16), ih, Leaf::Inodes);
+        ip.encode(&mut r, 16);
+        let mp = fx.fix(d, Ptr::decode(&r, 32), mh, Leaf::Bitmap);
+        mp.encode(&mut r, 32);
+        let c = crc32c(&r[..124]);
+        r[124..128].copy_from_slice(&c.to_le_bytes());
+        write_blk(d, slot, &r);
+    }
+}
+
+/// Target `afrifs_image`: byte 0 is the mode (bit 0: fix every checksum after building the image), then any bytes
+/// as a whole image: sector 0, then area blocks 0, 1, 2 and so on.
+pub fn fuzz_image(data: &[u8]) {
+    let mode = data.first().copied().unwrap_or(0);
+    let mut d = image_from_bytes(if data.is_empty() { data } else { &data[1..] });
+    if mode & 1 != 0 {
+        fix_checksums(&mut d);
     }
     if let Ok((mut fs, _)) = Fs::mount(d) {
         exercise(&mut fs);
     }
 }
 
-/// Target `afrifs_meta`: edits to a valid image's structures. Each edit is 4 bytes: which structure, an offset
-/// (u16) and a value; the structure is the label, root record A or B, or one of the image's first 40 blocks.
+/// The disk `fuzz_image` builds from its bytes (without the mode byte): sector 0, then area blocks 0 to 63.
+pub fn image_from_bytes(data: &[u8]) -> RamDisk {
+    let mut d = RamDisk::new(TEST_SECTORS);
+    if !data.is_empty() {
+        let mut s = [0u8; SECTOR];
+        let n = data.len().min(SECTOR);
+        s[..n].copy_from_slice(&data[..n]);
+        let _ = d.write(0, &s);
+        let mut blk = 0u64;
+        let mut at = n;
+        while at < data.len() && blk < 64 {
+            let mut b = vec![0u8; BLOCK];
+            let k = (data.len() - at).min(BLOCK);
+            b[..k].copy_from_slice(&data[at..at + k]);
+            write_blk(&mut d, blk, &b);
+            at += k;
+            blk += 1;
+        }
+    }
+    d
+}
+
+/// The image as `fuzz_image` takes it (without the mode byte): sector 0, then the area's first 64 blocks.
+pub fn image_bytes(d: &RamDisk) -> Vec<u8> {
+    let mut whole = d.sector(0).to_vec();
+    for b in 0..64u64 {
+        for k in 0..(BLOCK / SECTOR) as u64 {
+            whole.extend_from_slice(&d.sector(AREA_START + b * (BLOCK / SECTOR) as u64 + k));
+        }
+    }
+    whole
+}
+
+/// Target `afrifs_meta`: byte 0 is the mode (bit 0: fix every checksum after the edits), then edits to a valid
+/// image's structures, 4 bytes each: which structure, an offset (u16) and a value; the structure is the label, or
+/// one of the image's first 41 area blocks (0 and 1 are the root records).
 pub fn fuzz_meta(data: &[u8]) {
     let mut d = sample_image();
-    let mut b = Bytes::new(data);
+    let mode = data.first().copied().unwrap_or(0);
+    let mut b = Bytes::new(if data.is_empty() { data } else { &data[1..] });
     let mut edits = 0;
     while !b.done() && edits < 64 {
         edits += 1;
@@ -503,9 +629,11 @@ pub fn fuzz_meta(data: &[u8]) {
         s[within as usize] = val;
         d.set_sector(sector, s);
     }
-    match Fs::mount(d) {
-        Ok((mut fs, _)) => exercise(&mut fs),
-        Err(_) => {}
+    if mode & 1 != 0 {
+        fix_checksums(&mut d);
+    }
+    if let Ok((mut fs, _)) = Fs::mount(d) {
+        exercise(&mut fs);
     }
 }
 

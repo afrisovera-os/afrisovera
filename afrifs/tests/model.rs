@@ -322,19 +322,38 @@ fn a_failed_write_changes_nothing() {
     assert!(failed >= 4, "only {} writes to fail", failed);
 }
 
+/// The fuzz targets' seed must be a whole, valid volume inside their windows: the image target's 64 blocks rebuild
+/// it exactly, and every block it uses is below 40 (the meta target edits blocks 0 to 40). The fuzz control of
+/// 15 Nov showed what happens otherwise: the image target never got past mount.
+#[test]
+fn the_fuzz_seed_fits_the_targets_windows() {
+    let full = sample_image();
+    let (mut a, _) = Fs::mount(full.clone()).unwrap();
+    let want = dump(&mut a).unwrap();
+    let rebuilt = image_from_bytes(&image_bytes(&full));
+    let (mut b, _) = Fs::mount(rebuilt).expect("the image target's seed must mount");
+    assert!(b.check().clean(), "the rebuilt seed is not whole: {:?}", b.check().problems);
+    assert_eq!(dump(&mut b).unwrap(), want);
+    let top = full.written().keys().filter(|&&s| s >= AREA_START).map(|s| (s - AREA_START) / 8).max().unwrap();
+    assert!(top < 40, "the sample image uses area block {}, past the meta target's 41 blocks", top);
+}
+
 #[test]
 fn fuzz_entry_points_on_seeds_and_random_inputs() {
     let n = env_num("AFRIFS_FUZZ_ROUNDS", 300);
     let mut rng = Rng(0xf022_0011);
     // a valid image passes through the image target untouched
-    let img = sample_image();
-    let mut whole = img.sector(0).to_vec();
-    for b in 0..64u64 {
-        for k in 0..8 {
-            whole.extend_from_slice(&img.sector(AREA_START + b * 8 + k));
-        }
-    }
+    let mut whole = vec![0u8];
+    whole.extend_from_slice(&image_bytes(&sample_image()));
     fuzz_image(&whole);
+    // fix-up mode on an unchanged image: every checksum is already right, so nothing may change
+    let mut d = sample_image();
+    let before = d.written().clone();
+    fix_checksums(&mut d);
+    assert!(d.written() == &before, "fix-up changed a valid image");
+    let mut fixed = vec![1u8];
+    fixed.extend_from_slice(&image_bytes(&sample_image()));
+    fuzz_image(&fixed);
     fuzz_meta(&[]);
     fuzz_walk(b"\x04docs/a.txt");
     fuzz_walk(b"\x00home/docs/../docs");
@@ -344,8 +363,9 @@ fn fuzz_entry_points_on_seeds_and_random_inputs() {
         let data = rng.bytes(len);
         fuzz_image(&data);
         let mut mutated = whole.clone();
+        mutated[0] = rng.next() as u8;
         for _ in 0..rng.below(8) + 1 {
-            let at = rng.below(mutated.len() as u64) as usize;
+            let at = 1 + rng.below(mutated.len() as u64 - 1) as usize;
             mutated[at] ^= rng.next() as u8 | 1;
         }
         fuzz_image(&mutated);
@@ -362,18 +382,18 @@ fn fuzz_entry_points_on_seeds_and_random_inputs() {
 #[test]
 fn write_fuzz_seeds() {
     let Ok(dir) = std::env::var("DUMP_SEEDS") else { return };
-    let img = sample_image();
-    let mut whole = img.sector(0).to_vec();
-    for b in 0..64u64 {
-        for k in 0..8 {
-            whole.extend_from_slice(&img.sector(AREA_START + b * 8 + k));
-        }
-    }
+    let img = image_bytes(&sample_image());
+    let mut checked = vec![0u8];
+    checked.extend_from_slice(&img);
+    let mut fixed = vec![1u8];
+    fixed.extend_from_slice(&img);
     let seeds: Vec<(&str, &str, Vec<u8>)> = vec![
-        ("afrifs_image", "valid", whole),
+        ("afrifs_image", "valid", checked),
+        ("afrifs_image", "valid-fixup", fixed),
         ("afrifs_meta", "none", Vec::new()),
-        ("afrifs_meta", "label", vec![0, 20, 0, 1]),
-        ("afrifs_meta", "root", vec![1, 8, 0, 9]),
+        ("afrifs_meta", "label", vec![0, 0, 20, 0, 1]),
+        ("afrifs_meta", "root", vec![0, 1, 8, 0, 9]),
+        ("afrifs_meta", "folder-fixup", vec![1, 5, 10, 0, 0]),
         ("afrifs_walk", "docs", b"\x03docs/a.txt".to_vec()),
         ("afrifs_walk", "dotdot", b"\x03docs/../docs".to_vec()),
         ("afrifs_ops", "mix", (0u8..=255).collect()),

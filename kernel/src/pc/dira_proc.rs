@@ -33,7 +33,9 @@ pub fn record() {
         &DIRA_SOURCE[..16.min(DIRA_SOURCE.len())],
         DIRA_TOOLCHAIN
     );
-    if !intact() || DIRA_BIN.len() != DIRA_BYTES {
+    // integrity::record just hashed DIRA_BIN; check the manifest entry against DIRA_SHA256
+    // (catches both byte mismatch and a full manifest) without hashing 794 KiB twice at boot.
+    if crate::integrity::expected(NAME) != Some(DIRA_SHA256) || DIRA_BIN.len() != DIRA_BYTES {
         crate::kprintln!("[dira] the built-in Dira does not match its recorded hash: it will not be started");
     }
 }
@@ -50,6 +52,20 @@ fn heap_line(when: &str) {
         crate::heap::high_water()
     );
 }
+
+static HOME_HTML: &[u8] = b"<h1>Dira - AfriSovera Web Browser (M3)</h1>\
+<p>Fast TLS 1.3 HTTPS text reader running in a strict hardware-sandboxed ring-3 process.</p>\
+<h2>Quick Links (type a link number + Enter)</h2>\
+<ul>\
+<li><a href=\"https://text.npr.org/\">NPR News (Fast Text Edition)</a></li>\
+<li><a href=\"https://lite.cnn.com/\">CNN Lite (Text News)</a></li>\
+<li><a href=\"https://en.wikipedia.org/wiki/Main_Page\">Wikipedia (Main Page)</a></li>\
+<li><a href=\"https://lite.duckduckgo.com/lite/?q=AfriSovera\">DuckDuckGo Web Search (example results)</a></li>\
+<li><a href=\"https://example.com/\">Example.com (HTTPS Test Page)</a></li>\
+</ul>\
+<h2>How to Browse</h2>\
+<p>Click the top bar (or press <b>g</b> or <b>/</b>), type any website like <b>bbc.co.uk</b> or search words, and press Enter.</p>\
+<p>Type a link number (<b>1</b> to <b>5</b>) + Enter to follow a link. Press <b>h</b> back, <b>r</b> reload, <b>Space</b> page down, <b>q</b> or click <b>X</b> twice to close.</p>\n";
 
 /// The shell command.
 pub fn run(args: &str) {
@@ -75,14 +91,25 @@ pub fn run(args: &str) {
     };
     let fits = match rest.split_once(' ') {
         Some(("file", name)) => add(b"file:") && add(name.trim().as_bytes()),
+        _ if !rest.starts_with("http://")
+            && !rest.starts_with("https://")
+            && !rest.starts_with("file:")
+            && !rest.contains(':')
+            && rest.contains('.') =>
+        {
+            add(b"https://") && add(rest.as_bytes())
+        }
         _ => add(rest.as_bytes()),
     };
     if !fits {
         return crate::kprintln!("dira: the address is longer than 512 bytes, so Dira was not started (nothing was cut)");
     }
     let arg = &arg[..n];
-    // `dira file`: the store file, if there is one by that name (Dira says so itself when there is not)
-    let file = arg.strip_prefix(b"file:").and_then(|name| core::str::from_utf8(name).ok()).and_then(|name| crate::vfs::read_full(name.trim()));
+    // `dira file`: the store file, if there is one by that name (or built-in home.html)
+    let file = arg.strip_prefix(b"file:").and_then(|name| core::str::from_utf8(name).ok()).and_then(|name| {
+        let name = name.trim();
+        crate::vfs::read_full(name).or_else(|| if name == "home.html" { Some(HOME_HTML) } else { None })
+    });
     if !intact() {
         return crate::kprintln!("dira: the built-in Dira does not match its recorded hash, so it was not started");
     }

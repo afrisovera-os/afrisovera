@@ -533,7 +533,7 @@ unsafe fn probe_channel(cmd: u16, ctl: u16, chan: u8) {
         // whose disk is it? only a blank one (after claimdisk ide) or our own is ever written
         let read = read_raw(i, 0);
         let s0 = &*addr_of!(SECTOR);
-        let ours = read && &s0[..8] == b"AFRIVFS1";
+        let ours = read && crate::vfs::is_ours(&s0[..]);
         let blank = read && s0.iter().all(|&x| x == 0);
         // a GPT disk (Windows) with AfriSovera's partition in it, already formatted
         let part = if read && !ours && !blank && (*addr_of!(DISK)).is_none() { find_part(i) } else { None };
@@ -578,7 +578,7 @@ fn find_part(i: usize) -> Option<(u64, u64)> {
     let cap = unsafe { DRIVES[i].sectors };
     let (a, l) = crate::gpt::ours_ide(i as u32, cap)?;
     let mut s = [0u8; 512];
-    if raw_read(i as u32, a, &mut s) && &s[..8] == b"AFRIVFS1" {
+    if raw_read(i as u32, a, &mut s) && crate::vfs::is_ours(&s) {
         crate::kprintln!("[ide] ide{}: AfriSovera's partition at sector {} ({} MiB) holds our files", i, a, l / 2048);
         return Some((a, l));
     }

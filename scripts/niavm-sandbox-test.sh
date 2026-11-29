@@ -3,12 +3,15 @@
 # (ARM) or ring-3 (PC) process, must stop an app that
 #   1. calls an import it does not know: before the fix the call was skipped and the app went on (print(1) ran);
 #   2. hands `speak` an offset past its 1,024-byte memory: before the fix the bytes past the memory were spoken and
-#      the app went on (print(2) ran).
-# The test images' `niavm-sandbox` command runs niavm's test build (feature sandbox-test), which runs both modules.
+#      the app went on (print(2) ran);
+#   3. (item 9's rest) calls a host function its own afri.permissions list does not grant: it lists only print, then
+#      calls speak. niavm reads the list with the kernel's own reader (kernel/src/nia_perms.rs).
+# The test images' `niavm-sandbox` command runs niavm's test build (feature sandbox-test), which runs all three.
 # Graded:
 #   - test 1: the DENIED line for 'nope' and the TRAP line; "test 1 (unknown import): stopped"; no print(1);
 #   - test 2: the out-of-bounds TRAP line; "test 2 (offset past memory): stopped"; nothing spoken; no print(2);
-#   - on the PC the exit code is 3 (both stopped);
+#   - test 3: the DENIED line for 'speak'; "test 3 (a call without its permission): stopped"; no print(3);
+#   - on the PC the exit code is 7 (all three stopped);
 #   - the normal `niavm` still speaks its answer and exits cleanly (code 0 on the PC).
 # Both kernels (on the PC through the pc-arch shim). Needs python3.
 set -uo pipefail
@@ -49,8 +52,11 @@ grep -aqF "[nia] TRAP: out of bounds memory access" <<< "$S" || fail "test 2: no
 grep -aqF "[niavm] test 2 (offset past memory): stopped" <<< "$S" || fail "test 2: the app was not stopped at the bad offset"
 grep -aqF "speaking:" <<< "$S" && fail "test 2: bytes past the memory were spoken"
 grep -aqE "\] 0x2$" <<< "$S" && fail "test 2: print(2) ran after the bad offset"
+grep -aqF "[nia] DENIED: app called host 'speak' without the capability" <<< "$S" || fail "test 3: no DENIED line for speak (not in its list)"
+grep -aqF "[niavm] test 3 (a call without its permission): stopped" <<< "$S" || fail "test 3: the app was not stopped"
+grep -aqE "\] 0x3$" <<< "$S" && fail "test 3: print(3) ran after the refused call"
 if [ "$PC" = 1 ]; then
-    grep -aqE "niavm sandbox test exited \(1 by exit, code 3\)" <<< "$S" || fail "the PC exit code is not 3 (both tests stopped)"
+    grep -aqE "niavm sandbox test exited \(1 by exit, code 7\)" <<< "$S" || fail "the PC exit code is not 7 (all three tests stopped)"
     grep -aqE "Nia interpreter exited \(ring 3, code 0\)" <<< "$N" || fail "the normal niavm did not exit with code 0"
 fi
 grep -aqF "[asili voice @EL0] speaking: \"I AM ASILI" <<< "$N" || fail "the normal niavm no longer speaks its answer"

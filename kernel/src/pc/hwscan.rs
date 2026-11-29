@@ -4,8 +4,9 @@
 //! It lists every PCI function, every USB device the USB host driver knows, the ACPI tables and the
 //! devices the ACPI tables name, and marks each one:
 //!   driven       an AfriSovera driver runs it now;
-//!   class        a driver's match table (Asili v0 BINDS, pc/hwdb.rs) covers it, but it is not in use now
-//!                (another one is, it did not start, or it sits past the buses the drivers walk);
+//!   class        a driver's match table (Asili v0 BINDS, pc/hwdb.rs) covers it, but no driver took it (another
+//!                one is in use, the driver's own check refused it, or it sits past the buses the drivers walk);
+//!                the line says "covered by <driver>'s table, but no driver took it", never that the driver runs it;
 //!   missing      no driver yet; Wi-Fi lines name the chip family and the firmware it would need;
 //!   none needed  chipset parts with nothing for an OS to drive.
 //! `hwscan <id>` gives the verdict for one id as Windows' Device Manager shows it, so a PC can be
@@ -102,19 +103,28 @@ impl Counts {
 /// The driver that took PCI function b:d.f, and the name its BINDS gives that function.
 fn took(b: u8, d: u8, f: u8, id: u32) -> Option<(&'static str, &'static str)> {
     let at = (b, d, f);
-    let single: [(&'static str, Option<(u8, u8, u8)>, &'static [hwdb::Part]); 6] = [
+    let single: [(&'static str, Option<(u8, u8, u8)>, &'static [hwdb::Part]); 7] = [
         ("nvme", crate::nvme::at(), crate::nvme::BINDS),
         ("ahci-sata", crate::ahci::at(), crate::ahci::BINDS),
-        ("intel-e1000", crate::e1000::at(), crate::e1000::BINDS),
-        ("realtek-nic", crate::rtl8169::at(), crate::rtl8169::BINDS),
         ("sd-card", crate::sdhci::at(), crate::sdhci::BINDS),
+        ("rtsx-sd", crate::rtsx::at(), crate::rtsx::BINDS),
         ("intel-hda", crate::hda::at(), crate::hda::BINDS),
+        ("intel-wifi", crate::iwm::at(), crate::iwm::BINDS),
+        ("intel-gfx", crate::intel_gfx::at(), crate::intel_gfx::BINDS),
     ];
     let name = |parts: &'static [hwdb::Part]| hwdb::pci_part(parts, b, d, f, id).map(|p| p.name).unwrap_or("");
     for (drv, a, parts) in single {
         if a == Some(at) {
             return Some((drv, name(parts)));
         }
+    }
+    let (e, n) = crate::e1000::controllers();
+    if e[..n].contains(&at) {
+        return Some(("intel-e1000", name(crate::e1000::BINDS)));
+    }
+    let (r, n) = crate::rtl8169::controllers();
+    if r[..n].contains(&at) {
+        return Some(("realtek-nic", name(crate::rtl8169::BINDS)));
     }
     let (ide, n) = crate::ide::controllers();
     if ide[..n].contains(&at) {
@@ -127,6 +137,10 @@ fn took(b: u8, d: u8, f: u8, id: u32) -> Option<(&'static str, &'static str)> {
     let (v, n) = hwdb::virtio_at();
     if v[..n].contains(&at) {
         return Some(("virtio", name(hwdb::VIRTIO_BINDS)));
+    }
+    let (i2c, n) = crate::lpss_i2c::controllers();
+    if i2c[..n].contains(&at) {
+        return Some(("lpss-i2c", name(crate::lpss_i2c::BINDS)));
     }
     None
 }
@@ -143,8 +157,7 @@ fn covers(b: u8, d: u8, f: u8, id: u32) -> Option<(&'static str, &'static str)> 
     None
 }
 
-fn scan_pci(c: &mut Counts) {
-    crate::kprintln!("hwscan: PCI (every bus, read only)");
+fn walk_pci(mut f: impl FnMut(u8, u8, u8, u32, u32)) {
     for b in 0..=255u8 {
         for d in 0..32u8 {
             let id0 = cfg32(b, d, 0, 0);
@@ -152,36 +165,44 @@ fn scan_pci(c: &mut Counts) {
                 continue;
             }
             let multi = cfg32(b, d, 0, 0x0C) & 0x0080_0000 != 0;
-            for f in 0..if multi { 8u8 } else { 1 } {
-                let id = if f == 0 { id0 } else { cfg32(b, d, f, 0) };
-                let (v, dv) = ((id & 0xFFFF) as u16, (id >> 16) as u16);
-                if v == 0xFFFF {
+            for func in 0..if multi { 8u8 } else { 1 } {
+                let id = if func == 0 { id0 } else { cfg32(b, d, func, 0) };
+                if id & 0xFFFF == 0xFFFF {
                     continue;
                 }
-                let class = cfg32(b, d, f, 0x08) >> 16;
-                crate::kprint!("  pci {:02x}:{:02x}.{} {:04x}:{:04x} {}: ", b, d, f, v, dv, hwdb::pci_class_name(class));
-                if let Some((drv, part)) = took(b, d, f, id) {
-                    c.driven += 1;
-                    crate::kprintln!("driven by {} ({})", drv, part);
-                } else if let Some((drv, part)) = covers(b, d, f, id) {
-                    c.class += 1;
-                    crate::kprintln!("class: {} covers it ({}), not in use now", drv, part);
-                } else if let Some((name, fam)) = hwdb::chip(v, dv) {
-                    c.missing += 1;
-                    crate::kprintln!("missing: Wi-Fi {}; {}; {}", name, fam_short(fam), hwdb::fw_line(hwdb::fam_fw(fam)));
-                } else if hwdb::pci_none_needed(class) {
-                    c.none += 1;
-                    crate::kprintln!("none needed (chipset part)");
-                } else if class >> 8 == 0x03 {
-                    c.missing += 1;
-                    crate::kprintln!("missing: no graphics driver; the screen runs on the firmware's framebuffer");
-                } else {
-                    c.missing += 1;
-                    crate::kprintln!("missing: no driver in AfriSovera yet");
-                }
+                let cr = cfg32(b, d, func, 0x08);
+                f(b, d, func, id, cr);
             }
         }
     }
+}
+
+fn scan_pci(c: &mut Counts) {
+    crate::kprintln!("hwscan: PCI (every bus, read only)");
+    walk_pci(|b, d, f, id, cr| {
+        let (v, dv) = ((id & 0xFFFF) as u16, (id >> 16) as u16);
+        let class = cr >> 16;
+        crate::kprint!("  pci {:02x}:{:02x}.{} {:04x}:{:04x} {}: ", b, d, f, v, dv, hwdb::pci_class_name(class));
+        if let Some((drv, part)) = took(b, d, f, id) {
+            c.driven += 1;
+            crate::kprintln!("driven by {} ({})", drv, part);
+        } else if let Some((drv, part)) = covers(b, d, f, id) {
+            c.class += 1;
+            crate::kprintln!("class: covered by {}'s table ({}), but no driver took it", drv, part);
+        } else if let Some((name, fam)) = hwdb::chip(v, dv) {
+            c.missing += 1;
+            crate::kprintln!("missing: Wi-Fi {}; {}; {}", name, fam_short(fam), hwdb::fw_line(hwdb::fam_fw(fam)));
+        } else if hwdb::pci_none_needed(class) {
+            c.none += 1;
+            crate::kprintln!("none needed (chipset part)");
+        } else if class >> 8 == 0x03 {
+            c.missing += 1;
+            crate::kprintln!("missing: no graphics driver; the screen runs on the firmware's framebuffer");
+        } else {
+            c.missing += 1;
+            crate::kprintln!("missing: no driver in AfriSovera yet");
+        }
+    });
 }
 
 /// The driver family of a Wi-Fi chip, short (the family's whole line is `wifi`'s).
@@ -215,7 +236,13 @@ fn scan_usb(c: &mut Counts) {
     let ifs = crate::xhci::others_if();
     for (k, &(v, p, dc, ic)) in others[..no].iter().enumerate() {
         let cl = if dc != 0 { dc } else { ic };
-        if let Some((name, fam)) = hwdb::stick(v, p) {
+        if let Some(name) = hwdb::biometric_gated(v, p, cl) {
+            c.off += 1;
+            crate::kprintln!(
+                "  usb {:04x}:{:04x} {}: off: biometric hardware requires open spec and security review",
+                v, p, name
+            );
+        } else if let Some((name, fam)) = hwdb::stick(v, p) {
             c.missing += 1;
             crate::kprintln!("  usb {:04x}:{:04x} Wi-Fi stick: missing: {}; {}", v, p, name, hwdb::fw_line(hwdb::ufam_fw(fam)));
         } else if let Some((drv, part)) = crate::xhci::covers(ifs[k], v, p) {
@@ -223,7 +250,8 @@ fn scan_usb(c: &mut Counts) {
             c.class += 1;
             let (what, why) = (crate::xhci::class_name(ifs[k].0), crate::xhci::other_words(ifs[k].0));
             let why = if why == what { "the driver's own check refused it (the boot log says why)" } else { why };
-            crate::kprintln!("  usb {:04x}:{:04x} {}: class: {} covers it ({}), not in use: {}", v, p, what, drv, part.name, why);
+            // the architect, 22 Nov 2026: the wording must not read as if the driver runs it
+            crate::kprintln!("  usb {:04x}:{:04x} {}: class: covered by {}'s table ({}), but no driver took it: {}", v, p, what, drv, part.name, why);
         } else {
             c.missing += 1;
             crate::kprintln!("  usb {:04x}:{:04x} {}: missing: no driver in AfriSovera yet", v, p, crate::xhci::class_name(cl));
@@ -783,6 +811,7 @@ fn unbound(say: bool) -> (u32, u32) {
                 match h {
                     How::Pci(_) => "PCI, its probe decides from its own BINDS",
                     How::Usb(_) => "USB, its own BINDS, asked by the USB host driver's descriptor walk",
+                    How::Acpi(_) => "ACPI, its probe decides from its own BINDS and _CRS/_DSM",
                     How::Platform => "fixed place (CPU, firmware or legacy port): no bus id",
                 }
             ),
@@ -822,6 +851,8 @@ fn help() {
     crate::kprintln!("hwscan             every PCI, USB and ACPI device of this PC, each marked driven, class, missing or none needed");
     crate::kprintln!("hwscan <id>        one device by its id: 8086:2723, PCI\\VEN_8086&DEV_2723&CC_0280, USB\\VID_0CF3&PID_9271, ACPI\\PNP0C50 or ELAN0001");
     crate::kprintln!("hwscan drivers     every registered driver and how it finds its device");
+    crate::kprintln!("hwscan catalog     verify signed MANIFEST.idx on USB stick and match un-driven hardware (read-only metadata)");
+    crate::kprintln!("hwscan export-req  preview anonymous missing-drivers.req and write to USB boot stick with confirmation code");
     crate::kprintln!("hwscan selftest    the ACPI table checks and scanner run on broken tables built in memory");
     crate::kprintln!("  read only: nothing is written, no device is switched on, no serial number or MAC address is shown");
     crate::kprintln!("  ACPI devices come from a byte scan of the ACPI tables (no AML interpreter): a line can be false (\"_HID\" inside other data), and a device the firmware switches off is still listed");
@@ -829,6 +860,20 @@ fn help() {
 
 /// `hwscan <arg>`.
 pub fn command(arg: &str) {
+    let arg = arg.trim();
+    if arg == "catalog" {
+        return catalog();
+    }
+    if arg == "export-req" {
+        return export_req(None);
+    }
+    if let Some(rest) = arg.strip_prefix("export-req ") {
+        let mut w = rest.split_whitespace();
+        return match (w.next(), w.next(), w.next()) {
+            (Some("yes"), Some(c), None) => export_req(Some(c)),
+            _ => crate::kprintln!("hwscan export-req: type hwscan export-req (it previews the request and gives the code; nothing is written without the code)"),
+        };
+    }
     match arg {
         "" => show(),
         "help" => help(),
@@ -840,6 +885,174 @@ pub fn command(arg: &str) {
         }
         _ => lookup(arg),
     }
+}
+
+fn catalog() {
+    let bytes = match crate::esp::read_driver_catalog(crate::drvidx::MAX_CATALOG_BYTES) {
+        Ok(b) => b,
+        Err(why) => {
+            crate::kprintln!("hwscan catalog: {}", why);
+            return;
+        }
+    };
+    let floor = crate::drvidx::LAST_TRUSTED_SEQ.floor();
+    let view = match crate::drvidx::verify_with(
+        &bytes,
+        &crate::drvidx::DRIVER_CATALOG_KEYS,
+        floor,
+        crate::sha256::digest,
+        crate::ed25519::verify,
+    ) {
+        Ok(v) => v,
+        Err(why) => {
+            crate::kprintln!("hwscan catalog: REFUSED: {}", why.reason());
+            return;
+        }
+    };
+    if let Err(why) = crate::drvidx::LAST_TRUSTED_SEQ.advance_seq(view.catalog_seq, false) {
+        crate::kprintln!("hwscan catalog: REFUSED: {}", why.reason());
+        return;
+    }
+    if view.demo_key {
+        crate::kprintln!("hwscan catalog: signed by the DEMO driver catalog key: a test build, never a real catalog");
+    }
+    crate::kprintln!(
+        "hwscan catalog: MANIFEST.idx sequence {}, {} entry(ies) verified (read-only metadata; execution disabled in Slice 3)",
+        view.catalog_seq,
+        view.entry_count
+    );
+    let mut matches = 0u32;
+    walk_pci(|b, d, f, id, cr| {
+        if took(b, d, f, id).is_some() || hwdb::pci_none_needed(cr >> 16) {
+            return;
+        }
+        let (v, dv) = ((id & 0xFFFF) as u16, (id >> 16) as u16);
+        let class24 = (cr >> 8) & 0x00FF_FFFF;
+        let rev = (cr & 0xFF) as u8;
+        if let Some((ent, pkg, exact)) = view.match_pci(v, dv, class24, rev) {
+            matches += 1;
+            let _ = crate::drvidx::load_package(&ent);
+            crate::kprintln!(
+                "  match pci {:02x}:{:02x}.{} {:04x}:{:04x}: {} ({}, {} bytes, {}): read-only catalog match (not loaded)",
+                b, d, f, v, dv, pkg, ent.pkg_kind.label(), ent.pkg_size,
+                if exact { "exact-id" } else { "class" }
+            );
+        }
+    });
+    let (on, others, no) = crate::xhci::others();
+    if on {
+        let ifs = crate::xhci::others_if();
+        for (k, &(v, p, dc, ic)) in others[..no].iter().enumerate() {
+            let cl = if dc != 0 { dc } else { ic };
+            if hwdb::biometric_gated(v, p, cl).is_some() {
+                continue;
+            }
+            let (cls, sub, proto) = if ifs[k].0 != 0 { ifs[k] } else { (cl, 0, 0) };
+            if let Some((ent, pkg, exact)) = view.match_usb(v, p, cls, sub, proto) {
+                matches += 1;
+                let _ = crate::drvidx::load_package(&ent);
+                crate::kprintln!(
+                    "  match usb {:04x}:{:04x}: {} ({}, {} bytes, {}): read-only catalog match (not loaded)",
+                    v, p, pkg, ent.pkg_kind.label(), ent.pkg_size,
+                    if exact { "exact-id" } else { "class" }
+                );
+            }
+        }
+    }
+    let mut aids = Ids::new();
+    aml_tables(&mut |t| scan_aml(t, &mut aids));
+    for k in 0..aids.n {
+        let id = &aids.id[k][..aids.len[k] as usize];
+        let driven_or_none = match hwdb::acpi_id(id) {
+            Some((_, _, AcpiV::Ours(drv))) => registered(drv),
+            Some((_, _, AcpiV::NoneNeeded)) => true,
+            Some((_, _, AcpiV::Asks(f))) => !matches!(f(), Claim::Missing),
+            _ => false,
+        };
+        if driven_or_none {
+            continue;
+        }
+        if let Some((ent, pkg, exact)) = view.match_acpi(id) {
+            matches += 1;
+            let _ = crate::drvidx::load_package(&ent);
+            crate::kprintln!(
+                "  match acpi {}: {} ({}, {} bytes, {}): read-only catalog match (not loaded)",
+                txt(id), pkg, ent.pkg_kind.label(), ent.pkg_size,
+                if exact { "exact-id" } else { "class" }
+            );
+        }
+    }
+    crate::kprintln!("hwscan catalog: {} matching catalog entry(ies) for un-driven devices", matches);
+}
+
+fn export_req(given: Option<&str>) {
+    let mut pcis = [crate::drvidx::MissingPci { vendor: 0, device: 0, class24: 0, rev: 0 }; 48];
+    let mut np = 0usize;
+    walk_pci(|b, d, f, id, cr| {
+        if took(b, d, f, id).is_some() || hwdb::pci_none_needed(cr >> 16) || np >= pcis.len() {
+            return;
+        }
+        pcis[np] = crate::drvidx::MissingPci {
+            vendor: (id & 0xFFFF) as u16,
+            device: (id >> 16) as u16,
+            class24: (cr >> 8) & 0x00FF_FFFF,
+            rev: (cr & 0xFF) as u8,
+        };
+        np += 1;
+    });
+    let mut usbs = [crate::drvidx::MissingUsb { vendor: 0, product: 0, class: 0, sub: 0, proto: 0, rev: 0 }; 16];
+    let mut nu = 0usize;
+    let (on, others, no) = crate::xhci::others();
+    if on {
+        let ifs = crate::xhci::others_if();
+        for (k, &(v, p, dc, ic)) in others[..no].iter().enumerate() {
+            let cl = if dc != 0 { dc } else { ic };
+            if hwdb::biometric_gated(v, p, cl).is_some() || nu >= usbs.len() {
+                continue;
+            }
+            let (cls, sub, proto) = if ifs[k].0 != 0 { ifs[k] } else { (cl, 0, 0) };
+            usbs[nu] = crate::drvidx::MissingUsb { vendor: v, product: p, class: cls, sub, proto, rev: 0 };
+            nu += 1;
+        }
+    }
+    let mut aids = Ids::new();
+    aml_tables(&mut |t| scan_aml(t, &mut aids));
+    let mut acpis = [crate::drvidx::MissingAcpi { hid: [0; 9], len: 0 }; 48];
+    let mut na = 0usize;
+    for k in 0..aids.n {
+        if na >= acpis.len() {
+            break;
+        }
+        let id = &aids.id[k][..aids.len[k] as usize];
+        let skip = match hwdb::acpi_id(id) {
+            Some((_, _, AcpiV::Ours(drv))) => registered(drv),
+            Some((_, _, AcpiV::NoneNeeded)) => true,
+            Some((_, _, AcpiV::Asks(f))) => !matches!(f(), Claim::Missing),
+            _ => false,
+        };
+        if skip {
+            continue;
+        }
+        let mut hid = [0u8; 9];
+        hid[..id.len()].copy_from_slice(id);
+        acpis[na] = crate::drvidx::MissingAcpi { hid, len: id.len() as u8 };
+        na += 1;
+    }
+    let mut buf = [0u8; 4096];
+    let Some(n) = crate::drvidx::format_missing_req("x86_64", &pcis[..np], &usbs[..nu], &acpis[..na], &mut buf) else {
+        crate::kprintln!("hwscan export-req: could not format request within buffer; nothing written");
+        return;
+    };
+    if !crate::drvidx::validate_missing_req(&buf[..n]) {
+        crate::kprintln!("hwscan export-req: allowlist check refused payload; nothing written");
+        return;
+    }
+    let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
+    crate::kprintln!("hwscan export-req: preview of missing-drivers.req (anonymous IDs only; no serials, MACs, BSSIDs, or files):");
+    for line in text.lines() {
+        crate::kprintln!("  {}", line);
+    }
+    crate::esp::req_save(&buf[..n], given);
 }
 
 fn upper(s: &str, buf: &mut [u8; 96]) -> usize {
@@ -880,6 +1093,15 @@ fn lookup(arg: &str) {
     let mut aid = [0u8; 9];
     if u.starts_with("ACPI") || (!u.contains(':') && !u.contains("VEN_") && !u.contains("VID_")) {
         let Some(id) = acpi_arg(u, &mut aid) else { return usage() };
+        for &(drv, how) in hwdb::DRIVERS {
+            if let How::Acpi(parts) = how {
+                if let Some(p) = parts.iter().find(|p| matches!(p.bind, hwdb::Bind::Acpi(s) if s.as_bytes() == id)) {
+                    let desc = hwdb::acpi_id(id).map_or(p.name, |(_, name, _)| name);
+                    crate::kprintln!("hwscan: acpi {} is {}: {} drives it", txt(id), desc, drv);
+                    return;
+                }
+            }
+        }
         match hwdb::acpi_id(id) {
             Some((_, name, AcpiV::Ours(drv))) => crate::kprintln!("hwscan: acpi {} is {}: {} drives it", txt(id), name, drv),
             Some((_, name, AcpiV::NoneNeeded)) => crate::kprintln!("hwscan: acpi {} is {}: none needed", txt(id), name),
@@ -893,13 +1115,6 @@ fn lookup(arg: &str) {
         return;
     }
     let Some((v, d, form)) = crate::wifi::parse(arg) else { return usage() };
-    if form == Some(true) {
-        match hwdb::stick(v, d) {
-            Some((name, fam)) => crate::kprintln!("hwscan: usb {:04x}:{:04x} is {} (Wi-Fi stick): missing; {}", v, d, name, hwdb::fw_line(hwdb::ufam_fw(fam))),
-            None => crate::kprintln!("hwscan: usb {:04x}:{:04x}: USB devices are matched by their class when plugged in; plug it in and run hwscan", v, d),
-        }
-        return;
-    }
     // the class, when Device Manager's id carries it (CC_0C0330 or CC_0C03)
     let cc = u.find("CC_").and_then(|a| {
         let h = &u[a + 3..];
@@ -910,6 +1125,20 @@ fn lookup(arg: &str) {
             _ => None,
         }
     });
+    if form == Some(true) {
+        let usb_cls = cc.map_or(0u8, |c| (c >> 16) as u8);
+        if let Some(name) = hwdb::biometric_gated(v, d, usb_cls) {
+            crate::kprintln!(
+                "hwscan: usb {:04x}:{:04x} is {}: off: biometric hardware requires open spec and security review",
+                v, d, name
+            );
+        } else if let Some((name, fam)) = hwdb::stick(v, d) {
+            crate::kprintln!("hwscan: usb {:04x}:{:04x} is {} (Wi-Fi stick): missing; {}", v, d, name, hwdb::fw_line(hwdb::ufam_fw(fam)));
+        } else {
+            crate::kprintln!("hwscan: usb {:04x}:{:04x}: USB devices are matched by their class when plugged in; plug it in and run hwscan", v, d);
+        }
+        return;
+    }
     for &(drv, how) in hwdb::DRIVERS {
         if let How::Pci(parts) = how {
             if let Some(p) = hwdb::id_part(parts, v, d) {
@@ -928,6 +1157,14 @@ fn lookup(arg: &str) {
     }
     if let Some((name, fam)) = hwdb::chip(v, d) {
         return crate::kprintln!("hwscan: pci {:04x}:{:04x} is {} (Wi-Fi): missing; {}; {}", v, d, name, fam_short(fam), hwdb::fw_line(hwdb::fam_fw(fam)));
+    }
+    if form.is_none() {
+        if let Some(name) = hwdb::biometric_gated(v, d, 0) {
+            return crate::kprintln!(
+                "hwscan: usb {:04x}:{:04x} is {}: off: biometric hardware requires open spec and security review",
+                v, d, name
+            );
+        }
     }
     match cc {
         Some(class) if hwdb::pci_none_needed(class >> 8) => crate::kprintln!("hwscan: pci {:04x}:{:04x} is a {}: none needed (chipset part)", v, d, hwdb::pci_class_name(class >> 8)),
@@ -1087,6 +1324,29 @@ fn selftest() {
     case("usb: id beats class", "id row", name((8, 6, 0x50), 0x1234, 0x5678));
     case("usb: protocol masked off", "class row", name((8, 6, 0x62), 0x1111, 0x2222));
     case("usb: no match", "none", name((3, 1, 1), 0x1111, 0x2222));
+    // 14. Intel Wi-Fi (Q4): iwm::BINDS covers 7265/3165 only, and hwdb::DRIVERS lists intel-wifi.
+    case("iwm: 8086:095a", "Intel Wireless 7265", hwdb::id_part(crate::iwm::BINDS, 0x8086, 0x095A).map_or("none", |p| p.name));
+    case("iwm: 8086:095b", "Intel Wireless 7265", hwdb::id_part(crate::iwm::BINDS, 0x8086, 0x095B).map_or("none", |p| p.name));
+    case("iwm: 8086:3165", "Intel Wireless 3165", hwdb::id_part(crate::iwm::BINDS, 0x8086, 0x3165).map_or("none", |p| p.name));
+    case("iwm: 8086:3166", "Intel Wireless 3165", hwdb::id_part(crate::iwm::BINDS, 0x8086, 0x3166).map_or("none", |p| p.name));
+    case("iwm: 8086:2723 excluded", "none", hwdb::id_part(crate::iwm::BINDS, 0x8086, 0x2723).map_or("none", |p| p.name));
+    case("iwm: hwdb row", "pci", match hwdb::how_of("intel-wifi") { Some(How::Pci(_)) => "pci", _ => "none" });
+    // 15. Slice 6: 138a:0050 biometric classification, 06cb HID touchpad non-interference, and xhci zero-probe guard.
+    case("bio: 138a:0050 ff gated", "Validity/Synaptics fingerprint sensor", hwdb::biometric_gated(0x138A, 0x0050, 0xFF).unwrap_or("none"));
+    case("bio: 06cb:7890 hid03 not gated", "none", hwdb::biometric_gated(0x06CB, 0x7890, 0x03).unwrap_or("none"));
+    case("bio: xhci zero-probe guard", "ok", if crate::xhci::biometric_zero_probe_selftest() { "ok" } else { "fail" });
+    // 16. Slice 3: DRV-AI-2 execution firewall and missing-drivers.req zero-PII allowlist.
+    let fw_refused = !crate::drvidx::can_execute_or_load(crate::drvidx::PkgKind::AsiliDriverV1)
+        && !crate::drvidx::can_execute_or_load(crate::drvidx::PkgKind::FirmwareBlob);
+    case("drvidx: execution firewall", "refused", if fw_refused { "refused" } else { "allowed" });
+    let mut req_buf = [0u8; 512];
+    let p_row = [crate::drvidx::MissingPci { vendor: 0x10EC, device: 0x8029, class24: 0x020000, rev: 0 }];
+    let u_row = [crate::drvidx::MissingUsb { vendor: 0x08E6, product: 0x4433, class: 0x0B, sub: 0, proto: 0, rev: 0 }];
+    let req_ok = crate::drvidx::format_missing_req("x86_64", &p_row, &u_row, &[], &mut req_buf)
+        .is_some_and(|n| crate::drvidx::validate_missing_req(&req_buf[..n]))
+        && !crate::drvidx::validate_missing_req(b"AFRISOVERA MISSING DRIVERS REQUEST 1\narch: x86_64\npci_ids:\n  serial=SECRET\nusb_ids:\nacpi_ids:\n");
+    case("drvidx: req zero-pii allowlist", "ok", if req_ok { "ok" } else { "fail" });
+    case("esp: read_bounded pre-alloc guard", "ok", if crate::esp::read_bounded_selftest() { "ok" } else { "fail" });
     if fails == 0 {
         crate::kprintln!("hwscan selftest: all {} cases as expected, every one ended in a line", cases);
     } else {

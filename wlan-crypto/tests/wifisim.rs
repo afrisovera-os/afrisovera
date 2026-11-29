@@ -87,13 +87,17 @@ impl Pc {
 }
 
 #[test]
-fn scan_hears_the_three_networks() {
+fn scan_hears_every_test_network() {
+    // the three AfriSim networks and, since W6, the six with hostile names (the report privacy arm's)
     let mut p = Pc::new();
     assert!(p.st.scan(&mut p.air, p.now));
     p.run(300);
     let mut out = [None; wlan::bss::MAX_BSS];
     let n = p.st.table.sorted(&mut out);
-    assert_eq!(n, 3);
+    assert_eq!(n, 3 + air::HOSTILE.len());
+    for name in air::HOSTILE {
+        assert!(out[..n].iter().flatten().any(|e| e.info.ssid() == name), "a hostile name was not heard whole");
+    }
 }
 
 #[test]

@@ -15,8 +15,8 @@ cd "$(dirname "$0")/.."
 
 SIMD_RE='%[xyz]mm[0-9]|\b(aesenc|aesenclast|aesdec|aesdeclast|aeskeygenassist|aesimc|sha1rnds4|sha1nexte|sha1msg1|sha1msg2|sha256rnds2|sha256msg1|sha256msg2|pclmulqdq|vaesenc|vpclmulqdq)\b'
 CPUID_RE='\bcpuid\b'
-# crates whose object code is the Wi-Fi crypto (the lib name as rustc writes it: dashes become underscores)
-CRATES='wlan_crypto aes sha1 hmac pbkdf2 ccm aes_kw cmac ctr cipher digest dbl cpufeatures crypto_common block_buffer inout aead subtle generic_array typenum'
+# crates whose object code is the Wi-Fi and mesh crypto (the lib name as rustc writes it: dashes become underscores)
+CRATES='wlan_crypto aes sha1 hmac pbkdf2 ccm aes_kw cmac ctr cipher digest dbl cpufeatures crypto_common block_buffer inout aead subtle generic_array typenum mesh_crypto mesh_noise mesh_hpke chacha20poly1305 chacha20 poly1305 universal_hash curve25519_dalek x25519_dalek ed25519_dalek ed25519 sha2 signature zeroize opaque_debug rand_core'
 
 scan() { # scan <listing file> <regex> -> prints matching instruction lines
     grep -E "$2" "$1" | grep -E '^\s*[0-9a-f]+:' | head -40
@@ -81,10 +81,18 @@ if [ -d "$DEPS" ]; then
             fi
         done
     done
-    echo "  Wi-Fi crypto objects: $m crate libraries disassembled (no SIMD, no cpuid allowed)"
+    echo "  crypto objects: $m crate libraries disassembled (no SIMD, no cpuid allowed)"
     if [ "${NOSIMD_NEED_WLAN:-0}" = 1 ] && ! ls "$DEPS"/libwlan_crypto-*.rlib > /dev/null 2>&1; then
         echo "  FAIL: no wlan_crypto library in $DEPS (the PC kernel was built without it?)"
         found=1
+    fi
+    if [ "${NOSIMD_NEED_MESH:-0}" = 1 ]; then
+        for mc in mesh_crypto mesh_noise mesh_hpke; do
+            if ! ls "$DEPS"/lib"$mc"-*.rlib > /dev/null 2>&1; then
+                echo "  FAIL: no $mc library in $DEPS (the PC kernel was built without it?)"
+                found=1
+            fi
+        done
     fi
 else
     echo "  no $DEPS: object check skipped"

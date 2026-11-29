@@ -176,226 +176,20 @@ const KIND_BT: u8 = 10;
 // --- an absolute pointer: a USB touchscreen, graphics tablet or a remote console's (KVM/BMC)
 // mouse. Not a boot device, so its reports are laid out by its HID report descriptor
 // (HID 1.11 section 6.2.2), read once and parsed for X, Y and the buttons. ---
-/// One field of a report: where it starts (bits from the report's first byte, the report ID
-/// byte included), how wide, and its logical range.
-#[derive(Clone, Copy)]
-struct Field {
-    bit: u32,
-    size: u32,
-    min: i32,
-    max: i32,
-}
-const NOF: Field = Field { bit: 0, size: 0, min: 0, max: 0 };
-/// The absolute pointer's report: its report ID (0 = none), absolute X and Y, and the
-/// buttons (`nbtn` one-bit fields from `btn`; a touchscreen's tip switch counts as the left).
-#[derive(Clone, Copy)]
-struct Abs {
-    id: u8,
-    x: Field,
-    y: Field,
-    btn: u32,
-    nbtn: u32,
-    tip: bool,
-}
+// The report descriptor parser and the field readers are in hidparse.rs (pure, fuzzed as `hid_report`).
+use crate::hidparse::{bits, parse_abs, parse_rel, scale, signed, Abs, Rel, NOF};
 static mut TAB: Abs = Abs { id: 0, x: NOF, y: NOF, btn: 0, nbtn: 0, tip: false };
 static mut TAB_LEN: u32 = 8; // bytes asked for per report (the endpoint's packet size)
 static mut TABLET_SLOT: u32 = 0;
 static mut TABLET_PORT: u32 = 0;
 static mut TREPORTS: u64 = 0;
 
-/// Every variable Input field of a HID report descriptor, in order: `on(report id, usage
-/// (page << 16 | id), the field, the Input item's flags, its index in the item, the item's
-/// count)`. A field's bit counts from the report's first byte, the report ID byte included.
-/// None when the descriptor uses more report IDs than are followed. Push/pop and long items
-/// are skipped.
-fn hid_inputs(r: &[u8], mut on: impl FnMut(u8, u32, Field, u32, u32, u32)) -> Option<()> {
-    let (mut page, mut lmin, mut lmax, mut lmax_u, mut rsize, mut rcount, mut rid) = (0u32, 0i32, 0i32, 0i32, 0u32, 0u32, 0u8);
-    let (mut usages, mut nu, mut umin, mut umax, mut range) = ([0u32; 16], 0usize, 0u32, 0u32, false);
-    let (mut offs, mut noffs) = ([(0u8, 0u32); 8], 0usize); // (report id, its next input bit)
-    let mut i = 0;
-    while i < r.len() {
-        let b = r[i];
-        if b == 0xFE {
-            // a long item: 0xFE, its data size, its tag, the data
-            i += 3 + *r.get(i + 1)? as usize;
-            continue;
-        }
-        let n = [0usize, 1, 2, 4][(b & 3) as usize];
-        if i + 1 + n > r.len() {
-            break;
-        }
-        let mut u = 0u32;
-        for k in 0..n {
-            u |= (r[i + 1 + k] as u32) << (8 * k);
-        }
-        let s = match n {
-            1 => u as u8 as i8 as i32,
-            2 => u as u16 as i16 as i32,
-            4 => u as i32,
-            _ => 0,
-        };
-        let full = |v: u32| if n == 4 { v } else { page << 16 | v };
-        match ((b >> 2) & 3, b >> 4) {
-            (1, 0) => page = u,
-            (1, 1) => lmin = s,
-            (1, 2) => (lmax, lmax_u) = (s, u as i32),
-            (1, 7) => rsize = u,
-            (1, 8) => rid = u as u8,
-            (1, 9) => rcount = u,
-            (2, 0) => {
-                if nu < usages.len() {
-                    usages[nu] = full(u);
-                    nu += 1;
-                }
-            }
-            (2, 1) => (umin, range) = (full(u), true),
-            (2, 2) => (umax, range) = (full(u), true),
-            (0, 8) => {
-                // an Input item: its fields follow the previous ones of the same report
-                let o = match offs[..noffs].iter().position(|e| e.0 == rid) {
-                    Some(o) => o,
-                    None if noffs < offs.len() => {
-                        offs[noffs] = (rid, if rid != 0 { 8 } else { 0 });
-                        noffs += 1;
-                        noffs - 1
-                    }
-                    None => return None,
-                };
-                let base = offs[o].1;
-                let max = if lmax < lmin { lmax_u } else { lmax };
-                if u & 1 == 0 && u & 2 != 0 {
-                    for k in 0..rcount.min(64) {
-                        let usage = if nu > 0 {
-                            usages[(k as usize).min(nu - 1)]
-                        } else if range {
-                            (umin + k).min(umax)
-                        } else {
-                            0
-                        };
-                        on(rid, usage, Field { bit: base + k * rsize, size: rsize, min: lmin, max }, u, k, rcount);
-                    }
-                }
-                offs[o].1 = base + rsize * rcount;
-                (nu, range) = (0, false);
-            }
-            (0, _) => (nu, range) = (0, false), // output, feature, collection, end: locals end
-            _ => {}
-        }
-        i += 1 + n;
-    }
-    Some(())
-}
-
-/// A HID report descriptor -> the first absolute X/Y pair (Generic Desktop X 0x30, Y 0x31,
-/// input, variable, not relative) and, in the same report, the buttons (Button page 1..3) or
-/// else a digitizer's tip switch (0x0D:0x42). None for a relative mouse, a keyboard, or
-/// anything without absolute X and Y.
-fn parse_abs(r: &[u8]) -> Option<Abs> {
-    let mut x: Option<(u8, Field)> = None;
-    let mut y: Option<Field> = None;
-    let (mut btns, mut nb) = ([(0u8, 0u32, 0u32); 4], 0usize); // first buttons per report id
-    let (mut tips, mut nt) = ([(0u8, 0u32); 4], 0usize); // first tip switch per report id
-    hid_inputs(r, |rid, usage, f, flags, k, rcount| {
-        let absolute = flags & 4 == 0 && f.size > 0 && f.size <= 32 && f.max > f.min;
-        match usage {
-            0x0001_0030 if absolute && x.is_none() => x = Some((rid, f)),
-            0x0001_0031 if absolute && y.is_none() && x.map(|x| x.0) == Some(rid) => y = Some(f),
-            0x0009_0001 if f.size == 1 && nb < btns.len() && !btns[..nb].iter().any(|e| e.0 == rid) => {
-                btns[nb] = (rid, f.bit, (rcount - k).min(3));
-                nb += 1;
-            }
-            0x000D_0042 if f.size == 1 && nt < tips.len() && !tips[..nt].iter().any(|e| e.0 == rid) => {
-                tips[nt] = (rid, f.bit);
-                nt += 1;
-            }
-            _ => {}
-        }
-    })?;
-    let (id, x) = x?;
-    let y = y?;
-    let mut a = Abs { id, x, y, btn: 0, nbtn: 0, tip: false };
-    if let Some(&(_, bit, n)) = btns[..nb].iter().find(|e| e.0 == id) {
-        (a.btn, a.nbtn) = (bit, n);
-    } else if let Some(&(_, bit)) = tips[..nt].iter().find(|e| e.0 == id) {
-        (a.btn, a.nbtn, a.tip) = (bit, 1, true);
-    }
-    Some(a)
-}
-
 // --- a USB mouse's wheel (9 Nov 2026, F7 for USB): a boot report has no wheel (HID B.2:
 // buttons, X, Y only), so a mouse whose report descriptor has one is kept in the report
 // protocol and its reports are read by the descriptor's layout. ---
-/// A relative mouse's report: its report ID (0 = none), relative X, Y and wheel (Generic
-/// Desktop 0x38), and the buttons (`nbtn` one-bit fields from `btn`).
-#[derive(Clone, Copy)]
-struct Rel {
-    id: u8,
-    x: Field,
-    y: Field,
-    wheel: Field,
-    btn: u32,
-    nbtn: u32,
-}
 static mut MREL: Option<Rel> = None; // Some: the mouse is read in the report protocol
 static mut MREP_LEN: u32 = 8; // bytes asked for per report then (the endpoint's packet size)
 static mut MWHEEL: u64 = 0; // wheel notches seen
-
-/// A HID report descriptor -> the first relative X/Y pair with a wheel in the same report,
-/// and that report's buttons. None for a mouse without a wheel (it stays a boot mouse).
-fn parse_rel(r: &[u8]) -> Option<Rel> {
-    let mut x: Option<(u8, Field)> = None;
-    let (mut y, mut w): (Option<Field>, Option<Field>) = (None, None);
-    let (mut btns, mut nb) = ([(0u8, 0u32, 0u32); 4], 0usize); // first buttons per report id
-    hid_inputs(r, |rid, usage, f, flags, k, rcount| {
-        let rel = flags & 4 != 0 && f.size >= 2 && f.size <= 32 && f.min < 0;
-        let same = x.map(|x| x.0) == Some(rid);
-        match usage {
-            0x0001_0030 if rel && x.is_none() => x = Some((rid, f)),
-            0x0001_0031 if rel && y.is_none() && same => y = Some(f),
-            0x0001_0038 if rel && w.is_none() && same => w = Some(f),
-            0x0009_0001 if f.size == 1 && nb < btns.len() && !btns[..nb].iter().any(|e| e.0 == rid) => {
-                btns[nb] = (rid, f.bit, (rcount - k).min(3));
-                nb += 1;
-            }
-            _ => {}
-        }
-    })?;
-    let (id, x) = x?;
-    let mut m = Rel { id, x, y: y?, wheel: w?, btn: 0, nbtn: 0 };
-    if let Some(&(_, bit, n)) = btns[..nb].iter().find(|e| e.0 == id) {
-        (m.btn, m.nbtn) = (bit, n);
-    }
-    Some(m)
-}
-
-/// `size` bits of report `r` from bit `bit` (little-endian, as HID packs them).
-fn bits(r: &[u8], bit: u32, size: u32) -> u32 {
-    let mut v = 0u32;
-    for k in 0..size.min(32) {
-        let b = bit + k;
-        if r.get((b / 8) as usize).is_some_and(|&x| x >> (b % 8) & 1 != 0) {
-            v |= 1 << k;
-        }
-    }
-    v
-}
-
-/// A field's value, sign-extended when its logical minimum is negative.
-fn signed(r: &[u8], f: Field) -> i32 {
-    let v = bits(r, f.bit, f.size) as i64;
-    let v = if f.min < 0 && f.size < 32 && v >> (f.size - 1) & 1 != 0 { v - (1 << f.size) } else { v };
-    v as i32
-}
-
-/// A field's value scaled onto 0..=`span`-1 pixels.
-fn scale(r: &[u8], f: Field, span: i32) -> i32 {
-    let mut v = bits(r, f.bit, f.size) as i64;
-    if f.min < 0 && f.size < 32 && v >> (f.size - 1) & 1 != 0 {
-        v -= 1 << f.size; // a signed field
-    }
-    let (lo, hi) = (f.min as i64, f.max as i64);
-    ((v.clamp(lo, hi) - lo) * (span as i64 - 1) / (hi - lo)) as i32
-}
 
 // --- USB mass storage (Bulk-Only Transport, SCSI): one stick or disk, LUN 0 ---
 #[repr(C, align(64))]
@@ -623,63 +417,191 @@ pub(crate) fn others() -> (bool, [(u16, u16, u8, u8); 8], usize) {
 }
 static mut HUB_PORTS: u32 = 0;
 
-// --- USB Ethernet (CDC-NCM, CDC-ECM or RNDIS): one adapter, bulk IN and OUT ---
+// --- USB Ethernet (CDC-NCM, CDC-MBIM, CDC-ECM or RNDIS): up to MAX_USB_NET adapters ---
+const MAX_USB_NET: usize = 4;
 const NRXB: usize = 4; // receive transfers kept queued on the bulk-IN ring
 const NTXB: usize = 8; // transmit buffers, used round robin
 const NRXQ: usize = 16; // received frames waiting for the network stack
 const FRAME: usize = 2048;
+const RNDIS_HDR: usize = 44;
+const NCM_IN: usize = 8192;
+/// Secondary USB NIC (`ni >= 1`) frame-pool layout in 4 KiB pages (aligned to 8 KiB):
+///   pages 0..8:   NCMRX / NETRX (4 * 8192 = 32 KiB, exact 8 KiB aligned)
+///   page 8:       EPOUT ring (512 B, offset 32768)
+///   pages 9..13:  NETTX (8 * 2048 = 16 KiB, offset 36864)
+///   pages 13..21: RXQ (16 * 2048 = 32 KiB, offset 53248, CPU-only)
+const USB_NET_DYN_FRAMES: usize = 21;
+const MBIM_PEER_MAC: [u8; 6] = [0x02, 0xAF, 0x50, 0x45, 0x45, 0x52];
+
 #[repr(C, align(2048))]
 struct Frame([u8; FRAME]);
 static mut EPOUT: Ring<NXFER> = Ring([TRB0; NXFER]);
-static mut PEPOUT: Prod = Prod { idx: 0, cycle: 1 };
 static mut NETRX: [Frame; NRXB] = [const { Frame([0; FRAME]) }; NRXB];
 static mut NETTX: [Frame; NTXB] = [const { Frame([0; FRAME]) }; NTXB];
-static mut RXMAP: [u64; NRXB] = [0; NRXB]; // the TRB each receive buffer was queued in
 static mut RXQ: [Frame; NRXQ] = [const { Frame([0; FRAME]) }; NRXQ];
-static mut RXQLEN: [usize; NRXQ] = [0; NRXQ];
-static mut RXQ_HEAD: usize = 0; // next frame to hand out
-static mut RXQ_TAIL: usize = 0; // next free place
-static mut NET_D: usize = usize::MAX; // the device index of the adapter
-static mut NET_SLOT: u32 = 0;
-static mut NET_PORT: u32 = 0;
-static mut NET_DIN: u32 = 0;
-static mut NET_DOUT: u32 = 0;
-static mut NET_MAC: [u8; 6] = [0; 6];
-static mut NET_TXN: u64 = 0; // frames queued for sending
-static mut NET_TXDONE: u64 = 0; // ... and completed
-static mut NET_RXN: u64 = 0;
-static mut NET_RXDROP: u64 = 0;
-static mut NET_RNDIS: bool = false; // RNDIS (a phone's USB tethering): each frame in a 44-byte PACKET_MSG
-static mut NET_MPSO: u32 = 64; // the bulk-OUT packet size (an RNDIS message never ends on a multiple of it)
-const RNDIS_HDR: usize = 44;
-/// CDC-NCM (13 Nov 2026): the received blocks can each carry many frames, so NCM has its own receive buffers,
-/// 8 KiB each (up to 5 full-size frames per block). A buffer's address is its DMA address (identity mapped, as
-/// every xHCI buffer here); each starts on an 8 KiB line (Room8k), so it never crosses a 64 KiB boundary (one TRB
-/// each, xHCI 4.11.7.1).
-const NCM_IN: usize = 8192;
+/// CDC-NCM / CDC-MBIM receive buffers (`8 KiB` each, aligned to `8 KiB`) for slot `0`.
 static mut NCMRX: Room8k<{ room8k(NRXB) }> = Room8k([0; room8k(NRXB)]);
-/// NCM receive buffer `b` (NCM_IN bytes).
-unsafe fn ncm_rx(b: usize) -> *mut u8 {
-    at8k(addr_of!(NCMRX) as *const u8, b)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetKind {
+    Ncm,
+    Mbim,
+    Ecm,
+    Rndis,
 }
-/// Set when the adapter speaks NCM: the device's checked block parameters and the receive block size asked for.
-static mut NET_NCM: Option<(crate::cdcncm::Params, usize)> = None;
-static mut NCM_SEQ: u16 = 0;
+
+impl NetKind {
+    fn name(self) -> &'static str {
+        match self {
+            NetKind::Ncm => "CDC-NCM",
+            NetKind::Mbim => "CDC-MBIM (not yet tried on real hardware)",
+            NetKind::Ecm => "CDC-ECM",
+            NetKind::Rndis => "RNDIS",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct NcmStats {
-    blocks: u64,    // blocks received
-    most: usize,    // most frames in one block
-    bad: u64,       // blocks dropped whole (cdcncm::Bad)
+    blocks: u64,
+    most: usize,
+    bad: u64,
     last_bad: Option<crate::cdcncm::Bad>,
-    skipped: u64,   // table entries skipped
-    dropped: u64,   // frames the receive queue had no room for
-    stopped: u32,   // receive buffers taken out after an error completion (never handed back to the controller)
-    sent: u64,      // blocks sent
+    skipped: u64,
+    dropped: u64,
+    stopped: u32,
+    sent: u64,
 }
 impl NcmStats {
     const ZERO: NcmStats = NcmStats { blocks: 0, most: 0, bad: 0, last_bad: None, skipped: 0, dropped: 0, stopped: 0, sent: 0 };
 }
-static mut NCM_STATS: NcmStats = NcmStats::ZERO;
+
+#[derive(Clone, Copy)]
+struct UsbNetSlot {
+    active: bool,
+    d: usize,
+    slot: u32,
+    port: u32,
+    comm_if: u8,
+    din: u32,
+    dout: u32,
+    mac: [u8; 6],
+    kind: NetKind,
+    mpso: u32,
+    ncm: Option<(crate::cdcncm::Params, usize)>,
+    ncm_seq: u16,
+    ncm_stats: NcmStats,
+    mbim_open: bool,
+    mbim_tx_id: u32,
+    mbim_our_ip: [u8; 4],
+    txn: u64,
+    txdone: u64,
+    rxn: u64,
+    rxdrop: u64,
+    pepout: Prod,
+    rx_map: [u64; NRXB],
+    rxq_len: [usize; NRXQ],
+    rxq_head: usize,
+    rxq_tail: usize,
+    dyn_pa: usize,
+}
+
+impl UsbNetSlot {
+    const EMPTY: Self = Self {
+        active: false,
+        d: usize::MAX,
+        slot: 0,
+        port: 0,
+        comm_if: 0,
+        din: 0,
+        dout: 0,
+        mac: [0; 6],
+        kind: NetKind::Ecm,
+        mpso: 64,
+        ncm: None,
+        ncm_seq: 0,
+        ncm_stats: NcmStats::ZERO,
+        mbim_open: false,
+        mbim_tx_id: 1,
+        mbim_our_ip: [0; 4],
+        txn: 0,
+        txdone: 0,
+        rxn: 0,
+        rxdrop: 0,
+        pepout: Prod { idx: 0, cycle: 1 },
+        rx_map: [0; NRXB],
+        rxq_len: [0; NRXQ],
+        rxq_head: 0,
+        rxq_tail: 0,
+        dyn_pa: 0,
+    };
+}
+
+static mut NET_SLOTS: [UsbNetSlot; MAX_USB_NET] = [UsbNetSlot::EMPTY; MAX_USB_NET];
+
+unsafe fn net_find_free() -> Option<usize> {
+    (0..MAX_USB_NET).find(|&i| !NET_SLOTS[i].active)
+}
+
+unsafe fn net_find_by_dev(d: usize) -> Option<usize> {
+    (0..MAX_USB_NET).find(|&i| NET_SLOTS[i].active && NET_SLOTS[i].d == d)
+}
+
+unsafe fn net_epout_pa(ni: usize) -> u64 {
+    if ni == 0 {
+        crate::mem::dma_of_val(addr_of!(EPOUT))
+    } else {
+        crate::mem::dma_of(net_epout_ptr(ni), core::mem::size_of::<Ring<NXFER>>())
+    }
+}
+
+unsafe fn net_epout_ptr(ni: usize) -> *mut Trb {
+    if ni == 0 {
+        addr_of_mut!(EPOUT.0).cast::<Trb>()
+    } else {
+        crate::mem::virt_of((NET_SLOTS[ni].dyn_pa + 32768) as u64).cast::<Trb>()
+    }
+}
+
+unsafe fn net_tx_pa_and_slice(ni: usize, b: usize) -> (u64, &'static mut [u8]) {
+    if ni == 0 {
+        let p = &mut (*addr_of_mut!(NETTX[b])).0;
+        (crate::mem::dma_of(p.as_ptr(), FRAME), &mut p[..])
+    } else {
+        let pa = NET_SLOTS[ni].dyn_pa + 36864 + b * FRAME;
+        let ptr = crate::mem::virt_of(pa as u64);
+        (crate::mem::dma_of(ptr, FRAME), core::slice::from_raw_parts_mut(ptr, FRAME))
+    }
+}
+
+unsafe fn net_rxq_ptr(ni: usize, q: usize) -> *mut u8 {
+    if ni == 0 {
+        addr_of_mut!(RXQ[q]).cast::<u8>()
+    } else {
+        crate::mem::virt_of((NET_SLOTS[ni].dyn_pa + 53248 + q * FRAME) as u64)
+    }
+}
+
+unsafe fn ncm_rx(b: usize) -> *mut u8 {
+    at8k(addr_of!(NCMRX).cast::<u8>(), b)
+}
+
+unsafe fn net_rx_pa_and_ptr(ni: usize, b: usize, block8k: bool) -> (u64, *mut u8) {
+    if ni == 0 {
+        if block8k {
+            let p = ncm_rx(b);
+            (crate::mem::dma_of(p, NCM_IN), p)
+        } else {
+            let p = addr_of_mut!(NETRX[b]).cast::<u8>();
+            (crate::mem::dma_of(p, FRAME), p)
+        }
+    } else {
+        let stride = if block8k { NCM_IN } else { FRAME };
+        let pa = NET_SLOTS[ni].dyn_pa + b * stride;
+        let ptr = crate::mem::virt_of(pa as u64);
+        (crate::mem::dma_of(ptr, stride), ptr)
+    }
+}
 /// One enumerated HID boot device: its slot, interrupt-IN DCI and kind.
 #[derive(Clone, Copy)]
 struct Dev {
@@ -847,6 +769,7 @@ fn desk_key(k: u8, alt: bool, sup: bool) -> Option<u32> {
         0x50 if !alt && !sup && walking() => KEY_LEFT,
         0x4F if !alt && !sup && walking() => KEY_RIGHT,
         0x28 | 0x58 if !alt && !sup && walking() => KEY_ENTER,
+        0x4C if !alt && !sup && walking() => KEY_DELETE,
         0x1E..=0x21 if sup => KEY_SUPER_1 + (k - 0x1E) as u32,
         _ => return None,
     })
@@ -1047,8 +970,71 @@ unsafe fn command_st(param: u64, status: u32, control: u32) -> Option<Trb> {
     Some(ev)
 }
 
+/// True when a USB device is a privacy-gated biometric sensor (`BIOMETRIC_GATED` with vendor-specific class `0xFF`)
+/// that must remain completely unconfigured and unprobed (Slice 6 zero-probe invariant).
+pub(crate) fn should_skip_biometric(vid: u16, pid: u16, dev_class: u8, if_class: u8) -> bool {
+    let cls = if dev_class != 0 { dev_class } else { if_class };
+    cls == 0xFF && crate::hwdb::biometric_gated(vid, pid, cls).is_some()
+}
+
+/// True when control request `rtype` is permitted for `(vid, pid, if_class)` (forbids all configuration,
+/// class, and vendor control transfers to privacy-gated biometric sensors).
+pub(crate) fn control_allowed_for_device(vid: u16, pid: u16, if_class: u8, rtype: u8) -> bool {
+    if rtype != 0x80 && crate::hwdb::biometric_gated(vid, pid, if_class).is_some() {
+        return false;
+    }
+    true
+}
+
+/// Walk a USB configuration descriptor and return the first `(class, subclass, protocol)` interface triple
+/// matching a privacy-gated biometric sensor (`should_skip_biometric(vid, pid, 0, cls)`), even when
+/// preceded by an 8-byte IAD (`bDescriptorType = 0x0B`) or vendor header.
+pub(crate) fn config_biometric_if(vid: u16, pid: u16, cfg: &[u8]) -> Option<(u8, u8, u8)> {
+    let mut i = 0usize;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 {
+            break;
+        }
+        if cfg[i + 1] == 4 && i + 8 <= cfg.len() {
+            let cls = (cfg[i + 5], cfg[i + 6], cfg[i + 7]);
+            if should_skip_biometric(vid, pid, 0, cls.0) {
+                return Some(cls);
+            }
+        }
+        i += len;
+    }
+    None
+}
+
+/// Selftest for Slice 6 zero-probe invariant and `0x06cb` HID touchpad non-interference.
+pub(crate) fn biometric_zero_probe_selftest() -> bool {
+    let skip_bio = should_skip_biometric(0x138A, 0x0050, 0xFF, 0xFF);
+    let deny_set_cfg = !control_allowed_for_device(0x138A, 0x0050, 0, 0x00);
+    let deny_vendor_out = !control_allowed_for_device(0x138A, 0x0050, 0, 0x40);
+    let deny_vendor_in = !control_allowed_for_device(0x138A, 0x0050, 0, 0xC0);
+    let allow_get_desc = control_allowed_for_device(0x138A, 0x0050, 0, 0x80);
+    let allow_syn_hid = !should_skip_biometric(0x06CB, 0x7890, 0x00, 0x03)
+        && control_allowed_for_device(0x06CB, 0x7890, 0, 0x00);
+    let allow_syn_ff = !should_skip_biometric(0x06CB, 0x7890, 0xFF, 0xFF);
+    // Config descriptor with 8-byte IAD (0x0B) ahead of Interface 0 class 0xFF.
+    let iad_cfg: [u8; 33] = [
+        9, 2, 33, 0, 1, 1, 0, 0x80, 50,
+        8, 0x0B, 0, 1, 0xFF, 0xFF, 0xFF, 0,
+        9, 4, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0,
+        7, 5, 0x81, 3, 8, 0, 10,
+    ];
+    let iad_bio = config_biometric_if(0x138A, 0x0050, &iad_cfg) == Some((0xFF, 0xFF, 0xFF))
+        && config_biometric_if(0x06CB, 0x7890, &iad_cfg).is_none();
+    skip_bio && deny_set_cfg && deny_vendor_out && deny_vendor_in && allow_get_desc && allow_syn_hid && allow_syn_ff && iad_bio
+}
+
 /// A control transfer on device `d`'s endpoint 0 (`len` bytes into/out of DBUF).
 unsafe fn control(d: usize, rtype: u8, req: u8, value: u16, index: u16, len: u16) -> bool {
+    let dev = DEVS[d];
+    if dev.kind == 0 && dev.vid != 0 && !control_allowed_for_device(dev.vid, dev.pid, 0, rtype) {
+        return false;
+    }
     let slot = DEVS[d].slot;
     let ring = addr_of_mut!(EP0[d].0) as *mut Trb;
     let p = &mut (*addr_of_mut!(PEP0))[d];
@@ -1123,9 +1109,10 @@ pub(crate) const TABLET_BINDS: &[Part] = &[usb_class(3, 0, 0, 1, "HID absolute p
 /// [0] Bulk-Only, [1] UAS (the order msc_setup reads).
 pub(crate) const MSC_BINDS: &[Part] =
     &[usb_class(8, 6, 0x50, 7, "mass storage, Bulk-Only, SCSI"), usb_class(8, 6, 0x62, 7, "mass storage, USB Attached SCSI")];
-/// The communication interface of each kind: [0] NCM, [1] ECM, [2..] RNDIS (net_setup's NetKind by row).
+/// The communication interface of each kind: [0] NCM, [1] MBIM, [2] ECM, [3..] RNDIS.
 pub(crate) const NET_BINDS: &[Part] = &[
     usb_class(2, 0x0D, 0, 3, "CDC-NCM"),
+    usb_class(2, 0x0E, 0, 7, "CDC-MBIM (not yet tried on real hardware)"),
     usb_class(2, 6, 0, 3, "CDC-ECM"),
     usb_class(2, 2, 0xFF, 7, "RNDIS (CDC ACM, vendor protocol)"),
     usb_class(0xE0, 1, 3, 7, "RNDIS (Android tethering)"),
@@ -1155,6 +1142,20 @@ pub(crate) const USB_TABLES: &[(&str, &[Part])] = &[
     ("usb-ethernet", NET_BINDS),
     ("usb-storage", MSC_BINDS),
 ];
+
+/// One driver's set-up, for a device its table covers (slice 2's probe loop in `enumerate`), when its one slot is
+/// free. The names are USB_TABLES' own.
+unsafe fn offer(drv: &str, d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u16) -> bool {
+    match drv {
+        "bt" => BT_SLOT == 0 && bt_setup(d, port, speed, vid, pid),
+        "usb-serial" => SER_SLOT == 0 && serial_setup(d, port, speed, vid, pid),
+        "usb-video" => CAM_SLOT == 0 && video_setup(d, port, speed, vid, pid),
+        "usb-audio" => AUD_SLOT == 0 && audio_setup(d, port, speed, vid, pid),
+        "usb-ethernet" => net_find_free().is_some() && net_setup(d, port, speed, ncfg, vid, pid),
+        "usb-storage" => MSC_SLOT == 0 && msc_setup(d, port, speed, vid, pid),
+        _ => false,
+    }
+}
 
 /// The first driver whose table covers a device left alone (its first interface's class `cls`), and the part.
 pub(crate) fn covers(cls: (u8, u8, u8), vid: u16, pid: u16) -> Option<(&'static str, &'static Part)> {
@@ -1801,10 +1802,16 @@ unsafe fn enumerate(d: usize, port: u32, speed: u32) -> bool {
         ADDR_PLAIN += 1;
     }
     let (vid, pid) = (u16::from_le_bytes([DBUF.0[8], DBUF.0[9]]), u16::from_le_bytes([DBUF.0[10], DBUF.0[11]]));
+    let dev_class = DBUF.0[4];
     let num_configs = DBUF.0[17];
     (DEVS[d].vid, DEVS[d].pid) = (vid, pid);
-    LAST_OTHER = (vid, pid, DBUF.0[4], 0);
-    if DBUF.0[4] == 9 {
+    LAST_OTHER = (vid, pid, dev_class, 0);
+    if should_skip_biometric(vid, pid, dev_class, 0) {
+        LAST_OTHER.3 = dev_class;
+        LAST_IF = (dev_class, DBUF.0[5], DBUF.0[6]);
+        return false;
+    }
+    if dev_class == 9 {
         let protocol = DBUF.0[6]; // 2 = a high-speed hub with one TT per port (multi-TT)
         return hub_setup(d, port, speed, vid, pid, protocol); // its own ports are enumerated next
     }
@@ -1821,6 +1828,9 @@ unsafe fn enumerate(d: usize, port: u32, speed: u32) -> bool {
         LAST_OTHER.3 = DBUF.0[9 + 5]; // the first interface's class
         LAST_IF = (DBUF.0[9 + 5], DBUF.0[9 + 6], DBUF.0[9 + 7]);
     }
+    if should_skip_biometric(vid, pid, dev_class, LAST_IF.0) {
+        return false;
+    }
     // find a HID boot keyboard (3/1/1) or boot mouse (3/1/2) interface (one of a kind not
     // already enumerated) and its interrupt-IN endpoint
     let (mut i, mut iface, mut in_kbd, mut ep, mut kind) = (0usize, 0u8, false, None, 0u8);
@@ -1828,6 +1838,8 @@ unsafe fn enumerate(d: usize, port: u32, speed: u32) -> bool {
     // (interface, report descriptor length, its interrupt-IN endpoint)
     let (mut in_tab, mut tab): (bool, Option<(u8, u16, Option<(u8, u32, u8)>)>) = (false, None);
     let mut mouse_rd = 0u16; // the boot mouse's report descriptor length, to look for a wheel
+    // every interface class in this configuration, for the tables below (slice 2: not only the first)
+    let (mut ifs, mut nifs) = ([(0u8, 0u8, 0u8); 16], 0usize);
     while i + 2 <= total {
         let len = DBUF.0[i] as usize;
         if len < 2 {
@@ -1836,6 +1848,10 @@ unsafe fn enumerate(d: usize, port: u32, speed: u32) -> bool {
         match DBUF.0[i + 1] {
             4 if i + 8 <= total => {
                 let cls = (DBUF.0[i + 5], DBUF.0[i + 6], DBUF.0[i + 7]);
+                if nifs < ifs.len() && !ifs[..nifs].contains(&cls) {
+                    ifs[nifs] = cls;
+                    nifs += 1;
+                }
                 let k = if KBD_SLOT == 0 && crate::hwdb::usb_part(KBD_BINDS, cls, vid, pid).is_some() {
                     KIND_KBD
                 } else if MOUSE_SLOT == 0 && crate::hwdb::usb_part(MOUSE_BINDS, cls, vid, pid).is_some() {
@@ -1880,6 +1896,11 @@ unsafe fn enumerate(d: usize, port: u32, speed: u32) -> bool {
         }
         i += len;
     }
+    if let Some(&bio_if) = ifs[..nifs].iter().find(|&&cls| should_skip_biometric(vid, pid, 0, cls.0)) {
+        LAST_OTHER.3 = bio_if.0;
+        LAST_IF = bio_if;
+        return false;
+    }
     if ep.is_none() {
         if let Some((ti, tlen, Some(tep))) = tab {
             // configured first: a HID class descriptor belongs to an interface (HID 7.1)
@@ -1893,13 +1914,37 @@ unsafe fn enumerate(d: usize, port: u32, speed: u32) -> bool {
         }
     }
     let Some((epn, mps, binterval)) = ep else {
-        // not a boot keyboard or mouse: perhaps a USB Ethernet adapter
-        return (BT_SLOT == 0 && bt_setup(d, port, speed, vid, pid))
-            || (SER_SLOT == 0 && serial_setup(d, port, speed, vid, pid))
-            || (CAM_SLOT == 0 && video_setup(d, port, speed, vid, pid))
-            || (AUD_SLOT == 0 && audio_setup(d, port, speed, vid, pid))
-            || (NET_SLOT == 0 && net_setup(d, port, speed, num_configs, vid, pid))
-            || (MSC_SLOT == 0 && msc_setup(d, port, speed, vid, pid));
+        // not a boot keyboard, mouse or tablet. USB match tables slice 2 (USB_SLICE2_PLAN.md, the architect's OK TO
+        // BUILD of 15 Nov 2026): one loop over USB_TABLES in the walk's order, past the three HID rows decided above.
+        // A driver is called only when its table covers one of this configuration's interfaces (or the device's id);
+        // the first that takes the device wins, as the hand-written chain did. A network adapter with more than one
+        // configuration is offered anyway: net_setup reads every configuration itself (RNDIS often sits in the second).
+        // The class verdict for hwscan, should no driver take it: the first interface, in the device's order, that a
+        // table covers, not only the first interface. The tablet row covers every HID interface as a fallback, so it
+        // counts only when no other table covers any interface (a headset's HID buttons before its audio). It is the
+        // ONE place where a table covers more than its driver takes (the tablet takes only HID with X and Y). A second
+        // driver like it switches this verdict to the architect's finer-check rule (each driver's own check asked),
+        // never another special case here (ARCHITECT_REVIEWS, slice 2 verdict, 22 Nov 2026).
+        let first = |fallback: bool| {
+            ifs[..nifs].iter().copied().find(|&c| {
+                USB_TABLES.iter().any(|&(drv, parts)| (fallback || drv != "usb-tablet") && crate::hwdb::usb_part(parts, c, vid, pid).is_some())
+            })
+        };
+        if let Some(c) = first(false).or_else(|| first(true)) {
+            LAST_IF = c;
+            LAST_OTHER.3 = c.0;
+        }
+        for &(drv, parts) in &USB_TABLES[3..] {
+            // a device with no interface descriptor still meets the tables by its id (the FTDI rows)
+            let none = [(0u8, 0u8, 0u8)];
+            let list = if nifs == 0 { &none[..] } else { &ifs[..nifs] };
+            let covered = list.iter().any(|&c| crate::hwdb::usb_part(parts, c, vid, pid).is_some())
+                || (drv == "usb-ethernet" && num_configs > 1);
+            if covered && offer(drv, d, port, speed, num_configs, vid, pid) {
+                return true;
+            }
+        }
+        return false;
     };
     if !control(d, 0x00, 9, config_value as u16, 0, 0) {
         return false; // SET_CONFIGURATION
@@ -2026,11 +2071,13 @@ fn app_special(usage: u8) -> Option<u32> {
 
 /// HID usage -> ASCII (unshifted, shifted), boot keyboard page.
 fn ascii(usage: u8, shift: bool) -> Option<u8> {
+    let uk = crate::ps2::uk_layout();
     let c = match usage {
         0x04..=0x1D => {
             let l = b'a' + (usage - 0x04);
             return Some(if shift { l.to_ascii_uppercase() } else { l });
         }
+        0x1F if uk => (b'2', b'"'),
         0x1E..=0x27 => {
             let (plain, shifted) = (b"1234567890", b"!@#$%^&*()");
             let i = (usage - 0x1E) as usize;
@@ -2045,13 +2092,25 @@ fn ascii(usage: u8, shift: bool) -> Option<u8> {
         0x2E => (b'=', b'+'),
         0x2F => (b'[', b'{'),
         0x30 => (b']', b'}'),
-        0x31 => (b'\\', b'|'),
+        0x31 | 0x32 => if uk { (b'#', b'~') } else { (b'\\', b'|') },
         0x33 => (b';', b':'),
-        0x34 => (b'\'', b'"'),
+        0x34 => if uk { (b'\'', b'@') } else { (b'\'', b'"') },
         0x35 => (b'`', b'~'),
         0x36 => (b',', b'<'),
         0x37 => (b'.', b'>'),
         0x38 => (b'/', b'?'),
+        0x54 => (b'/', b'/'),
+        0x55 => (b'*', b'*'),
+        0x56 => (b'-', b'-'),
+        0x57 => (b'+', b'+'),
+        0x58 => (b'\r', b'\r'),
+        0x59..=0x61 => {
+            let d = b'1' + (usage - 0x59);
+            (d, d)
+        }
+        0x62 => (b'0', b'0'),
+        0x63 => (b'.', b'.'),
+        0x64 => (b'\\', b'|'),
         _ => return None,
     };
     Some(if shift { c.1 } else { c.0 })
@@ -2130,7 +2189,7 @@ unsafe fn handle(ev: Trb) {
         return; // a USB 3 hub has no transfers of ours; kind 0 is still being enumerated
     }
     if DEVS[d].kind == KIND_NET {
-        net_event(&ev, cc);
+        net_event(d, &ev, cc);
         return;
     }
     if DEVS[d].kind == KIND_SERIAL {
@@ -2201,9 +2260,9 @@ unsafe fn handle(ev: Trb) {
                     crate::desk::post_key(dk);
                     continue;
                 }
-                // A4: while a Nia app runs, the keys the shell drops reach the app as a terminal sends them (keyseq.rs
-                // decodes them); Super with anything stays the desk's. With no app running nothing here changes.
-                if crate::nia::app_running() && !sup {
+                // A4: while a Nia app or Ring-3 Cell app runs (except while typing a Wi-Fi password),
+                // keys reach the app as terminal sequences; Super with anything stays the desk's.
+                if (crate::nia::app_running() || crate::desk::cell_owned()) && !crate::desk::wifi_typing_active() && !sup {
                     let ctrl = r[0] & 0x11 != 0;
                     let mods = if shift { crate::desk::cell_abi::SHIFT } else { 0 }
                         | if alt { crate::desk::cell_abi::ALT } else { 0 }
@@ -2304,8 +2363,13 @@ pub fn caps_light() {
 pub fn service() {
     // SAFETY: mainline, single core; BUSY keeps the timer poll off the event ring meanwhile.
     unsafe {
-        if !READY
-            || BUSY
+        if !READY {
+            return;
+        }
+        if !BUSY && crate::bt::has_pending() {
+            crate::bt::service();
+        }
+        if BUSY
             || ((*addr_of!(PENDING)).iter().all(|&p| p == 0)
                 && (*addr_of!(HUBCHG)).iter().all(|&h| h == 0)
                 && (*addr_of!(DEAD)).iter().all(|&s| s == 0)
@@ -2396,7 +2460,15 @@ unsafe fn forget(d: usize, c: usize) {
         }
         KIND_MOUSE => (MOUSE_SLOT, MREL) = (0, None),
         KIND_TABLET => TABLET_SLOT = 0,
-        KIND_NET => NET_SLOT = 0,
+        KIND_NET => {
+            if let Some(ni) = net_find_by_dev(d) {
+                let pa = NET_SLOTS[ni].dyn_pa;
+                NET_SLOTS[ni] = UsbNetSlot::EMPTY;
+                if pa != 0 {
+                    crate::frame::free_run(pa, USB_NET_DYN_FRAMES);
+                }
+            }
+        }
         KIND_AUDIO => AUD_SLOT = 0,
         KIND_CAM => {
             if CAM_RUN {
@@ -2408,6 +2480,18 @@ unsafe fn forget(d: usize, c: usize) {
         }
         KIND_BT => {
             BT_SLOT = 0;
+            BT_D = usize::MAX;
+            BT_DCI = 0;
+            BT_ACL_IN_DCI = 0;
+            BT_ACL_OUT_DCI = 0;
+            BT_ACL_TXN = 0;
+            BT_ACL_TXDONE.store(0, Ordering::Release);
+            BT_ACL_RX_ERR = 0;
+            BT_ACL_TX_ERR = 0;
+            core::ptr::write_bytes((*addr_of_mut!(BT_ACL_IN_RING)).0.as_mut_ptr(), 0, NXFER);
+            core::ptr::write_bytes((*addr_of_mut!(BT_ACL_OUT_RING)).0.as_mut_ptr(), 0, NXFER);
+            PBT_ACLIN = Prod { idx: 0, cycle: 1 };
+            PBT_ACLOUT = Prod { idx: 0, cycle: 1 };
             crate::bt::gone();
         }
         KIND_SERIAL => {
@@ -2676,10 +2760,19 @@ unsafe fn hub_port(d: usize, hp: u32, fd: usize) -> bool {
     if !ok {
         note_other();
         let (v, pr, dc, ic) = LAST_OTHER;
-        crate::kprintln!(
-            "[xhci] hub port {}: device {:04x}:{:04x} ({}) is not one this driver uses",
-            hp, v, pr, other_name(if dc != 0 { dc } else { ic })
-        );
+        if let Some(name) = crate::hwdb::biometric_gated(v, pr, if dc != 0 { dc } else { ic })
+            .or_else(|| if ic != 0 { crate::hwdb::biometric_gated(v, pr, ic) } else { None })
+        {
+            crate::kprintln!(
+                "[xhci] hub port {}: device {:04x}:{:04x} ({}) is privacy-gated off (no driver; left unconfigured)",
+                hp, v, pr, name
+            );
+        } else {
+            crate::kprintln!(
+                "[xhci] hub port {}: device {:04x}:{:04x} ({}) is not one this driver uses",
+                hp, v, pr, other_name(if dc != 0 { dc } else { ic })
+            );
+        }
     }
     PATH = saved;
     ok
@@ -2858,13 +2951,33 @@ unsafe fn dma_check() -> (u32, u32, &'static str) {
     chk(&mut st, "serial ring", addr_of!(SER_RING) as u64, size_of::<Ring<NXFER>>(), K64);
     chk(&mut st, "serial buffer", addr_of!(SER_TXBUF) as u64, 4096, K64);
     chk(&mut st, "camera ring", addr_of!(CAM_RING) as u64, size_of::<Ring<NCAM>>(), K64);
-    for i in 0..NCAM - 1 {
-        chk(&mut st, "camera packet", addr_of!(CAMBUF[i]) as u64, CAM_PKT, K64);
+    if CAMBUF_PA != 0 {
+        for i in 0..NCAM - 1 {
+            chk(&mut st, "camera packet", CAMBUF_PA as u64 + (i * 4096) as u64, CAM_PKT, K64);
+        }
     }
     chk(&mut st, "camera configuration", cam_cfg() as u64, CAM_CFG, K64);
     chk(&mut st, "sound ring", addr_of!(AUD_RING) as u64, size_of::<Ring<NAUD>>(), K64);
     for i in 0..NAUD {
         chk(&mut st, "sound packet", addr_of!(AUDBUF[i]) as u64, AUD_PKT, K64);
+    }
+    chk(&mut st, "bt ACL in ring", crate::mem::dma_of_val(addr_of!(BT_ACL_IN_RING)), size_of::<Ring<NXFER>>(), K64);
+    chk(&mut st, "bt ACL out ring", crate::mem::dma_of_val(addr_of!(BT_ACL_OUT_RING)), size_of::<Ring<NXFER>>(), K64);
+    chk(&mut st, "bt ACL rx buffer", crate::mem::dma_of_val(addr_of!(BT_ACL_RXBUF)), FRAME, K64);
+    for i in 0..BT_ACL_NTX {
+        chk(&mut st, "bt ACL tx buffer", crate::mem::dma_of_val(addr_of!(BT_ACL_TXBUF[i])), FRAME, K64);
+    }
+    for ni in 1..MAX_USB_NET {
+        if NET_SLOTS[ni].active {
+            chk(&mut st, "network ring (slot)", net_epout_pa(ni), size_of::<Ring<NXFER>>(), K64);
+            for i in 0..NRXB {
+                chk(&mut st, "NCM receive buffer (slot)", net_rx_pa_and_ptr(ni, i, true).0, NCM_IN, K64);
+                chk(&mut st, "network receive buffer (slot)", net_rx_pa_and_ptr(ni, i, false).0, FRAME, K64);
+            }
+            for i in 0..NTXB {
+                chk(&mut st, "network send buffer (slot)", net_tx_pa_and_slice(ni, i).0, FRAME, K64);
+            }
+        }
     }
     st
 }
@@ -2913,6 +3026,13 @@ unsafe fn left_alone(c: usize, p: u32, hot: bool) {
     let (v, pr, dc, ic) = LAST_OTHER;
     if (v, pr) == (0, 0) {
         crate::kprintln!("[xhci] port {}: device did not answer (descriptor not read), left alone until unplugged", p);
+    } else if let Some(name) = crate::hwdb::biometric_gated(v, pr, if dc != 0 { dc } else { ic })
+        .or_else(|| if ic != 0 { crate::hwdb::biometric_gated(v, pr, ic) } else { None })
+    {
+        crate::kprintln!(
+            "[xhci] port {}: device {:04x}:{:04x} ({}) is privacy-gated off (no driver; left unconfigured)",
+            p, v, pr, name
+        );
     } else {
         crate::kprintln!(
             "[xhci] port {}: device {:04x}:{:04x} ({}) {}not one this driver uses",
@@ -3352,7 +3472,7 @@ unsafe fn msc_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bool
     let raw = matches!(MSC_BS, 512 | 1024 | 2048 | 4096) && msc_io(0, false);
     let usable = raw && {
         let s0 = &mscbuf()[..512];
-        &s0[..8] == b"AFRIVFS1" || s0.iter().all(|&x| x == 0)
+        crate::vfs::is_ours(&s0) || s0.iter().all(|&x| x == 0)
     };
     MSC_USABLE = usable;
     // a stick past what 10-byte commands reach is only written after the 16-byte check, which runs for a VFS
@@ -4454,12 +4574,18 @@ pub fn msc_write(n: u64, data: &[u8; 512]) -> bool {
 /// permanent MAC and a SET of the packet filter go as encapsulated control messages (RNDIS 1.0).
 /// Then both endpoints are configured and receive buffers queued.
 unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u16) -> bool {
+    let Some(ni) = net_find_free() else { return false };
     let slot = DEVS[d].slot;
     let want_rndis = crate::qemu::fw_cfg_file(b"opt/afrisovera/usbnet-rndis");
-    let order = if want_rndis { [NetKind::Rndis, NetKind::Ncm, NetKind::Ecm] } else { [NetKind::Ncm, NetKind::Ecm, NetKind::Rndis] };
+    let order = if want_rndis {
+        [NetKind::Rndis, NetKind::Ncm, NetKind::Mbim, NetKind::Ecm]
+    } else {
+        [NetKind::Ncm, NetKind::Mbim, NetKind::Ecm, NetKind::Rndis]
+    };
     for kind in order {
         let rndis = kind == NetKind::Rndis;
         let ncm = kind == NetKind::Ncm;
+        let mbim = kind == NetKind::Mbim;
         for ci in 0..ncfg.clamp(1, 4) {
             if !control(d, 0x80, 6, 0x0200 | ci as u16, 0, 9) {
                 continue;
@@ -4470,6 +4596,7 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                 continue;
             }
             let (mut i, mut comm, mut mac_idx, mut ncm_caps, mut union) = (0usize, None, 0u8, 0u8, None);
+            let mut mbim_fd: Option<crate::mbim_proto::MbimFuncDesc> = None;
             let (mut cur_if, mut cur_alt, mut cur_class) = (0u8, 0u8, (0u8, 0u8, 0u8));
             let (mut data_if, mut data_alt, mut ein, mut eout) = (0u8, 0u8, None, None);
             while i + 2 <= total {
@@ -4482,24 +4609,30 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                         cur_if = DBUF.0[i + 2];
                         cur_alt = DBUF.0[i + 3];
                         cur_class = (DBUF.0[i + 5], DBUF.0[i + 6], DBUF.0[i + 7]);
-                        // RNDIS: CDC ACM with vendor protocol 0xFF (Windows-class dongles), wireless
-                        // controller 0xE0/1/3 (Android), or miscellaneous 0xEF/4/1
                         let row = crate::hwdb::usb_part(NET_BINDS, cur_class, vid, pid)
                             .and_then(|q| NET_BINDS.iter().position(|r| r.name == q.name));
                         let is_comm = match kind {
                             NetKind::Ncm => row == Some(0),
-                            NetKind::Ecm => row == Some(1),
-                            NetKind::Rndis => matches!(row, Some(2..)),
+                            NetKind::Mbim => row == Some(1),
+                            NetKind::Ecm => row == Some(2),
+                            NetKind::Rndis => matches!(row, Some(3..)),
                         };
                         if is_comm && comm.is_none() {
-                            comm = Some(cur_if);
+                            comm = Some((cur_if, cur_alt));
                         }
                     }
                     // CS_INTERFACE descriptors of the communication interface taken
-                    0x24 if i + 4 <= total && comm == Some(cur_if) && cur_alt == 0 => match DBUF.0[i + 2] {
+                    0x24 if i + 4 <= total && comm == Some((cur_if, cur_alt)) => match DBUF.0[i + 2] {
                         0x0F => mac_idx = DBUF.0[i + 3], // Ethernet Networking: iMACAddress
-                        0x06 if i + 5 <= total && union.is_none() => union = Some(DBUF.0[i + 4]), // Union: its data interface
+                        0x06 if i + 5 <= total && union.is_none() => union = Some(DBUF.0[i + 4]),
                         0x1A if i + 6 <= total => ncm_caps = DBUF.0[i + 5], // NCM: bmNetworkCapabilities
+                        0x1B if i + 12 <= total => {
+                            let end = (i + len).min(total);
+                            if let Some(fd) = crate::mbim_proto::parse_mbim_func_desc(&DBUF.0[i..end]) {
+                                ncm_caps = fd.bm_network_caps;
+                                mbim_fd = Some(fd);
+                            }
+                        }
                         _ => {}
                     },
                     5 if i + 7 <= total
@@ -4510,7 +4643,6 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                     {
                         let (addr, attr) = (DBUF.0[i + 2], DBUF.0[i + 3]);
                         let mps = u16::from_le_bytes([DBUF.0[i + 4], DBUF.0[i + 5]]) as u32 & 0x7FF;
-                        // both bulk endpoints from one interface setting: the first one that has any
                         if attr & 3 == 2 && ((ein.is_none() && eout.is_none()) || (cur_if, cur_alt) == (data_if, data_alt)) {
                             data_if = cur_if;
                             data_alt = cur_alt;
@@ -4525,22 +4657,51 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                 }
                 i += len;
             }
-            let (Some(comm_if), Some((epi, mpsi)), Some((epo, mpso))) = (comm, ein, eout) else { continue };
+            let (Some((comm_if, comm_alt)), Some((epi, mpsi)), Some((epo, mpso))) = (comm, ein, eout) else { continue };
             let mut mac = [0u8; 6];
             let mut ncm_p = None;
             if rndis {
                 if !control(d, 0x00, 9, cval as u16, 0, 0) {
-                    return false; // SET_CONFIGURATION
+                    return false;
                 }
                 match rndis_init(d, comm_if) {
                     Some(m) => mac = m,
                     None => return false,
                 }
+            } else if mbim {
+                if mac_idx != 0 && control(d, 0x80, 6, 0x0300 | mac_idx as u16, 0x0409, 64) {
+                    let hex = |k: usize| -> Option<u8> { (DBUF.0[2 + 2 * k] as char).to_digit(16).map(|v| v as u8) };
+                    let mut ok = DBUF.0[0] as usize >= 2 + 24;
+                    for b in 0..6 {
+                        match (hex(2 * b), hex(2 * b + 1)) {
+                            (Some(h), Some(l)) if ok => mac[b] = h << 4 | l,
+                            _ => ok = false,
+                        }
+                    }
+                    if !ok {
+                        mac = [0x02, 0xAF, (vid >> 8) as u8, vid as u8, port as u8, slot as u8];
+                    }
+                } else {
+                    mac = [0x02, 0xAF, (vid >> 8) as u8, vid as u8, port as u8, slot as u8];
+                }
+                if !control(d, 0x00, 9, cval as u16, 0, 0) {
+                    return false;
+                }
+                if comm_alt != 0 {
+                    control(d, 0x01, 11, comm_alt as u16, comm_if as u16, 0);
+                }
+                match ncm_blocks(d, comm_if, ncm_caps) {
+                    Ok(p) => ncm_p = Some(p),
+                    Err(why) => {
+                        crate::kprintln!("[xhci] port {}: CDC-MBIM not used: {}; trying fallback", port, why);
+                        continue;
+                    }
+                }
+                control(d, 0x01, 11, data_alt as u16, data_if as u16, 0);
             } else {
                 if mac_idx == 0 || !control(d, 0x80, 6, 0x0300 | mac_idx as u16, 0x0409, 64) {
                     continue;
                 }
-                // the MAC is a string of 12 hex digits (UTF-16LE after the 2-byte header)
                 let hex = |k: usize| -> Option<u8> { (DBUF.0[2 + 2 * k] as char).to_digit(16).map(|v| v as u8) };
                 let mut ok = DBUF.0[0] as usize >= 2 + 24;
                 for b in 0..6 {
@@ -4553,7 +4714,7 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                     continue;
                 }
                 if !control(d, 0x00, 9, cval as u16, 0, 0) {
-                    return false; // SET_CONFIGURATION
+                    return false;
                 }
                 if ncm {
                     match ncm_blocks(d, comm_if, ncm_caps) {
@@ -4564,47 +4725,76 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                         }
                     }
                 }
-                control(d, 0x01, 11, data_alt as u16, data_if as u16, 0); // SET_INTERFACE: the data endpoints
-                control(d, 0x21, 0x43, 0x0E, comm_if as u16, 0); // SET_ETHERNET_PACKET_FILTER: directed, broadcast, all multicast
+                control(d, 0x01, 11, data_alt as u16, data_if as u16, 0);
+                control(d, 0x21, 0x43, 0x0E, comm_if as u16, 0);
             }
+            let dyn_pa = if ni == 0 {
+                0
+            } else {
+                let Some(pa) = crate::frame::alloc_run(USB_NET_DYN_FRAMES, 8192) else {
+                    crate::kprintln!("[xhci] port {}: USB Ethernet slot {} out of frame memory", port, ni);
+                    return false;
+                };
+                let end_ok = (pa as u64).checked_add((USB_NET_DYN_FRAMES * 4096) as u64).is_some_and(|e| e <= (1u64 << 32));
+                if !end_ok || crate::mem::dma_check_of(crate::mem::virt_of(pa as u64), USB_NET_DYN_FRAMES * 4096).is_err() {
+                    crate::frame::free_run(pa, USB_NET_DYN_FRAMES);
+                    crate::kprintln!("[xhci] port {}: USB Ethernet slot {} DMA pool rejected", port, ni);
+                    return false;
+                }
+                pa
+            };
+            NET_SLOTS[ni] = UsbNetSlot::EMPTY;
+            NET_SLOTS[ni].dyn_pa = dyn_pa;
+            let epout_ptr = net_epout_ptr(ni).cast::<u8>();
+            core::ptr::write_bytes(epout_ptr, 0, core::mem::size_of::<Ring<NXFER>>());
             let (din, dout) = (2 * epi as u32 + 1, 2 * epo as u32);
-            *addr_of_mut!(PEPOUT) = Prod { idx: 0, cycle: 1 };
-            core::ptr::write_bytes(addr_of_mut!(EPOUT) as *mut u8, 0, core::mem::size_of::<Ring<NXFER>>());
-            let inb = addr_of_mut!(INCTX.0) as *mut u8;
+            let epout_pa = net_epout_pa(ni);
+            let inb = addr_of_mut!(INCTX.0).cast::<u8>();
             core::ptr::write_bytes(inb, 0, 4096);
             *ctx(inb, 0).add(1) = 1 | 1 << din | 1 << dout;
             let sl = ctx(inb, 1);
             *sl = speed << 20 | din.max(dout) << 27 | PATH.0;
             *sl.add(1) = port << 16;
             *sl.add(2) = PATH.1 | PATH.2 << 8;
-            for (dci, tr, ty, mps) in [(din, addr_of!(EPIN[d]) as u64, 6u32, mpsi), (dout, addr_of!(EPOUT) as u64, 2u32, mpso)] {
+            for (dci, tr, ty, mps) in [(din, addr_of!(EPIN[d]) as u64, 6u32, mpsi), (dout, epout_pa, 2u32, mpso)] {
                 let ec = ctx(inb, 1 + dci as usize);
-                *ec.add(1) = 3 << 1 | ty << 3 | mps << 16; // CErr 3, bulk IN (6) / OUT (2)
+                *ec.add(1) = 3 << 1 | ty << 3 | mps << 16;
                 *ec.add(2) = tr as u32 | 1;
                 *ec.add(3) = (tr >> 32) as u32;
-                *ec.add(4) = 1024; // average TRB length
+                *ec.add(4) = 1024;
             }
             if command(inb as u64, T_CONFIGURE_EP << 10 | slot << 24).is_none() {
+                NET_SLOTS[ni] = UsbNetSlot::EMPTY;
+                if dyn_pa != 0 {
+                    crate::frame::free_run(dyn_pa, USB_NET_DYN_FRAMES);
+                }
                 return false;
             }
             DEVS[d].dci = din;
             DEVS[d].kind = KIND_NET;
             NDEVS = NDEVS.max(d + 1);
-            NET_D = d;
-            NET_SLOT = slot;
-            NET_PORT = port;
-            NET_DIN = din;
-            NET_DOUT = dout;
-            NET_MAC = mac;
-            NET_RNDIS = rndis;
-            NET_NCM = ncm_p;
-            NET_MPSO = mpso.max(8);
-            NCM_STATS = NcmStats::ZERO;
+            let ns = &mut NET_SLOTS[ni];
+            ns.active = true;
+            ns.d = d;
+            ns.slot = slot;
+            ns.port = port;
+            ns.comm_if = comm_if;
+            ns.din = din;
+            ns.dout = dout;
+            ns.mac = mac;
+            ns.kind = kind;
+            ns.mpso = mpso.max(8);
+            ns.ncm = ncm_p;
+            ns.ncm_stats = NcmStats::ZERO;
+            ns.pepout = Prod { idx: 0, cycle: 1 };
             for b in 0..NRXB {
-                queue_rx(b);
+                queue_rx_slot(ni, b);
             }
-            // RNDIS passes data only once the filter is set: after the receive buffers are queued
             let filtered = !rndis || rndis_filter(d, comm_if);
+            if mbim {
+                let max_ctrl = mbim_fd.map_or(512u32, |fd| fd.max_ctrl_msg as u32).clamp(64, 512);
+                ns.mbim_open = mbim_open_session(d, comm_if, max_ctrl);
+            }
             READY = true;
             crate::kprintln!(
                 "[xhci] port {}: USB Ethernet adapter {:04x}:{:04x} ({}, {} speed), slot {}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -4613,10 +4803,17 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
             );
             if let Some((p, insz)) = ncm_p {
-                crate::kprintln!(
-                    "[xhci] NCM: blocks up to {} KiB in (the device offers {} KiB), {} KiB out, table alignment {}, frame divisor {} remainder {}, 16-bit blocks",
-                    insz / 1024, p.in_max / 1024, p.out_max / 1024, p.out_align, p.out_div, p.out_rem
-                );
+                if ncm {
+                    crate::kprintln!(
+                        "[xhci] NCM: blocks up to {} KiB in (the device offers {} KiB), {} KiB out, table alignment {}, frame divisor {} remainder {}, 16-bit blocks",
+                        insz / 1024, p.in_max / 1024, p.out_max / 1024, p.out_align, p.out_div, p.out_rem
+                    );
+                } else if mbim {
+                    crate::kprintln!(
+                        "[xhci] MBIM: IPS0 blocks {} KiB in, {} KiB out, align {}, div {}/{}, ctrl_open={} (not yet tried on real hardware)",
+                        insz / 1024, p.out_max / 1024, p.out_align, p.out_div, p.out_rem, ns.mbim_open
+                    );
+                }
             }
             if rndis {
                 let (per, max) = RNDIS_INFO;
@@ -4631,19 +4828,86 @@ unsafe fn net_setup(d: usize, port: u32, speed: u32, ncfg: u8, vid: u16, pid: u1
     false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NetKind {
-    Ncm,
-    Ecm,
-    Rndis,
+/// Issue a bounded MBIM `OPEN_MSG` control handshake on `comm_if` and expect `OPEN_DONE`.
+unsafe fn mbim_open_session(d: usize, comm_if: u8, max_ctrl: u32) -> bool {
+    let mut cmd = [0u8; 32];
+    let Some(clen) = crate::mbim_proto::build_open_msg(1, max_ctrl, &mut cmd) else {
+        return false;
+    };
+    core::ptr::copy_nonoverlapping(cmd.as_ptr(), addr_of_mut!(DBUF) as *mut u8, clen);
+    if !control(d, 0x21, 0x00, 0, comm_if as u16, clen as u16) {
+        return false;
+    }
+    for _ in 0..8 {
+        if control(d, 0xA1, 0x01, 0, comm_if as u16, max_ctrl.min(512) as u16) {
+            let rsp = (*addr_of!(DBUF)).0;
+            let b = &rsp[..max_ctrl.min(512) as usize];
+            if let Ok(crate::mbim_proto::MbimControlMsg::OpenDone { tx_id: 1, status: 0 }) =
+                crate::mbim_proto::parse_control_msg(b)
+            {
+                return true;
+            }
+        }
+        crate::timer::busywait_ms(5);
+    }
+    false
 }
 
-impl NetKind {
-    fn name(self) -> &'static str {
-        match self {
-            NetKind::Ncm => "CDC-NCM",
-            NetKind::Ecm => "CDC-ECM",
-            NetKind::Rndis => "RNDIS",
+/// Send one MBIM Basic Connect `COMMAND_MSG` over `SEND_ENCAPSULATED_COMMAND` and return its parsed
+/// `COMMAND_DONE` status and payload slice into `out`.
+pub fn mbim_basic_command(usb_unit: usize, cid: u32, cmd_type: u32, info: &[u8], out: &mut [u8]) -> Option<(u32, usize)> {
+    // SAFETY: single-core kernel shell/control context.
+    unsafe {
+        if usb_unit >= MAX_USB_NET || !NET_SLOTS[usb_unit].active || NET_SLOTS[usb_unit].kind != NetKind::Mbim {
+            return None;
+        }
+        let d = NET_SLOTS[usb_unit].d;
+        let comm_if = NET_SLOTS[usb_unit].comm_if;
+        let Some(home) = on(DEVS[d].ctl) else { return None };
+        NET_SLOTS[usb_unit].mbim_tx_id = NET_SLOTS[usb_unit].mbim_tx_id.wrapping_add(1).max(2);
+        let tx_id = NET_SLOTS[usb_unit].mbim_tx_id;
+        let mut msg = [0u8; 512];
+        let Some(mlen) = crate::mbim_proto::build_basic_command(tx_id, cid, cmd_type, info, &mut msg) else {
+            select(home);
+            return None;
+        };
+        core::ptr::copy_nonoverlapping(msg.as_ptr(), addr_of_mut!(DBUF) as *mut u8, mlen);
+        if !control(d, 0x21, 0x00, 0, comm_if as u16, mlen as u16) {
+            select(home);
+            return None;
+        }
+        for _ in 0..16 {
+            if control(d, 0xA1, 0x01, 0, comm_if as u16, 512) {
+                let rsp = (*addr_of!(DBUF)).0;
+                if let Ok(crate::mbim_proto::MbimControlMsg::CommandDone {
+                    tx_id: rx_id,
+                    cid: rx_cid,
+                    status,
+                    info: rinfo,
+                    ..
+                }) = crate::mbim_proto::parse_control_msg(&rsp)
+                {
+                    if rx_id == tx_id && rx_cid == cid {
+                        let cp = rinfo.len().min(out.len());
+                        out[..cp].copy_from_slice(&rinfo[..cp]);
+                        select(home);
+                        return Some((status, cp));
+                    }
+                }
+            }
+            crate::timer::busywait_ms(5);
+        }
+        select(home);
+        None
+    }
+}
+
+/// Update local IPv4 address used for synthetic gateway ARP responses on an MBIM slot.
+pub fn mbim_set_local_ip(usb_unit: usize, ip: [u8; 4]) {
+    // SAFETY: single-core kernel context.
+    unsafe {
+        if usb_unit < MAX_USB_NET && NET_SLOTS[usb_unit].active {
+            NET_SLOTS[usb_unit].mbim_our_ip = ip;
         }
     }
 }
@@ -4663,7 +4927,6 @@ unsafe fn ncm_blocks(d: usize, comm: u8, caps: u8) -> Result<(crate::cdcncm::Par
     let insz = p.in_max.min(NCM_IN);
     DBUF.0[..8].fill(0);
     DBUF.0[..4].copy_from_slice(&(insz as u32).to_le_bytes());
-    // bmNetworkCapabilities bit 5: the request carries 8 bytes (size, then most datagrams, 0 = any)
     let n = if caps & 1 << 5 != 0 { 8 } else { 4 };
     if !control(d, 0x21, 0x86, 0, comm as u16, n) {
         return Err("SET_NTB_INPUT_SIZE was refused");
@@ -4683,10 +4946,6 @@ unsafe fn dget(o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-/// Send the RNDIS control message built in DBUF (`len` bytes) with SEND_ENCAPSULATED_COMMAND
-/// and read its completion with GET_ENCAPSULATED_RESPONSE, polled (the RESPONSE_AVAILABLE
-/// notification on the interrupt endpoint is not waited for), skipping anything else until the
-/// reply with this request id comes. True when it came with status SUCCESS; it is then in DBUF.
 unsafe fn rndis_cmd(d: usize, comm: u8, len: u16) -> bool {
     let (ty, id) = (dget(0), dget(8));
     if !control(d, 0x21, 0x00, 0, comm as u16, len) {
@@ -4708,8 +4967,6 @@ unsafe fn rndis_cmd(d: usize, comm: u8, len: u16) -> bool {
     false
 }
 
-/// RNDIS INITIALIZE (version 1.0; the device may send us at most FRAME bytes per transfer),
-/// then the adapter's permanent MAC (OID_802_3_PERMANENT_ADDRESS). The medium must be 802.3.
 unsafe fn rndis_init(d: usize, comm: u8) -> Option<[u8; 6]> {
     (&mut (*addr_of_mut!(DBUF)).0)[..64].fill(0);
     for (o, v) in [(0, 2u32), (4, 24), (8, 1), (12, 1), (16, 0), (20, FRAME as u32)] {
@@ -4740,7 +4997,6 @@ unsafe fn rndis_init(d: usize, comm: u8) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-/// RNDIS SET of OID_GEN_CURRENT_PACKET_FILTER: directed, all multicast, broadcast.
 unsafe fn rndis_filter(d: usize, comm: u8) -> bool {
     (&mut (*addr_of_mut!(DBUF)).0)[..64].fill(0);
     for (o, v) in [(0, 5u32), (4, 32), (8, 3), (12, 0x0001_010E), (16, 4), (20, 20), (24, 0), (28, 0x0D)] {
@@ -4749,126 +5005,167 @@ unsafe fn rndis_filter(d: usize, comm: u8) -> bool {
     rndis_cmd(d, comm, 32)
 }
 
-/// Queue receive buffer `b` on the adapter's bulk-IN ring.
-unsafe fn queue_rx(b: usize) {
-    let d = NET_D;
-    let (buf, len) = match NET_NCM {
-        Some((_, insz)) => (ncm_rx(b) as u64, insz as u32),
-        None => (addr_of!(NETRX[b]) as u64, FRAME as u32),
+/// Queue receive buffer `b` on USB net slot `ni`'s bulk-IN ring.
+unsafe fn queue_rx_slot(ni: usize, b: usize) {
+    let d = NET_SLOTS[ni].d;
+    let slot = NET_SLOTS[ni].slot;
+    let din = NET_SLOTS[ni].din;
+    let (buf, len) = match NET_SLOTS[ni].ncm {
+        Some((_, insz)) => (net_rx_pa_and_ptr(ni, b, true).0, insz as u32),
+        None => (net_rx_pa_and_ptr(ni, b, false).0, FRAME as u32),
     };
     let at = push_held(
-        addr_of_mut!(EPIN[d].0) as *mut Trb,
+        addr_of_mut!(EPIN[d].0).cast::<Trb>(),
         NXFER,
         &mut (*addr_of_mut!(PEPIN))[d],
         buf,
         len,
-        T_NORMAL << 10 | 1 << 5 | 1 << 2, // IOC, ISP: one event per frame, short ones too
+        T_NORMAL << 10 | 1 << 5 | 1 << 2,
         false,
     );
-    RXMAP[b] = at as u64;
-    doorbell(NET_SLOT, NET_DIN);
+    NET_SLOTS[ni].rx_map[b] = at as u64;
+    doorbell(slot, din);
 }
 
-/// A transfer event for the adapter: a received frame (into the queue, buffer re-queued) or
-/// a finished send.
-unsafe fn net_event(ev: &Trb, cc: u32) {
+/// A transfer event for USB network adapter `d`.
+unsafe fn net_event(d: usize, ev: &Trb, cc: u32) {
+    let Some(ni) = net_find_by_dev(d) else { return };
     let ep = (ev.control >> 16) & 0x1F;
-    if ep == NET_DOUT {
-        NET_TXDONE += 1;
+    if ep == NET_SLOTS[ni].dout {
+        NET_SLOTS[ni].txdone += 1;
         return;
     }
-    if ep != NET_DIN {
+    if ep != NET_SLOTS[ni].din {
         return;
     }
-    let Some(b) = (0..NRXB).find(|&b| RXMAP[b] == ev.param) else { return };
-    if let Some((_, insz)) = NET_NCM {
-        // architect's condition 4: this buffer's transfer has completed, so it is ours again. After an error
-        // completion (a stall, babble, a transaction error) the endpoint is halted: the buffer is not handed
-        // back to it; receiving stops with one line (a replug sets the adapter up again with all buffers).
+    let Some(b) = (0..NRXB).find(|&b| NET_SLOTS[ni].rx_map[b] == ev.param) else { return };
+    let kind = NET_SLOTS[ni].kind;
+    if let Some((_, insz)) = NET_SLOTS[ni].ncm {
         if cc != CC_SUCCESS && cc != CC_SHORT {
-            RXMAP[b] = 0;
-            NCM_STATS.stopped += 1;
-            if NCM_STATS.stopped == 1 {
+            NET_SLOTS[ni].rx_map[b] = 0;
+            NET_SLOTS[ni].ncm_stats.stopped += 1;
+            if NET_SLOTS[ni].ncm_stats.stopped == 1 && kind == NetKind::Ncm {
                 crate::kprintln!("[xhci] NCM: a receive ended with completion code {}: that buffer is not reused (replug to receive again)", cc);
             }
             return;
         }
         let n = insz.saturating_sub((ev.status & 0xFF_FFFF) as usize);
-        let blk = core::slice::from_raw_parts(ncm_rx(b) as *const u8, n.min(NCM_IN));
-        let g = crate::cdcncm::parse(blk, |f| rxq_put(f.as_ptr(), f.len()));
-        let st = &mut *addr_of_mut!(NCM_STATS);
-        st.blocks += 1;
-        st.most = st.most.max(g.frames + g.dropped);
-        st.skipped += g.skipped as u64;
-        st.dropped += g.dropped as u64;
-        if g.bad.is_some() {
-            st.bad += 1;
-            st.last_bad = g.bad;
+        let (_, ptr) = net_rx_pa_and_ptr(ni, b, true);
+        let blk = core::slice::from_raw_parts(ptr, n.min(NCM_IN));
+        if kind == NetKind::Mbim {
+            let local_mac = NET_SLOTS[ni].mac;
+            let g = crate::mbim_proto::parse_ips_as_eth(blk, local_mac, MBIM_PEER_MAC, |_, f| rxq_put_slot(ni, f.as_ptr(), f.len()));
+            let st = &mut NET_SLOTS[ni].ncm_stats;
+            st.blocks += 1;
+            st.most = st.most.max(g.datagrams + g.dropped);
+            st.skipped += g.skipped as u64;
+            st.dropped += g.dropped as u64;
+            if g.bad.is_some() {
+                st.bad += 1;
+            }
+        } else {
+            let g = crate::cdcncm::parse(blk, |f| rxq_put_slot(ni, f.as_ptr(), f.len()));
+            let st = &mut NET_SLOTS[ni].ncm_stats;
+            st.blocks += 1;
+            st.most = st.most.max(g.frames + g.dropped);
+            st.skipped += g.skipped as u64;
+            st.dropped += g.dropped as u64;
+            if g.bad.is_some() {
+                st.bad += 1;
+                st.last_bad = g.bad;
+            }
         }
-        queue_rx(b);
+        queue_rx_slot(ni, b);
         return;
     }
     if cc == CC_SUCCESS || cc == CC_SHORT {
         let n = FRAME.saturating_sub((ev.status & 0xFF_FFFF) as usize);
-        let buf = addr_of!(NETRX[b]) as *const u8;
-        if !NET_RNDIS {
-            rxq_put(buf, n);
+        let (_, buf) = net_rx_pa_and_ptr(ni, b, false);
+        if kind != NetKind::Rndis {
+            rxq_put_slot(ni, buf, n);
         } else {
-            // one transfer may carry several RNDIS messages, each saying its own length
             let mut off = 0usize;
             while off + RNDIS_HDR <= n {
-                let g = |k: usize| u32::from_le_bytes(core::ptr::read_unaligned(buf.add(off + k) as *const [u8; 4])) as usize;
+                let g = |k: usize| u32::from_le_bytes(core::ptr::read_unaligned(buf.add(off + k).cast::<[u8; 4]>())) as usize;
                 let (ty, ml, doff, dl) = (g(0), g(4), g(8), g(12));
                 if ml < RNDIS_HDR || off + ml > n {
-                    NET_RXDROP += 1;
+                    NET_SLOTS[ni].rxdrop += 1;
                     break;
                 }
                 if ty == 1 {
-                    // PACKET_MSG: the frame at DataOffset (counted from byte 8), DataLength long
                     if doff >= 36 && 8 + doff + dl <= ml {
-                        rxq_put(buf.add(off + 8 + doff), dl);
+                        rxq_put_slot(ni, buf.add(off + 8 + doff), dl);
                     } else {
-                        NET_RXDROP += 1;
+                        NET_SLOTS[ni].rxdrop += 1;
                     }
                 }
                 off += ml;
             }
         }
     }
-    queue_rx(b);
+    queue_rx_slot(ni, b);
 }
 
-/// One received Ethernet frame into the queue for the network stack (dropped if full); true if taken.
-unsafe fn rxq_put(src: *const u8, n: usize) -> bool {
-    let next = (RXQ_TAIL + 1) % NRXQ;
-    if (14..=FRAME).contains(&n) && next != RXQ_HEAD {
-        core::ptr::copy_nonoverlapping(src, addr_of_mut!(RXQ[RXQ_TAIL]) as *mut u8, n);
-        RXQLEN[RXQ_TAIL] = n;
+/// One received Ethernet frame into USB slot `ni`'s receive queue.
+unsafe fn rxq_put_slot(ni: usize, src: *const u8, n: usize) -> bool {
+    let tail = NET_SLOTS[ni].rxq_tail;
+    let next = (tail + 1) % NRXQ;
+    if (14..=FRAME).contains(&n) && next != NET_SLOTS[ni].rxq_head {
+        core::ptr::copy_nonoverlapping(src, net_rxq_ptr(ni, tail), n);
+        NET_SLOTS[ni].rxq_len[tail] = n;
         core::sync::atomic::fence(Ordering::SeqCst);
-        RXQ_TAIL = next;
-        NET_RXN += 1;
+        NET_SLOTS[ni].rxq_tail = next;
+        NET_SLOTS[ni].rxn += 1;
         true
     } else {
-        NET_RXDROP += 1;
+        NET_SLOTS[ni].rxdrop += 1;
         false
     }
 }
 
-/// True when a USB Ethernet adapter is configured.
+pub const fn net_cap() -> usize {
+    MAX_USB_NET
+}
+
+pub fn net_slot_active(u: usize) -> bool {
+    // SAFETY: bounds-checked scalar read.
+    unsafe { u < MAX_USB_NET && NET_SLOTS[u].active }
+}
+
 pub fn net_present() -> bool {
-    // SAFETY: scalar read.
-    unsafe { NET_SLOT != 0 }
+    net_slot_active(0)
+}
+
+pub fn net_mac_on(u: usize) -> [u8; 6] {
+    // SAFETY: bounds-checked copy.
+    unsafe { if u < MAX_USB_NET { NET_SLOTS[u].mac } else { [0; 6] } }
 }
 
 pub fn net_mac() -> [u8; 6] {
-    // SAFETY: scalar read of boot-time state.
-    unsafe { NET_MAC }
+    net_mac_on(0)
 }
 
-/// True when the adapter speaks CDC-NCM (newer phones' USB tethering, 2.5G dongles).
+pub fn net_ncm_on(u: usize) -> bool {
+    // SAFETY: bounds-checked scalar read.
+    unsafe { u < MAX_USB_NET && NET_SLOTS[u].active && NET_SLOTS[u].kind == NetKind::Ncm }
+}
+
 pub fn net_ncm() -> bool {
-    // SAFETY: scalar read of enumeration-time state.
-    unsafe { (*addr_of!(NET_NCM)).is_some() }
+    net_ncm_on(0)
+}
+
+pub fn net_mbim_on(u: usize) -> bool {
+    // SAFETY: bounds-checked scalar read.
+    unsafe { u < MAX_USB_NET && NET_SLOTS[u].active && NET_SLOTS[u].kind == NetKind::Mbim }
+}
+
+pub fn net_rndis_on(u: usize) -> bool {
+    // SAFETY: bounds-checked scalar read.
+    unsafe { u < MAX_USB_NET && NET_SLOTS[u].active && NET_SLOTS[u].kind == NetKind::Rndis }
+}
+
+pub fn net_rndis() -> bool {
+    net_rndis_on(0)
 }
 
 /// `usbnettest`: the NCM counters (blocks, frames per block, bad blocks), or `usbnettest ncm`: the block
@@ -4879,99 +5176,139 @@ pub fn ncm_command(arg: &str) {
         return;
     }
     // SAFETY: scalar reads of counters the timer interrupt updates; a torn value is only a stale count.
-    let (on, st) = unsafe { ((*addr_of!(NET_NCM)).is_some(), *addr_of!(NCM_STATS)) };
-    if !on {
+    let (on0, st0) = unsafe { (NET_SLOTS[0].active && NET_SLOTS[0].kind == NetKind::Ncm, NET_SLOTS[0].ncm_stats) };
+    if !on0 {
         crate::kprintln!("usbnettest: no CDC-NCM adapter (`usbnettest ncm` runs the block parser's selftest)");
         return;
     }
     crate::kprintln!(
         "usbnettest: NCM {} block(s) in, most frames in one block {}, {} block(s) out, bad blocks {} (last: {}), skipped entries {}, frames with no room {}, receive buffers stopped {}",
-        st.blocks,
-        st.most,
-        st.sent,
-        st.bad,
-        st.last_bad.map_or("none", |b| b.name()),
-        st.skipped,
-        st.dropped,
-        st.stopped
+        st0.blocks,
+        st0.most,
+        st0.sent,
+        st0.bad,
+        st0.last_bad.map_or("none", |b| b.name()),
+        st0.skipped,
+        st0.dropped,
+        st0.stopped
     );
 }
 
-/// True when the adapter speaks RNDIS (a phone's USB tethering) rather than CDC-ECM.
-pub fn net_rndis() -> bool {
-    // SAFETY: scalar read of enumeration-time state.
-    unsafe { NET_RNDIS }
-}
-
-/// Send one Ethernet frame through the adapter (CDC-ECM: the frame as it is, no header;
-/// RNDIS: in a PACKET_MSG, with one pad byte inside it when the message would end exactly on
-/// a packet boundary, so no zero-length packet is needed to end the transfer).
-pub fn net_send(frame: &[u8]) -> bool {
-    // SAFETY: the bulk-OUT ring and transmit buffers are only touched here (driver context);
-    // the timer interrupt only counts their completions.
+/// Send one Ethernet frame through USB net slot `u` (`CDC-ECM`, `RNDIS`, `CDC-NCM`, or `CDC-MBIM` `IPS\0`).
+pub fn net_send_on(u: usize, frame: &[u8]) -> bool {
+    // SAFETY: single-core driver context; bounds checked.
     unsafe {
-        let hdr = if NET_RNDIS { RNDIS_HDR } else { 0 };
-        if NET_SLOT == 0 || hdr + frame.len() + 1 > FRAME || NET_TXN - NET_TXDONE >= NTXB as u64 {
+        if u >= MAX_USB_NET || !NET_SLOTS[u].active {
             return false;
         }
-        if let Some((p, _)) = NET_NCM {
-            let Some(home) = on(DEVS[NET_D].ctl) else { return false };
-            let b = (NET_TXN % NTXB as u64) as usize;
-            let tx = &mut (*addr_of_mut!(NETTX[b])).0;
-            let Some(n) = crate::cdcncm::build(frame, NCM_SEQ, &p, NET_MPSO as usize, tx) else {
+        let kind = NET_SLOTS[u].kind;
+        let rndis = kind == NetKind::Rndis;
+        let hdr = if rndis { RNDIS_HDR } else { 0 };
+        if hdr + frame.len() + 1 > FRAME || NET_SLOTS[u].txn - NET_SLOTS[u].txdone >= NTXB as u64 {
+            return false;
+        }
+        if kind == NetKind::Mbim && frame.len() >= 42 && frame[12] == 0x08 && frame[13] == 0x06 {
+            let mut arp_rep = [0u8; 42];
+            if crate::mbim_proto::synth_arp_reply(frame, NET_SLOTS[u].mbim_our_ip, MBIM_PEER_MAC, &mut arp_rep) {
+                let _ = rxq_put_slot(u, arp_rep.as_ptr(), 42);
+                return true;
+            }
+            return false;
+        }
+        let d = NET_SLOTS[u].d;
+        let slot = NET_SLOTS[u].slot;
+        let dout = NET_SLOTS[u].dout;
+        let mpso = NET_SLOTS[u].mpso as usize;
+        if let Some((p, _)) = NET_SLOTS[u].ncm {
+            let Some(home) = on(DEVS[d].ctl) else { return false };
+            let b = (NET_SLOTS[u].txn % NTXB as u64) as usize;
+            let seq = NET_SLOTS[u].ncm_seq;
+            let (tx_pa, tx) = net_tx_pa_and_slice(u, b);
+            let n_opt = if kind == NetKind::Mbim {
+                crate::mbim_proto::build_ips_ntb(frame, 0, seq, p.out_align, p.out_div, p.out_rem, p.out_max, mpso, tx)
+            } else {
+                crate::cdcncm::build(frame, seq, &p, mpso, tx)
+            };
+            let Some(n) = n_opt else {
                 select(home);
                 return false;
             };
-            NCM_SEQ = NCM_SEQ.wrapping_add(1);
-            NCM_STATS.sent += 1;
-            push(addr_of_mut!(EPOUT.0) as *mut Trb, NXFER, &mut *addr_of_mut!(PEPOUT), tx.as_ptr() as u64, n as u32, T_NORMAL << 10 | 1 << 5);
-            NET_TXN += 1;
-            doorbell(NET_SLOT, NET_DOUT);
+            NET_SLOTS[u].ncm_seq = seq.wrapping_add(1);
+            NET_SLOTS[u].ncm_stats.sent += 1;
+            push(net_epout_ptr(u), NXFER, &mut NET_SLOTS[u].pepout, tx_pa, n as u32, T_NORMAL << 10 | 1 << 5);
+            NET_SLOTS[u].txn += 1;
+            doorbell(slot, dout);
             select(home);
             return true;
         }
-        let Some(home) = on(DEVS[NET_D].ctl) else { return false };
-        let b = (NET_TXN % NTXB as u64) as usize;
-        let tx = addr_of_mut!(NETTX[b]) as *mut u8;
+        let Some(home) = on(DEVS[d].ctl) else { return false };
+        let b = (NET_SLOTS[u].txn % NTXB as u64) as usize;
+        let (tx_pa, tx_slice) = net_tx_pa_and_slice(u, b);
+        let tx = tx_slice.as_mut_ptr();
         let mut n = frame.len();
-        if NET_RNDIS {
+        if rndis {
             n += RNDIS_HDR;
-            if n % NET_MPSO as usize == 0 {
+            if n % mpso == 0 {
                 *tx.add(n) = 0;
                 n += 1;
             }
             core::ptr::write_bytes(tx, 0, RNDIS_HDR);
             for (o, v) in [(0usize, 1u32), (4, n as u32), (8, 36), (12, frame.len() as u32)] {
-                core::ptr::write_unaligned(tx.add(o) as *mut [u8; 4], v.to_le_bytes());
+                core::ptr::write_unaligned(tx.add(o).cast::<[u8; 4]>(), v.to_le_bytes());
             }
         }
         core::ptr::copy_nonoverlapping(frame.as_ptr(), tx.add(hdr), frame.len());
-        push(addr_of_mut!(EPOUT.0) as *mut Trb, NXFER, &mut *addr_of_mut!(PEPOUT), tx as u64, n as u32, T_NORMAL << 10 | 1 << 5);
-        NET_TXN += 1;
-        doorbell(NET_SLOT, NET_DOUT);
+        if !rndis && n % mpso == 0 {
+            *tx.add(n) = 0;
+            n += 1;
+        }
+        push(net_epout_ptr(u), NXFER, &mut NET_SLOTS[u].pepout, tx_pa, n as u32, T_NORMAL << 10 | 1 << 5);
+        NET_SLOTS[u].txn += 1;
+        doorbell(slot, dout);
         select(home);
         true
     }
 }
 
-/// True if a received frame is waiting.
-pub fn net_rx_ready() -> bool {
-    // SAFETY: scalar reads; the queue has one producer (the timer interrupt) and one consumer.
-    unsafe { RXQ_HEAD != RXQ_TAIL }
+pub fn net_send(frame: &[u8]) -> bool {
+    net_send_on(0, frame)
 }
 
-/// Take the next received frame into `dst`.
-pub fn net_recv(dst: &mut [u8]) -> Option<usize> {
-    // SAFETY: as net_rx_ready; the slot at HEAD is complete once TAIL has moved past it.
+/// True if a received frame is waiting on USB net slot `u`.
+pub fn net_rx_ready_on(u: usize) -> bool {
+    // SAFETY: bounds-checked scalar reads.
+    unsafe { u < MAX_USB_NET && NET_SLOTS[u].active && NET_SLOTS[u].rxq_head != NET_SLOTS[u].rxq_tail }
+}
+
+pub fn net_rx_ready() -> bool {
+    net_rx_ready_on(0)
+}
+
+/// Take the next received frame from USB net slot `u` into `dst`.
+pub fn net_recv_on(u: usize, dst: &mut [u8]) -> Option<usize> {
+    // SAFETY: bounds-checked ring consumer.
     unsafe {
-        if RXQ_HEAD == RXQ_TAIL {
+        if u >= MAX_USB_NET || !NET_SLOTS[u].active {
             return None;
         }
-        let n = RXQLEN[RXQ_HEAD].min(dst.len());
-        core::ptr::copy_nonoverlapping(addr_of!(RXQ[RXQ_HEAD]) as *const u8, dst.as_mut_ptr(), n);
-        RXQ_HEAD = (RXQ_HEAD + 1) % NRXQ;
+        let head = NET_SLOTS[u].rxq_head;
+        if head == NET_SLOTS[u].rxq_tail {
+            return None;
+        }
+        let n = NET_SLOTS[u].rxq_len[head].min(dst.len());
+        core::ptr::copy_nonoverlapping(net_rxq_ptr(ni_or_zero(u), head), dst.as_mut_ptr(), n);
+        NET_SLOTS[u].rxq_head = (head + 1) % NRXQ;
         Some(n)
     }
+}
+
+#[inline(always)]
+fn ni_or_zero(u: usize) -> usize {
+    if u < MAX_USB_NET { u } else { 0 }
+}
+
+pub fn net_recv(dst: &mut [u8]) -> Option<usize> {
+    net_recv_on(0, dst)
 }
 
 // --- USB serial cables (FTDI FT232R/FT232H/FT2232/FT4232/FT-X): a console for PCs without COM1 ---
@@ -5323,10 +5660,12 @@ unsafe fn audio_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bo
                 if cls.0 == 1 && cls.2 == 0x20 {
                     uac2 = true;
                 }
-                if (cls.0, cls.1) == (1, 1) && ac_if.is_none() {
+                // the control and streaming rows of AUDIO_BINDS (slice 2: the table decides)
+                let row = crate::hwdb::usb_part(AUDIO_BINDS, cls, vid, pid).and_then(|q| AUDIO_BINDS.iter().position(|r| r.name == q.name));
+                if row == Some(0) && ac_if.is_none() {
                     ac_if = Some(b[i + 2]);
                 }
-                if (cls.0, cls.1) == (1, 2) && b[i + 3] > 0 {
+                if row == Some(1) && b[i + 3] > 0 {
                     cur = Some(AsAlt { iface: b[i + 2], alt: b[i + 3], pcm: false, ch: 0, sub: 0, bits: 0, rate: 0, ep: None, sfc: false });
                 }
             }
@@ -5923,16 +6262,27 @@ pub fn tablet_present() -> bool {
 }
 
 /// The mouse pointer in shared-framebuffer pixels, when there is a mouse (USB mouse or
-/// absolute pointer, or a PS/2 mouse or touchpad that has been used).
+/// absolute pointer, PS/2 mouse/touchpad, active BLE HOGP mouse, or active I2C-HID touchpad).
 pub fn pointer() -> Option<(usize, usize)> {
     // SAFETY: scalar reads (an i32 each; a torn pair only misplaces one redraw).
     unsafe {
-        if MOUSE_SLOT != 0 || TABLET_SLOT != 0 || crate::ps2::mouse_used() {
+        if MOUSE_SLOT != 0
+            || TABLET_SLOT != 0
+            || crate::ps2::mouse_used()
+            || crate::bt::hogp_active()
+            || crate::i2c_hid::active()
+        {
             Some((MX as usize, MY as usize))
         } else {
             None
         }
     }
+}
+
+/// Current pointer coordinates, buttons, and click count (used by `bt stats` for HOGP).
+pub(crate) fn pointer_state() -> (i32, i32, u8, u64) {
+    // SAFETY: scalar reads.
+    unsafe { (MX, MY, MBUTTONS, MCLICKS) }
 }
 
 // --- USB video: webcams (USB Video Class 1.0 to 1.5), slice 1 (13 Nov 2026, uvc.rs, UVC_PLAN.md) ---
@@ -5952,9 +6302,44 @@ struct CamPkt([u8; 4096]);
 const _: () = assert!(CAM_PKT <= core::mem::size_of::<CamPkt>() && core::mem::align_of::<CamPkt>() >= core::mem::size_of::<CamPkt>());
 /// The camera's whole configuration descriptor (cameras' run past the 512 bytes of DBUF): 8 KiB on an 8 KiB line.
 const CAM_CFG: usize = 8192;
+const CAMBUF_PAGES: usize = core::mem::size_of::<[CamPkt; NCAM - 1]>().div_ceil(4096);
 static mut CAM_RING: Ring<NCAM> = Ring([TRB0; NCAM]);
 static mut PCAM: Prod = Prod { idx: 0, cycle: 1 };
-static mut CAMBUF: [CamPkt; NCAM - 1] = [const { CamPkt([0; 4096]) }; NCAM - 1];
+static mut CAMBUF_PA: usize = 0;
+
+unsafe fn cam_buf_alloc() -> bool {
+    if CAMBUF_PA != 0 {
+        return true;
+    }
+    let Some(pa) = crate::frame::alloc_run(CAMBUF_PAGES, 4096) else {
+        return false;
+    };
+    if (pa as u64).checked_add((CAMBUF_PAGES * 4096) as u64).is_none_or(|e| e > (1u64 << 32))
+        || crate::mem::dma_check_of(crate::mem::virt_of(pa as u64), CAMBUF_PAGES * 4096).is_err()
+    {
+        crate::frame::free_run(pa, CAMBUF_PAGES);
+        return false;
+    }
+    CAMBUF_PA = pa;
+    true
+}
+
+unsafe fn cam_buf_free() {
+    if CAMBUF_PA != 0 {
+        core::ptr::write_bytes(crate::mem::virt_of(CAMBUF_PA as u64), 0, CAMBUF_PAGES * 4096);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        crate::frame::free_run(CAMBUF_PA, CAMBUF_PAGES);
+        CAMBUF_PA = 0;
+    }
+}
+
+unsafe fn cam_buf_pa(k: usize) -> u64 {
+    (CAMBUF_PA + k * 4096) as u64
+}
+
+unsafe fn cam_buf_slice(k: usize, n: usize) -> &'static [u8] {
+    core::slice::from_raw_parts(crate::mem::virt_of(cam_buf_pa(k)), n)
+}
 static mut CAMCFG: Room8k<{ room8k(1) }> = Room8k([0; room8k(1)]);
 unsafe fn cam_cfg() -> *mut u8 {
     at8k(addr_of!(CAMCFG) as *const u8, 0)
@@ -6211,6 +6596,11 @@ unsafe fn cam_open(d: usize, cam: &crate::uvc::Cam, s: crate::uvc::Size) -> Resu
         return Err("the camera refused the commit");
     }
     // the isochronous IN endpoint: DCI = 2 x number + 1
+    if !cam_buf_alloc() || !crate::uvc::alloc_buf() {
+        cam_buf_free();
+        crate::uvc::free_buf();
+        return Err("not enough memory for the camera buffers");
+    }
     let dci = 2 * (alt.ep & 0xF) as u32 + 1;
     let interval = if CAM_SPEED >= 3 { (alt.interval as u32).clamp(1, 16) - 1 } else { (alt.interval as u32).clamp(1, 16) + 2 };
     *addr_of_mut!(PCAM) = Prod { idx: 0, cycle: 1 };
@@ -6233,10 +6623,14 @@ unsafe fn cam_open(d: usize, cam: &crate::uvc::Cam, s: crate::uvc::Size) -> Resu
     *ec.add(3) = (tr >> 32) as u32;
     *ec.add(4) = alt.bytes() | alt.bytes() << 16; // average TRB length, max ESIT payload
     if command(inb as u64, T_CONFIGURE_EP << 10 | slot << 24).is_none() {
+        cam_buf_free();
+        crate::uvc::free_buf();
         return Err("the USB controller refused the camera's endpoint");
     }
     if !control(d, 0x01, 11, alt.alt as u16, vs, 0) {
         cam_drop(d, dci);
+        cam_buf_free();
+        crate::uvc::free_buf();
         return Err("the camera refused its alternate setting");
     }
     DEVS[d].dci = dci;
@@ -6260,11 +6654,14 @@ unsafe fn cam_open(d: usize, cam: &crate::uvc::Cam, s: crate::uvc::Size) -> Resu
 /// Packet buffer `k` onto the ring: one Isoch TRB, started as soon as possible (SIA), an event for every packet
 /// (IOC, and ISP for a short one).
 unsafe fn cam_queue(k: usize) {
+    if CAMBUF_PA == 0 {
+        return;
+    }
     push(
         addr_of_mut!(CAM_RING.0) as *mut Trb,
         NCAM,
         &mut *addr_of_mut!(PCAM),
-        addr_of!(CAMBUF[k]) as u64,
+        cam_buf_pa(k),
         CAM_REQ,
         1 << 31 | CAM_TLBPC << 16 | T_ISOCH << 10 | 1 << 5 | 1 << 2,
     );
@@ -6347,7 +6744,7 @@ unsafe fn cam_event(ev: &Trb, cc: u32) {
             } else {
                 let n = ((CAM_REQ - res) as usize).min(CAM_PKT);
                 CAM_ST.1 += 1;
-                crate::uvc::packet(&(&*addr_of!(CAMBUF[k])).0[..n]);
+                crate::uvc::packet(cam_buf_slice(k, n));
             }
         }
         4 | 6 => {
@@ -6407,6 +6804,7 @@ pub fn cam_stop() -> bool {
         }
         (CAM_RUN, CAM_HALT, CAM_STOPPING, CAM_STOP_SAID) = (false, false, false, false);
         crate::uvc::stopped();
+        cam_buf_free();
         true
     }
 }
@@ -6417,20 +6815,34 @@ pub fn cam_stopping() -> bool {
     unsafe { CAM_STOPPING }
 }
 
-// --- Bluetooth over USB, slice 1 (14 Nov 2026, bt.rs, BLUETOOTH_PLAN.md) ---
+// --- Bluetooth over USB, slice 1 + slice 1a (bt.rs, UNIVERSAL_CLASS_DRIVERS_PLAN.md) ---
 // A laptop's Bluetooth is a USB device of class E0/01/01 on an internal port. Its first interface carries HCI:
 // commands go out as class control requests (bmRequestType 0x20, bRequest 0, wIndex 0), events come in on an
-// interrupt-IN endpoint, one packet of at most its wMaxPacketSize at a time (bt.rs puts them together). The bulk
-// endpoints (ACL data) and the isochronous interface (voice) are not used in slice 1. Nothing is sent at boot.
+// interrupt-IN endpoint (0x81), and ACL data rides the bulk IN/OUT endpoints (0x82 / 0x02). Nothing is sent at boot.
 
+const BT_ACL_NTX: usize = 8;
 static mut BT_SLOT: u32 = 0;
 static mut BT_D: usize = usize::MAX;
 static mut BT_ID: (u16, u16) = (0, 0);
 static mut BT_DCI: u32 = 0;
 static mut BT_MPS: u32 = 16;
 static mut BT_ERR: u64 = 0;
+static mut BT_ACL_IN_DCI: u32 = 0;
+static mut BT_ACL_OUT_DCI: u32 = 0;
+static mut BT_ACL_OUT_MPS: u32 = 64;
+static mut BT_ACL_RX_ERR: u64 = 0;
+static mut BT_ACL_TX_ERR: u64 = 0;
+static mut BT_ACL_TXN: u64 = 0;
+static BT_ACL_TXDONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static mut BT_ACL_IN_RING: Ring<NXFER> = Ring([TRB0; NXFER]);
+static mut BT_ACL_OUT_RING: Ring<NXFER> = Ring([TRB0; NXFER]);
+static mut PBT_ACLIN: Prod = Prod { idx: 0, cycle: 1 };
+static mut PBT_ACLOUT: Prod = Prod { idx: 0, cycle: 1 };
+static mut BT_ACL_RXBUF: Frame = Frame([0; FRAME]);
+static mut BT_ACL_TXBUF: [Frame; BT_ACL_NTX] = [const { Frame([0; FRAME]) }; BT_ACL_NTX];
 
-/// A Bluetooth controller: interface 0 of class E0/01/01 (alternate setting 0) with an interrupt-IN endpoint.
+/// A Bluetooth controller: interface 0 of class E0/01/01 (alternate setting 0) with an interrupt-IN endpoint
+/// and (when present) bulk IN/OUT ACL endpoints.
 unsafe fn bt_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bool {
     let slot = DEVS[d].slot;
     if !control(d, 0x80, 6, 0x0200, 0, 9) {
@@ -6441,7 +6853,7 @@ unsafe fn bt_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bool 
     if !control(d, 0x80, 6, 0x0200, 0, total as u16) {
         return false;
     }
-    let (mut i, mut in_hci, mut ep) = (0usize, false, None);
+    let (mut i, mut in_hci, mut ep, mut bin, mut bout) = (0usize, false, None, None, None);
     while i + 2 <= total {
         let len = DBUF.0[i] as usize;
         if len < 2 || i + len > total {
@@ -6452,16 +6864,24 @@ unsafe fn bt_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bool 
                 let class = (DBUF.0[i + 5], DBUF.0[i + 6], DBUF.0[i + 7]);
                 in_hci = crate::hwdb::usb_part(BT_BINDS, class, vid, pid).is_some() && DBUF.0[i + 3] == 0 && ep.is_none();
             }
-            5 if in_hci && len >= 7 && DBUF.0[i + 3] & 3 == 3 && DBUF.0[i + 2] & 0x80 != 0 => {
+            5 if in_hci && len >= 7 => {
+                let addr = DBUF.0[i + 2];
+                let attr = DBUF.0[i + 3] & 3;
                 let mps = u16::from_le_bytes([DBUF.0[i + 4], DBUF.0[i + 5]]) as u32 & 0x7FF;
-                ep = ep.or(Some((DBUF.0[i + 2] & 0xF, mps, DBUF.0[i + 6])));
+                if attr == 3 && addr & 0x80 != 0 {
+                    ep = ep.or(Some((addr & 0xF, mps, DBUF.0[i + 6])));
+                } else if attr == 2 && addr & 0x80 != 0 {
+                    bin = bin.or(Some((addr & 0xF, mps)));
+                } else if attr == 2 && addr & 0x80 == 0 {
+                    bout = bout.or(Some((addr & 0xF, mps)));
+                }
             }
             _ => {}
         }
         i += len;
     }
     let Some((epn, mps, binterval)) = ep else { return false };
-    if mps == 0 {
+    if epn < 1 || mps == 0 {
         return false;
     }
     if !control(d, 0x00, 9, cval as u16, 0, 0) {
@@ -6473,64 +6893,145 @@ unsafe fn bt_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bool 
     } else {
         ((binterval as u32).max(1) * 8).ilog2().clamp(3, 10)
     };
-    let inb = addr_of_mut!(INCTX.0) as *mut u8;
+    let acl_eps = match (bin, bout) {
+        (Some((bi, mpsi)), Some((bo, mpso))) if mpsi > 0 && mpso > 0 && bi >= 1 && bo >= 1 && bi != epn => {
+            Some((2 * bi as u32 + 1, mpsi, 2 * bo as u32, mpso))
+        }
+        _ => None,
+    };
+    *addr_of_mut!(PEPIN[d]) = Prod { idx: 0, cycle: 1 };
+    core::ptr::write_bytes((*addr_of_mut!(EPIN[d])).0.as_mut_ptr(), 0, NXFER);
+    *addr_of_mut!(PBT_ACLIN) = Prod { idx: 0, cycle: 1 };
+    *addr_of_mut!(PBT_ACLOUT) = Prod { idx: 0, cycle: 1 };
+    core::ptr::write_bytes((*addr_of_mut!(BT_ACL_IN_RING)).0.as_mut_ptr(), 0, NXFER);
+    core::ptr::write_bytes((*addr_of_mut!(BT_ACL_OUT_RING)).0.as_mut_ptr(), 0, NXFER);
+    let inb = addr_of_mut!(INCTX.0).cast::<u8>();
     core::ptr::write_bytes(inb, 0, 4096);
-    *ctx(inb, 0).add(1) = 1 | 1 << dci;
+    let mut mask = 1 | 1 << dci;
+    let mut max_dci = dci;
+    if let Some((din, _, dout, _)) = acl_eps {
+        mask |= (1 << din) | (1 << dout);
+        max_dci = max_dci.max(din).max(dout);
+    }
+    *ctx(inb, 0).add(1) = mask;
     let sl = ctx(inb, 1);
-    *sl = speed << 20 | dci << 27 | PATH.0;
+    *sl = speed << 20 | max_dci << 27 | PATH.0;
     *sl.add(1) = port << 16;
     *sl.add(2) = PATH.1 | PATH.2 << 8;
     let ec = ctx(inb, 1 + dci as usize);
     *ec = interval << 16;
     *ec.add(1) = 3 << 1 | 7 << 3 | mps << 16; // CErr 3, interrupt IN
-    let tr = addr_of!(EPIN[d]) as u64;
+    let tr = crate::mem::dma_of_val(addr_of!(EPIN[d]));
     *ec.add(2) = tr as u32 | 1;
     *ec.add(3) = (tr >> 32) as u32;
     *ec.add(4) = mps | mps << 16; // average TRB length, max ESIT payload
-    if command(inb as u64, T_CONFIGURE_EP << 10 | slot << 24).is_none() {
+    if let Some((din, mpsi, dout, mpso)) = acl_eps {
+        let tr_in = crate::mem::dma_of_val(addr_of!(BT_ACL_IN_RING));
+        let eci = ctx(inb, 1 + din as usize);
+        *eci.add(1) = 3 << 1 | 6 << 3 | mpsi << 16; // CErr 3, bulk IN
+        *eci.add(2) = tr_in as u32 | 1;
+        *eci.add(3) = (tr_in >> 32) as u32;
+        *eci.add(4) = 512;
+        let tr_out = crate::mem::dma_of_val(addr_of!(BT_ACL_OUT_RING));
+        let eco = ctx(inb, 1 + dout as usize);
+        *eco.add(1) = 3 << 1 | 2 << 3 | mpso << 16; // CErr 3, bulk OUT
+        *eco.add(2) = tr_out as u32 | 1;
+        *eco.add(3) = (tr_out >> 32) as u32;
+        *eco.add(4) = 512;
+    }
+    if command(crate::mem::dma_of_val(addr_of!(INCTX)), T_CONFIGURE_EP << 10 | slot << 24).is_none() {
         return false;
     }
     DEVS[d].dci = dci;
     DEVS[d].kind = KIND_BT;
     NDEVS = NDEVS.max(d + 1);
     (BT_D, BT_ID, BT_DCI, BT_MPS, BT_ERR) = (d, (vid, pid), dci, mps.clamp(8, 512), 0);
+    BT_ACL_TXN = 0;
+    BT_ACL_TXDONE.store(0, Ordering::Release);
+    (BT_ACL_RX_ERR, BT_ACL_TX_ERR) = (0, 0);
+    if let Some((din, _, dout, mpso)) = acl_eps {
+        BT_ACL_IN_DCI = din;
+        BT_ACL_OUT_DCI = dout;
+        BT_ACL_OUT_MPS = mpso.clamp(8, 512);
+    } else {
+        BT_ACL_IN_DCI = 0;
+        BT_ACL_OUT_DCI = 0;
+    }
     BT_SLOT = slot;
     bt_queue(d);
+    if BT_ACL_IN_DCI != 0 {
+        bt_acl_rx_queue(d);
+    }
     crate::kprintln!(
         "[xhci] port {}: Bluetooth controller {:04x}:{:04x} ({} speed), slot {}, events on endpoint {}; nothing is sent until `bt`",
         port, vid, pid, speed_name(speed), slot, epn
     );
+    if let (Some((bi, _)), Some((bo, _))) = (bin, bout) {
+        if BT_ACL_IN_DCI != 0 {
+            crate::kprintln!("[xhci] bt: ACL bulk IN {} / OUT {} ready", bi, bo);
+        }
+    }
     true
 }
 
 /// One event packet asked for on the interrupt-IN ring.
 unsafe fn bt_queue(d: usize) {
     push(
-        addr_of_mut!(EPIN[d].0) as *mut Trb,
+        (*addr_of_mut!(EPIN[d])).0.as_mut_ptr(),
         NXFER,
         &mut (*addr_of_mut!(PEPIN))[d],
-        addr_of!(REPORT[d]) as u64,
+        crate::mem::dma_of_val(addr_of!(REPORT[d])),
         BT_MPS,
         T_NORMAL << 10 | 1 << 5 | 1 << 2, // IOC, ISP
     );
     doorbell(DEVS[d].slot, BT_DCI);
 }
 
-/// An event packet (timer interrupt, or a wait in the shell): to bt.rs, then the next one asked for.
+/// One ACL packet asked for on the bulk-IN ring.
+unsafe fn bt_acl_rx_queue(d: usize) {
+    push(
+        (*addr_of_mut!(BT_ACL_IN_RING)).0.as_mut_ptr(),
+        NXFER,
+        &mut *addr_of_mut!(PBT_ACLIN),
+        crate::mem::dma_of_val(addr_of!(BT_ACL_RXBUF)),
+        FRAME as u32,
+        T_NORMAL << 10 | 1 << 5 | 1 << 2, // IOC, ISP
+    );
+    doorbell(DEVS[d].slot, BT_ACL_IN_DCI);
+}
+
+/// An event or ACL transfer completion (timer interrupt, or a wait in the shell).
 unsafe fn bt_event(d: usize, ev: &Trb, cc: u32) {
-    if (ev.control >> 16) & 0x1F != BT_DCI {
-        return;
-    }
-    if cc == CC_SUCCESS || cc == CC_SHORT {
-        let got = (BT_MPS as usize).saturating_sub((ev.status & 0xFF_FFFF) as usize).min(512);
-        crate::bt::packet(&(&*addr_of!(REPORT[d])).0[..got]);
-    } else {
-        BT_ERR += 1;
-        if BT_ERR > 16 {
-            return; // a halted endpoint: no more asking (unplugging resets it)
+    let ep = (ev.control >> 16) & 0x1F;
+    if ep == BT_DCI {
+        if cc == CC_SUCCESS || cc == CC_SHORT {
+            let got = (BT_MPS as usize).saturating_sub((ev.status & 0xFF_FFFF) as usize).min(512);
+            crate::bt::packet(&(&*addr_of!(REPORT[d])).0[..got]);
+        } else {
+            BT_ERR += 1;
+            if BT_ERR > 16 {
+                return; // a halted endpoint: no more asking (unplugging resets it)
+            }
+        }
+        bt_queue(d);
+    } else if ep == BT_ACL_IN_DCI && BT_ACL_IN_DCI != 0 {
+        if cc == CC_SUCCESS || cc == CC_SHORT {
+            BT_ACL_RX_ERR = 0;
+            let got = FRAME.saturating_sub((ev.status & 0xFF_FFFF) as usize).min(FRAME);
+            crate::bt::acl_packet(&(&*addr_of!(BT_ACL_RXBUF)).0[..got]);
+        } else {
+            BT_ACL_RX_ERR += 1;
+            if BT_ACL_RX_ERR > 16 {
+                return;
+            }
+        }
+        bt_acl_rx_queue(d);
+    } else if ep == BT_ACL_OUT_DCI && BT_ACL_OUT_DCI != 0 {
+        BT_ACL_TXDONE.fetch_add(1, Ordering::Release);
+        if cc != CC_SUCCESS && cc != CC_SHORT {
+            BT_ACL_TX_ERR += 1;
         }
     }
-    bt_queue(d);
 }
 
 /// True while a Bluetooth controller is plugged in.
@@ -6539,10 +7040,82 @@ pub fn bt_present() -> bool {
     unsafe { BT_SLOT != 0 }
 }
 
+/// True while BT bulk ACL IN/OUT endpoints are configured.
+pub fn bt_acl_ready() -> bool {
+    // SAFETY: scalar reads.
+    unsafe { BT_SLOT != 0 && BT_ACL_IN_DCI != 0 && BT_ACL_OUT_DCI != 0 }
+}
+
 /// The controller's USB vendor and product id.
 pub fn bt_id() -> (u16, u16) {
     // SAFETY: scalar read.
     unsafe { BT_ID }
+}
+
+/// True while BT Bulk OUT is active and has room for another ACL transfer (including a possible ZLP TRB).
+pub fn bt_acl_can_send() -> bool {
+    // SAFETY: BT_ACL_TXDONE is atomic; scalar guards match bt_acl_send().
+    unsafe {
+        if BT_SLOT == 0 || BT_D >= NDEV || BT_ACL_OUT_DCI == 0 || BT_ACL_TX_ERR > 16 {
+            return false;
+        }
+        let done = BT_ACL_TXDONE.load(Ordering::Acquire);
+        let in_flight = BT_ACL_TXN.wrapping_sub(done);
+        BT_ACL_NTX as u64 - in_flight.min(BT_ACL_NTX as u64) >= 2
+    }
+}
+
+/// Send one HCI ACL Data Packet (`[handle_flags(2), len(2), payload..]`) over Bulk OUT.
+pub fn bt_acl_send(pkt: &[u8]) -> bool {
+    if pkt.is_empty() || pkt.len() > FRAME {
+        return false;
+    }
+    // SAFETY: mainline/shell context; BUSY keeps the timer poll off the rings while updating CUR/doorbell.
+    unsafe {
+        if BT_SLOT == 0 || BT_D >= NDEV || BT_ACL_OUT_DCI == 0 || BT_ACL_TX_ERR > 16 {
+            return false;
+        }
+        let done = BT_ACL_TXDONE.load(Ordering::Acquire);
+        let in_flight = BT_ACL_TXN.wrapping_sub(done);
+        let need_zlp = (pkt.len() % (BT_ACL_OUT_MPS as usize).max(1)) == 0;
+        let need_slots = if need_zlp { 2u64 } else { 1u64 };
+        if in_flight >= BT_ACL_NTX as u64 || (BT_ACL_NTX as u64 - in_flight) < need_slots {
+            return false;
+        }
+        let d = BT_D;
+        let Some(home) = on(DEVS[d].ctl) else { return false };
+        let was = BUSY;
+        BUSY = true;
+        let slot = (BT_ACL_TXN % BT_ACL_NTX as u64) as usize;
+        let tx = &mut (*addr_of_mut!(BT_ACL_TXBUF[slot])).0;
+        tx[..pkt.len()].copy_from_slice(pkt);
+        let pa = crate::mem::dma_of(tx.as_ptr(), pkt.len());
+        let first = push_held(
+            (*addr_of_mut!(BT_ACL_OUT_RING)).0.as_mut_ptr(),
+            NXFER,
+            &mut *addr_of_mut!(PBT_ACLOUT),
+            pa,
+            pkt.len() as u32,
+            T_NORMAL << 10 | if need_zlp { 0 } else { 1 << 5 }, // IOC on last TRB of transfer
+            need_zlp,
+        );
+        if need_zlp {
+            push(
+                (*addr_of_mut!(BT_ACL_OUT_RING)).0.as_mut_ptr(),
+                NXFER,
+                &mut *addr_of_mut!(PBT_ACLOUT),
+                pa,
+                0,
+                T_NORMAL << 10 | 1 << 5, // ZLP + IOC
+            );
+            release(first);
+        }
+        BT_ACL_TXN += 1;
+        doorbell(BT_SLOT, BT_ACL_OUT_DCI);
+        BUSY = was;
+        select(home);
+        true
+    }
 }
 
 /// One HCI command packet (opcode, length, parameters) to the controller: a class request on endpoint 0.

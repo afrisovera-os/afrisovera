@@ -492,7 +492,7 @@ impl FreeList {
         }
         // The write that makes the block its own bookkeeping. Everything after this is
         // ordinary list surgery; this line is the one that needs the block to be free.
-        let node = start as *mut Node;
+        let node = start as *mut Node; // c2: a heap address (virtual)
         (*node).next = cur;
         (*node).len = len;
         if prev.is_null() {
@@ -811,7 +811,7 @@ unsafe fn donate(pa: usize) -> bool {
     let len = crate::frame::FRAME_SIZE;
     match with_list(|l| {
         let before = l.lost();
-        l.give_back(pa, len);
+        l.give_back(crate::frame::to_heap(pa), len); // the frame's kernel address (C2 step 1a)
         l.lost() - before
     }) {
         Some(charged) => {
@@ -1059,12 +1059,12 @@ unsafe impl GlobalAlloc for KernelAlloc {
         if layout.size() != 0 {
             if let Some((at, charged)) = list_take(layout.size(), layout.align()) {
                 charge(layout.size() + charged);
-                return at as *mut u8;
+                return at as *mut u8; // c2: a heap address (virtual)
             }
         }
         // ...and the bump behind it, unchanged: for an arena nothing has freed yet this is
         // still every allocation, and for one the list cannot fit it is still the answer.
-        let base = addr_of_mut!(HEAP) as usize;
+        let base = addr_of_mut!(HEAP) as usize; // c2: a heap address (virtual)
         loop {
             let cur = BUMP.load(Ordering::Relaxed);
             let g = match place(base, cur, HEAP_SIZE, layout.size(), layout.align()) {
@@ -1086,7 +1086,7 @@ unsafe impl GlobalAlloc for KernelAlloc {
                             Ok(()) => match list_take(layout.size(), layout.align()) {
                                 Some((at, charged)) => {
                                     charge(layout.size() + charged);
-                                    return at as *mut u8;
+                                    return at as *mut u8; // c2: a heap address (virtual)
                                 }
                                 None => why,
                             },
@@ -1125,7 +1125,7 @@ unsafe impl GlobalAlloc for KernelAlloc {
                 // sees and no free will ever return.
                 PADDING.fetch_add(g.padding, Ordering::Relaxed);
                 charge(g.new_used - cur);
-                return g.start as *mut u8;
+                return g.start as *mut u8; // c2: a heap address (virtual)
             }
         }
     }
@@ -1191,7 +1191,7 @@ pub fn grows() -> usize {
 /// First address of the arena. Inside the kernel image (`.bss`), and therefore below
 /// `frame::base()` — see [`describe`], which checks that rather than asserting it.
 pub fn base() -> usize {
-    addr_of_mut!(HEAP) as usize
+    addr_of_mut!(HEAP) as usize // c2: a heap address (virtual)
 }
 
 /// First address past the arena.
@@ -1575,11 +1575,19 @@ pub fn describe() {
     // are placed by different mechanisms (the linker and `main.rs`) and nothing else
     // would notice if they ever overlapped.
     let fbase = crate::frame::base();
+    let fend = crate::frame::end();
     if end() <= fbase {
         crate::kprintln!(
             "  below frames   arena top {:#010x} < managed base {:#010x} — no frame overlaps it",
             end(),
             fbase
+        );
+    } else if base() >= fend {
+        crate::kprintln!(
+            "  disjoint       arena {:#010x}..{:#010x} above managed end {:#010x} — no frame overlaps it",
+            base(),
+            end(),
+            fend
         );
     } else {
         crate::kprintln!(
@@ -1677,7 +1685,7 @@ pub fn grow_demo(kib: usize) {
             v.push((i & 0xff) as u8);
             i += 1;
         }
-        let at = v.as_ptr() as usize;
+        let at = v.as_ptr() as usize; // c2: a heap address (virtual)
         let ok = v[0] == 0 && v[want - 1] == ((want - 1) & 0xff) as u8;
         crate::kprintln!(
             "[heap grow] served {} B at {:#010x} — {} (read back {} of {} B)",
@@ -2003,7 +2011,7 @@ pub fn selftest() {
 
     // ...and the live arena, which the synthetic cases say nothing about.
     case_ok(&mut pass, &mut total,
-        end() <= crate::frame::base() && base() % 16 == 0,
+        (crate::frame::end() <= base() || crate::frame::base() >= end()) && base() % 16 == 0,
         "the REAL arena is 16-byte aligned and lies below the first managed frame");
     // The live ceiling in threads. It must be consistent with the bytes reported beside
     // it (it can be smaller — padding — but never larger), and it must be reachable:
@@ -2284,13 +2292,13 @@ pub fn selftest() {
     let fl_lost: usize;
     let fl_cycles: u32;
     unsafe {
-        let ta = addr_of_mut!(TEST_ARENA) as usize + TEST_ARENA_SKEW;
+        let ta = addr_of_mut!(TEST_ARENA) as usize + TEST_ARENA_SKEW; // c2: a heap address (virtual)
         let mut list = FreeList::new();
         list.insert(ta, TA_SIZE);
         // The claim that distinguishes this from the sim: there is no side table. The
         // list's two words are readable at the front of the free block itself.
-        let node_next = *(ta as *const usize);
-        let node_len = *((ta + core::mem::size_of::<usize>()) as *const usize);
+        let node_next = *(ta as *const usize); // c2: a heap address (virtual)
+        let node_len = *((ta + core::mem::size_of::<usize>()) as *const usize); // c2: a heap address (virtual)
         case_ok(&mut pass, &mut total,
             list.nodes() == 1 && list.free_bytes() == TA_SIZE && list.largest() == TA_SIZE
                 && node_next == 0 && node_len == TA_SIZE,
@@ -2309,7 +2317,7 @@ pub fn selftest() {
         while i < 1000 {
             match list.take(512, 16) {
                 Some(p) => {
-                    core::ptr::write_bytes(p as *mut u8, (i & 0xff) as u8, 512);
+                    core::ptr::write_bytes(p as *mut u8, (i & 0xff) as u8, 512); // c2: a heap address (virtual)
                     ok &= p >= ta && p + 512 <= ta + TA_SIZE && p % 16 == 0;
                     list.give_back(p, 512);
                     cycles += 1;
@@ -2333,7 +2341,7 @@ pub fn selftest() {
         let mut k = 0usize;
         while k < 8 {
             held[k] = list.take(512, 16).unwrap();
-            core::ptr::write_bytes(held[k] as *mut u8, (0xA0 + k) as u8, 512);
+            core::ptr::write_bytes(held[k] as *mut u8, (0xA0 + k) as u8, 512); // c2: a heap address (virtual)
             k += 1;
         }
         let mut distinct = true;
@@ -2341,7 +2349,7 @@ pub fn selftest() {
         while k < 8 {
             let mut b = 0usize;
             while b < 512 {
-                distinct &= *((held[k] + b) as *const u8) == (0xA0 + k) as u8;
+                distinct &= *((held[k] + b) as *const u8) == (0xA0 + k) as u8; // c2: a heap address (virtual)
                 b += 1;
             }
             k += 1;
@@ -2370,7 +2378,7 @@ pub fn selftest() {
         while k < 6 {
             mixed[k] = list.take(sizes[k], aligns[k]).unwrap();
             ok &= mixed[k] % aligns[k] == 0;
-            core::ptr::write_bytes(mixed[k] as *mut u8, (0x30 + k) as u8, sizes[k]);
+            core::ptr::write_bytes(mixed[k] as *mut u8, (0x30 + k) as u8, sizes[k]); // c2: a heap address (virtual)
             k += 1;
         }
         case_ok(&mut pass, &mut total,
@@ -2475,7 +2483,10 @@ pub fn selftest() {
         let u1 = used();
         ALLOCATOR.dealloc(p, l);
         let u2 = used();
-        live_ok = !p.is_null() && p as usize >= base() && p as usize + 640 <= end()
+        let pa = p as usize;
+        let in_arena = (pa >= base() && pa + 640 <= end())
+            || (grown() > 0 && pa >= crate::frame::base() && pa + 640 <= crate::frame::end());
+        live_ok = !p.is_null() && in_arena
             && u1 >= u0 + 640 && u2 < u1;
 
         // ...and it keeps working. 200 cycles through the kernel's own arena, each writing
@@ -2581,7 +2592,7 @@ pub fn selftest() {
         while v.len() < BIG {
             v.push((v.len() & 0xff) as u8);
         }
-        big_at = v.as_ptr() as usize;
+        big_at = v.as_ptr() as usize; // c2: a heap address (virtual)
         grow_ok = v[0] == 0x5a
             && v[BIG - 1] == ((BIG - 1) & 0xff) as u8
             && BIG > size()                    // no 1 MiB arena serves this, in any state

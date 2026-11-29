@@ -71,26 +71,36 @@ def static_size(path):
     """Bytes of RAM the kernel image itself takes once loaded: code, read-only data, data, zeroed data.
     ELF (ARM kernel): allocated sections. PE (PC .efi): each section's virtual size."""
     out = {"text": 0, "rodata": 0, "data": 0, "bss": 0}
+    headroom = None
     with open(path, "rb") as f:
         b = f.read()
     if b[:4] == b"\x7fELF":
         shoff, = struct.unpack_from("<Q", b, 0x28)
         shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3A)
         hdrs = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
-        stroff = hdrs[shstrndx][4]
-        for (name, typ, flags, _a, _o, size, *_r) in hdrs:
+        loaded_end, bss_at = 0, None
+        for (name, typ, flags, addr, _o, size, *_r) in hdrs:
             if not flags & 0x2:            # SHF_ALLOC: not loaded, not counted
                 continue
-            nm = b[stroff + name:b.index(b"\0", stroff + name)].decode()
             if typ == 8:                   # SHT_NOBITS
                 out["bss"] += size
-            elif flags & 0x4:              # SHF_EXECINSTR
+                bss_at = addr if bss_at is None else min(bss_at, addr)
+            else:
+                loaded_end = max(loaded_end, addr + size)
+        # ARM: .bss starts on a 2 MiB boundary (linker.ld, the 2 MiB-aligned statics first). The gap from the end of
+        # the loaded sections to it is the room .data (and .text, .rodata) may still grow before ALL of .bss steps up
+        # 2 MiB at once (the architect, 22 Nov 2026: plan the step, do not discover it). Graded with a floor.
+        if bss_at is not None and loaded_end and bss_at >= loaded_end:
+            headroom = bss_at - loaded_end
+        for (name, typ, flags, _a, _o, size, *_r) in hdrs:
+            if not flags & 0x2 or typ == 8:   # not loaded, or zeroed (counted above)
+                continue
+            if flags & 0x4:                # SHF_EXECINSTR
                 out["text"] += size
             elif flags & 0x1:              # SHF_WRITE
                 out["data"] += size
             else:
                 out["rodata"] += size
-            _ = nm
     elif b[:2] == b"MZ":
         pe, = struct.unpack_from("<I", b, 0x3C)
         nsec, = struct.unpack_from("<H", b, pe + 6)
@@ -110,7 +120,10 @@ def static_size(path):
             else:
                 out["rodata"] += vsize
     out["total"] = sum(out.values())
-    return {"image." + k: v // 1024 for k, v in out.items()}   # KiB
+    res = {"image." + k: v // 1024 for k, v in out.items()}   # KiB
+    if headroom is not None:
+        res["image.bss_headroom_bytes"] = headroom   # bytes, higher is better (budgets: a floor)
+    return res
 
 
 # ---------------------------------------------------------------------- parse --
@@ -240,10 +253,40 @@ def json_ret(line):
         return json.loads(line).get("return", line)
     except ValueError:
         return line
+def port_free(port):
+    """True if nothing accepts connections on 127.0.0.1:port. A connect test, not a bind test: it asks exactly "is a
+    server (an old guest) there", with no false alarm from TIME_WAIT and the same answer on Linux and Windows."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return False
+    except OSError:
+        return True
+
+
+def stop_qemu(q):
+    """Stop the guest. TERM first: run-all-tests' qemu shim runs the real QEMU as its CHILD and forwards only
+    TERM/INT/HUP to it, so a SIGKILL killed the shim and left the guest running, holding its serial port, and the next
+    run on that port attached to the old guest's console and "did not reach the shell" (22 Nov 2026: every ARM perf
+    run as a second pass in one cloud job). KILL only if TERM did not end it."""
+    q.terminate()
+    try:
+        q.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        q.kill()
+        q.wait()
+
+
 def run(arch, kernel, out_dir, ovmf=None, label=None):
     label = label or arch
     os.makedirs(out_dir, exist_ok=True)
     sport, qport = PORTS.get(label, PORTS[arch])   # each run its own ports: a dying QEMU cannot block the next
+    # a port still held (a guest an earlier run left behind) would make this run attach to THAT guest's console:
+    # refuse by name instead of measuring someone else's kernel
+    busy = [p for p in (sport, qport) if not port_free(p)]
+    if busy:
+        print("PERF HARNESS: port(s) %s on 127.0.0.1 are already in use (a QEMU left by an earlier run?); "
+              "refusing rather than attaching to another guest" % ", ".join(map(str, busy)))
+        return None
     tmp = tempfile.mkdtemp(prefix="perf-%s-" % label)
     portfile = os.path.join(tmp, "peer.port")
     peerlog = open(os.path.join(out_dir, "perf-%s-peer.log" % label), "w")
@@ -355,8 +398,7 @@ def run(arch, kernel, out_dir, ovmf=None, label=None):
                     return None
         ser.close()
     finally:
-        q.kill()
-        q.wait()
+        stop_qemu(q)
         peer.kill()
         peer.wait()
         peerlog.close()
@@ -529,7 +571,32 @@ def selftest():
     check(rr.get("compat.null_call_ns") == 120 and rr.get("compat.ipc_call_ns") == 900
           and "compat.fwd_call_ns" not in rr and "compat.bridge_ns" not in rr, "daraja bench, bridge refused: null and IPC")
     check(parse("no prompt at all") == {}, "nothing printed, nothing invented")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    held = srv.getsockname()[1]
+    check(not port_free(held), "a port an old guest still listens on is seen as busy (the run refuses it)")
+    srv.close()
+    check(port_free(held), "the same port, closed, is free again")
     d = tempfile.mkdtemp()
+    # a tiny ELF64: .text (loaded, 0x1000..0x1100), .data (loaded, 0x1100..0x1180), .bss (NOBITS at 0x200000): the
+    # headroom is the gap from the end of the loaded sections to .bss, 0x200000 - 0x1180
+    def elf(secs):
+        shnum = len(secs) + 1
+        eh = bytearray(64)
+        eh[0:4] = b"\x7fELF"
+        struct.pack_into("<Q", eh, 0x28, 64)                       # e_shoff
+        struct.pack_into("<HHH", eh, 0x3A, 64, shnum, 0)           # e_shentsize, e_shnum, e_shstrndx
+        body = bytes(64)                                           # the null section header
+        for typ, flags, addr, size in secs:
+            body += struct.pack("<IIQQQQIIQQ", 0, typ, flags, addr, 0, size, 0, 0, 0, 0)
+        return bytes(eh) + body
+    ef = os.path.join(d, "k.elf")
+    open(ef, "wb").write(elf([(1, 0x6, 0x1000, 0x100), (1, 0x3, 0x1100, 0x80), (8, 0x3, 0x200000, 0x400000)]))
+    st = static_size(ef)
+    check(st.get("image.bss_headroom_bytes") == 0x200000 - 0x1180, "ELF: .bss headroom = gap from the loaded end to .bss")
+    check(st.get("image.total") == (0x100 + 0x80 + 0x400000) // 1024 and st.get("image.bss") == 0x400000 // 1024,
+          "headroom stays out of image.total (the four sections only)")
     w = lambda n, s: open(os.path.join(d, n), "w").write(s) and os.path.join(d, n)
     res = w("r.tsv", "arm\tboot.kernel_ms\t1500\narm\tmem.idle_total_kib\t4000\n")
     bud = w("b.tsv", "*\tboot.kernel_ms\t2000\t20\tyes\n*\tmem.idle_total_kib\t65536\t10\tyes\n")

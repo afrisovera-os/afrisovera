@@ -1,69 +1,29 @@
-//! `backlight` (PC track step 3, 14 Nov 2026): how bright the laptop's own screen is, as the Intel
-//! graphics chip's backlight PWM has it. READ ONLY.
+//! `backlight` (PC track step 3, 14 Nov 2026; Stage G1 bounded write, 26 Nov 2026): how bright the
+//! laptop's own screen is, as the Intel graphics chip's PWM has it.
 //!
-//! The owner's HP (field report 14 Nov 2026: Skylake-U, Sunrise Point chipset, Intel HD 520) has no
-//! brightness control in AfriSovera. Before anything sets the brightness we read what the firmware
-//! left: on Intel laptops since 2013 the panel's backlight is a PWM on the chipset's display side,
-//! three dwords in the graphics chip's register BAR (BAR0) at 0xC8250. What they hold depends on the
-//! chipset generation (Intel's graphics Programmer's Reference Manuals: BLC_PWM_PCH_CTL1 and CTL2 at 0xC8250 and
-//! 0xC8254 up to Union Point; from Cannon Point on, the period and the duty in two registers at 0xC8254 and
-//! 0xC8258), told from the ISA bridge's device id at 00:1f.0 (id & 0xFF80, the chipset datasheets' id ranges):
-//! - Lynx Point to Union Point (2013-2017): CTL2 holds the period (bits 31:16) and the duty (15:0).
-//! - Cannon Point and later (2018 on): CTL2 is the period, the next dword the duty, 32 bits each.
-//! In both, CTL1 bit 31 says the PWM is on and bit 29 that it is inverted (duty counts darkness).
-//! A chipset not in the list gets its three dwords shown raw, not guessed at.
-//!
-//! Nothing is written: no register, no PCI command bit. If the firmware left the chip's memory
-//! decoding off, the registers are not read at all. Panels whose brightness is set over the
-//! DisplayPort AUX channel, or by the firmware (ACPI _BCM), show the PWM off; that is said, not hidden.
+//! Written strictly from Intel Open Source HD Graphics Programmer's Reference Manuals (Skylake Gen9
+//! PRM Vol 2c `BLC_PWM_PCH_CTL1`/`CTL2`, plus Lynx Point through Tiger Point PCH datasheets).
+//! - `backlight`: read-only report of the firmware's PWM configuration.
+//! - `backlight set <10..100>`: bounded duty update when `CTL1 bit 31 == 1` (firmware PWM active),
+//!   valid `period > 0` and `duty <= period`, handling inverted polarity (`CTL1 bit 29 == 1`) and
+//!   refusing `< 10%` so software can never black out the panel.
+//! - `backlight selftest`: pure decoding checks without touching hardware.
 
-use crate::mmu;
-use crate::pci;
-use core::ptr::read_volatile;
+use crate::intel_gfx_proto::{
+    decode_pwm, plan_pwm_write, pwm_layout, pwm_percent, Layout, PwmWriteError,
+    BLC_PWM_PCH_CTL1 as CTL1, BLC_PWM_PCH_CTL2 as CTL2, BLC_PWM_PCH_DUTY as DUTY,
+};
+use crate::{mmio, pci};
+use core::ptr::{read_volatile, write_volatile};
 
-const CTL1: u64 = 0xC8250; // bit 31 PWM on, bit 29 inverted (both layouts)
-const CTL2: u64 = 0xC8254; // older layout: period (31:16) and duty (15:0); newer layout: the period
-const DUTY: u64 = 0xC8258; // newer layout only: the duty
-
-#[derive(Clone, Copy, PartialEq)]
-enum Layout {
-    Packed, // period and duty in one dword (Lynx Point to Union Point)
-    Split,  // period and duty in two dwords (Cannon Point and later)
+#[inline]
+unsafe fn rd32(base: u64, off: u64) -> u32 {
+    read_volatile((base + off) as *const u32) // c2: an mmio::map address (virtual)
 }
 
-/// The chipset family from the ISA bridge's device id (id & 0xFF80, the ranges in Intel's chipset datasheets).
-fn layout(pch: u16) -> Option<(Layout, &'static str)> {
-    Some(match pch & 0xFF80 {
-        0x8C00 | 0x9C00 => (Layout::Packed, "Lynx Point, 2013"),
-        0x8C80 | 0x9C80 => (Layout::Packed, "Wildcat Point, 2014"),
-        0xA100 | 0x9D00 => (Layout::Packed, "Sunrise Point, 2015"),
-        0xA280 => (Layout::Packed, "Union Point, 2017"),
-        0xA300 | 0x9D80 => (Layout::Split, "Cannon Point, 2018"),
-        0x0280 | 0x0680 | 0xA380 => (Layout::Split, "Comet Point, 2019"),
-        0x3480 => (Layout::Split, "Ice Point, 2019"),
-        0xA080 | 0x4380 => (Layout::Split, "Tiger Point, 2020"),
-        _ => return None,
-    })
-}
-
-/// (on, inverted, duty, period) from the three dwords.
-fn decode(l: Layout, c1: u32, c2: u32, d: u32) -> (bool, bool, u32, u32) {
-    let on = c1 & (1 << 31) != 0;
-    let inv = c1 & (1 << 29) != 0;
-    match l {
-        Layout::Packed => (on, inv, c2 & 0xFFFF, c2 >> 16),
-        Layout::Split => (on, inv, d, c2),
-    }
-}
-
-/// The brightness in percent (rounded), or None when the values make no sense (no period, or a duty
-/// longer than the period). An inverted PWM counts the dark part, so the light is period - duty.
-fn percent(inv: bool, duty: u32, period: u32) -> Option<u32> {
-    if period == 0 || duty > period {
-        return None;
-    }
-    let lit = if inv { period - duty } else { duty } as u64;
-    Some(((lit * 100 + period as u64 / 2) / period as u64) as u32)
+#[inline]
+unsafe fn wr32(base: u64, off: u64, v: u32) {
+    write_volatile((base + off) as *mut u32, v) // c2: an mmio::map address (virtual)
 }
 
 /// The first display controller (PCI class 0x03) on the first buses: (bus, dev, fn, id).
@@ -74,6 +34,22 @@ fn display() -> Option<(u8, u8, u8, u32)> {
         pci::cfg_read32(b, d, f, 8) >> 24 == 0x03
     })?;
     Some((at.0, at.1, at.2, idv))
+}
+
+fn pch_device_id() -> u16 {
+    let pch = pci::cfg_read32(0, 0x1F, 0, 0);
+    if pch & 0xFFFF == 0x8086 { (pch >> 16) as u16 } else { 0 }
+}
+
+fn map_blc_regs() -> Result<u64, &'static str> {
+    let bar = pci::bar_mem(0, 2, 0, 0);
+    let Some(pa) = (bar != 0).then(|| bar.checked_add(CTL1)).flatten() else {
+        return Err("the chip has no usable register BAR");
+    };
+    let Some(virt) = mmio::map(pa, 0x10, mmio::Kind::Uncached, "intel-blc") else {
+        return Err("the chip has no usable register BAR");
+    };
+    Ok(virt as u64) // c2: an mmio::map address (virtual)
 }
 
 /// `backlight`: the Intel graphics backlight PWM, read only.
@@ -95,9 +71,8 @@ pub fn show() {
         }
         return;
     }
-    let pch = pci::cfg_read32(0, 0x1F, 0, 0);
-    let pch_dev = if pch & 0xFFFF == 0x8086 { (pch >> 16) as u16 } else { 0 };
-    let fam = layout(pch_dev);
+    let pch_dev = pch_device_id();
+    let fam = pwm_layout(pch_dev);
     crate::kprintln!(
         "backlight: Intel graphics 8086:{:04x} at 00:02.0; chipset 8086:{:04x} ({})",
         id >> 16,
@@ -108,19 +83,15 @@ pub fn show() {
         crate::kprintln!("backlight: the chip's registers are switched off (PCI memory decoding off); not read");
         return;
     }
-    let bar = pci::bar_mem(0, 2, 0, 0);
-    if bar == 0 || !mmu::map_mmio(bar + CTL1, 0x10, "backlight") {
-        crate::kprintln!("backlight: the chip has no usable register BAR; not read");
-        return;
-    }
-    // SAFETY: three aligned dword reads inside BAR0, just mapped uncached; reads change nothing there.
-    let (c1, c2, d) = unsafe {
-        (
-            read_volatile((bar + CTL1) as *const u32),
-            read_volatile((bar + CTL2) as *const u32),
-            read_volatile((bar + DUTY) as *const u32),
-        )
+    let base = match map_blc_regs() {
+        Ok(b) => b,
+        Err(why) => {
+            crate::kprintln!("backlight: {}; not read", why);
+            return;
+        }
     };
+    // SAFETY: three aligned dword reads inside BAR0, mapped uncached via mmio::map; reads change nothing.
+    let (c1, c2, d) = unsafe { (rd32(base, 0), rd32(base, CTL2 - CTL1), rd32(base, DUTY - CTL1)) };
     let Some((l, _)) = fam else {
         crate::kprintln!(
             "backlight: raw registers C8250={:08x} C8254={:08x} C8258={:08x}; not decoded for this chipset, tell us its id",
@@ -130,14 +101,14 @@ pub fn show() {
         );
         return;
     };
-    let (on, inv, duty, period) = decode(l, c1, c2, d);
+    let (on, inv, duty, period) = decode_pwm(l, c1, c2, d);
     if !on {
         crate::kprintln!(
             "backlight: PWM off; this panel's brightness is set another way (the panel's own DisplayPort control or the firmware), not read yet"
         );
         return;
     }
-    match percent(inv, duty, period) {
+    match pwm_percent(inv, duty, period) {
         Some(p) => crate::kprintln!(
             "backlight: PWM on, duty {} of {}{}: about {}% bright",
             duty,
@@ -146,6 +117,82 @@ pub fn show() {
             p
         ),
         None => crate::kprintln!("backlight: PWM on but the values make no sense (duty {}, period {}); not used", duty, period),
+    }
+}
+
+/// `backlight set <10..100>`: bounded duty adjustment on verified Intel PCH PWM hardware.
+pub fn set(arg: &str) {
+    if crate::trial::on_trial() {
+        crate::kprintln!("backlight set: refused on a trial boot (read only until kept)");
+        return;
+    }
+    let trimmed = arg.trim();
+    let Ok(pct) = trimmed.parse::<u32>() else {
+        crate::kprintln!("backlight set: give a brightness from 10 to 100 (for example: backlight set 60)");
+        return;
+    };
+    if pct < 10 {
+        crate::kprintln!("backlight set: refused (< 10% is blocked so the screen cannot go black; use 10..100)");
+        return;
+    }
+    if pct > 100 {
+        crate::kprintln!("backlight set: refused (> 100% is out of range; use 10..100)");
+        return;
+    }
+    let id = pci::cfg_read32(0, 2, 0, 0);
+    let class = pci::cfg_read32(0, 2, 0, 8) >> 24;
+    if id & 0xFFFF != 0x8086 || class != 0x03 {
+        crate::kprintln!("backlight set: refused (no Intel graphics at 00:02.0; nothing written)");
+        return;
+    }
+    let pch_dev = pch_device_id();
+    let Some((l, _)) = pwm_layout(pch_dev) else {
+        crate::kprintln!("backlight set: refused (unverified chipset 8086:{:04x} PWM layout; nothing written)", pch_dev);
+        return;
+    };
+    if pci::cfg_read32(0, 2, 0, 4) & 0x2 == 0 {
+        crate::kprintln!("backlight set: refused (PCI memory decoding off; nothing written)");
+        return;
+    }
+    let base = match map_blc_regs() {
+        Ok(b) => b,
+        Err(why) => {
+            crate::kprintln!("backlight set: refused ({}; nothing written)", why);
+            return;
+        }
+    };
+    // SAFETY: aligned reads inside the 16-byte BLC register window mapped via mmio::map.
+    let (c1, c2, d) = unsafe { (rd32(base, 0), rd32(base, CTL2 - CTL1), rd32(base, DUTY - CTL1)) };
+    match plan_pwm_write(l, c1, c2, d, pct) {
+        Err(PwmWriteError::BelowMin) => {
+            crate::kprintln!("backlight set: refused (< 10% is blocked so the screen cannot go black; use 10..100)");
+        }
+        Err(PwmWriteError::AboveMax) => {
+            crate::kprintln!("backlight set: refused (> 100% is out of range; use 10..100)");
+        }
+        Err(PwmWriteError::PwmOff) => {
+            crate::kprintln!("backlight set: refused (PWM off in CTL1 bit 31; nothing written)");
+        }
+        Err(PwmWriteError::BadValues) => {
+            crate::kprintln!("backlight set: refused (invalid PWM period or duty; nothing written)");
+        }
+        Ok(plan) => {
+            // SAFETY: writes only the validated duty field inside the mapped BLC window (`CTL1` bit 31 == 1).
+            let (c1b, c2b, db) = unsafe {
+                wr32(base, plan.reg_off - CTL1, plan.write_val);
+                (rd32(base, 0), rd32(base, CTL2 - CTL1), rd32(base, DUTY - CTL1))
+            };
+            let (_, inv, duty_now, period_now) = decode_pwm(l, c1b, c2b, db);
+            let read_pct = pwm_percent(inv, duty_now, period_now).unwrap_or(plan.actual_pct);
+            crate::kprintln!(
+                "backlight set: {}% (duty {} of {}{}; read back {}%)",
+                pct,
+                duty_now,
+                period_now,
+                if inv { ", inverted" } else { "" },
+                read_pct
+            );
+        }
     }
 }
 
@@ -163,18 +210,18 @@ pub fn selftest() {
     };
     let p = Layout::Packed;
     let s = Layout::Split;
-    check("packed half", decode(p, 0x8000_0000, 9765 << 16 | 4882, 0) == (true, false, 4882, 9765));
-    check("packed half percent", percent(false, 4882, 9765) == Some(50));
-    check("packed fifth", percent(false, 1953, 9765) == Some(20));
-    check("inverted fifth", decode(p, 0xA000_0000, 0, 0).1 && percent(true, 1953, 9765) == Some(80));
-    check("packed off", !decode(p, 0x2000_0000, 9765 << 16 | 4882, 0).0);
-    check("split full", decode(s, 0x8000_0000, 30000, 30000) == (true, false, 30000, 30000) && percent(false, 30000, 30000) == Some(100));
-    check("split ignores CTL2 duty half", decode(s, 0x8000_0000, 0x0001_0000, 0x8000) == (true, false, 0x8000, 0x0001_0000));
-    check("no period", percent(false, 5, 0).is_none());
-    check("duty past period", percent(false, 11, 10).is_none());
-    check("dark", percent(false, 0, 10) == Some(0));
-    check("HP Sunrise Point (9d48)", matches!(layout(0x9D48), Some((Layout::Packed, _))));
-    check("Cannon Point (9d84)", matches!(layout(0x9D84), Some((Layout::Split, _))));
-    check("QEMU ICH9 (2918) unknown", layout(0x2918).is_none());
+    check("packed half", decode_pwm(p, 0x8000_0000, 9765 << 16 | 4882, 0) == (true, false, 4882, 9765));
+    check("packed half percent", pwm_percent(false, 4882, 9765) == Some(50));
+    check("packed fifth", pwm_percent(false, 1953, 9765) == Some(20));
+    check("inverted fifth", decode_pwm(p, 0xA000_0000, 0, 0).1 && pwm_percent(true, 1953, 9765) == Some(80));
+    check("packed off", !decode_pwm(p, 0x2000_0000, 9765 << 16 | 4882, 0).0);
+    check("split full", decode_pwm(s, 0x8000_0000, 30000, 30000) == (true, false, 30000, 30000) && pwm_percent(false, 30000, 30000) == Some(100));
+    check("split ignores CTL2 duty half", decode_pwm(s, 0x8000_0000, 0x0001_0000, 0x8000) == (true, false, 0x8000, 0x0001_0000));
+    check("no period", pwm_percent(false, 5, 0).is_none());
+    check("duty past period", pwm_percent(false, 11, 10).is_none());
+    check("dark", pwm_percent(false, 0, 10) == Some(0));
+    check("HP Sunrise Point (9d48)", matches!(pwm_layout(0x9D48), Some((Layout::Packed, _))));
+    check("Cannon Point (9d84)", matches!(pwm_layout(0x9D84), Some((Layout::Split, _))));
+    check("QEMU ICH9 (2918) unknown", pwm_layout(0x2918).is_none());
     crate::kprintln!("backlight selftest: {} of {} pass", pass, pass + fail);
 }

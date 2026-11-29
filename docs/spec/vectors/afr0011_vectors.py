@@ -205,6 +205,9 @@ def mount(img):
         if struct.unpack_from("<I", r, 96)[0] != 0:
             continue  # an incompat feature this reader does not know: this root is not usable
         gen = struct.unpack_from("<Q", r, 8)[0]
+        used, inodes, next_ino = struct.unpack_from("<QQQ", r, 56)
+        if gen == 0 or gen == 2**64 - 1 or not (2 <= next_ino <= 2**28) or inodes >= next_ino:
+            continue  # spec 4.2: values a commit or a create would overflow on are damage, checksum or not
         if best is None or gen > best[0]:
             best = (gen, r)
     if best is None:
@@ -312,6 +315,20 @@ def run(print_only):
     b[base + BLOCK:base + 2 * BLOCK] = rb
     gen, _ = mount(bytes(b))
     check("vector 4: a torn root record B falls back to A (generation 1)", gen == 1)
+    # spec 4.2: root record A rewritten whole, checksum right, with a value out of range; B is empty, so nothing mounts
+    a = bytes(read_block(img, 0))
+    ip, mp = a[16:32], a[32:48]
+    for what, rec in [
+        ("generation 2^64 - 1", root_record(2**64 - 1, ip, 0, mp, 0, 5, 5, 6, T0)),
+        ("inodes in use not below the next inode number", root_record(1, ip, 0, mp, 0, 5, 6, 6, T0)),
+    ]:
+        b = bytearray(img)
+        b[base:base + BLOCK] = rec
+        try:
+            mount(bytes(b))
+            check("vector 4: a root record with %s is refused" % what, False)
+        except Refused as e:
+            check("vector 4: a root record with %s is refused (%s)" % (what, e), str(e).startswith("both root records"))
     print("%d failed" % bad)
     return 1 if bad else 0
 

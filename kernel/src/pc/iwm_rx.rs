@@ -15,6 +15,8 @@
 pub const ALIVE: u8 = 0x01;
 pub const REPLY_ERROR: u8 = 0x02;
 pub const INIT_COMPLETE_NOTIF: u8 = 0x04;
+pub const TX_CMD: u8 = 0x1C;
+pub const TIME_EVENT_NOTIFICATION: u8 = 0x2A;
 pub const PHY_CONFIGURATION_CMD: u8 = 0x6A;
 pub const CALIB_RES_NOTIF_PHY_DB: u8 = 0x6B;
 pub const NVM_ACCESS_CMD: u8 = 0x88;
@@ -285,6 +287,167 @@ pub fn byte_count(len: usize) -> u16 {
     ((len + 8) & 0xFFF) as u16
 }
 
+// ---- W6: the scan's received words (facts in the notes folder's WIFI_W6_REFERENCE.md) ------------------------------
+
+/// The PHY facts for the next received frame (rx_phy_info, 72 bytes).
+pub const REPLY_RX_PHY_CMD: u8 = 0xC0;
+/// One received 802.11 frame: its length, the frame, then a status word.
+pub const REPLY_RX_MPDU_CMD: u8 = 0xC1;
+/// The LMAC scan's end of one pass over the channels (the passive scan runs one pass).
+pub const SCAN_ITERATION_COMPLETE: u8 = 0xE7;
+/// The LMAC scan's end of a scheduled scan (not asked for; counted if it comes).
+pub const SCAN_OFFLOAD_COMPLETE: u8 = 0x6D;
+pub const RX_PHY_INFO_LEN: usize = 72;
+/// A frame is good only when the chip says both: its CRC was right and no buffer overran.
+pub const RX_RES_CRC_OK: u32 = 1 << 0;
+pub const RX_RES_OVERRUN_OK: u32 = 1 << 1;
+/// The shortest 802.11 frame the scan can use: a management header.
+pub const MIN_FRAME: usize = 24;
+/// The reference refuses PHY facts claiming more configured PHY words than this.
+pub const MAX_CFG_PHY_CNT: u8 = 20;
+
+/// What the chip says about the next frame it hands up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxPhy {
+    pub system_timestamp: u32,
+    pub channel: u16,
+    /// dBm: the strongest of the three antennas' energies.
+    pub signal: i16,
+}
+
+/// RX_PHY: the timestamp at byte 4, channel at byte 22, and antennas' energies at byte 28.
+pub fn parse_rx_phy(d: &[u8]) -> Result<RxPhy, Why> {
+    if d.len() < RX_PHY_INFO_LEN {
+        return Err(Why::Short);
+    }
+    if d[1] > MAX_CFG_PHY_CNT {
+        return Err(Why::BadLength);
+    }
+    let system_timestamp = le32(d, 4).ok_or(Why::Short)?;
+    let channel = le16(d, 22).ok_or(Why::Short)?;
+    let energy = le32(d, 28).ok_or(Why::Short)?;
+    Ok(RxPhy { system_timestamp, channel, signal: signal_dbm(energy) })
+}
+
+/// Energies A, B and C in bits 0-7, 8-15 and 16-23, each meaning -energy dBm (0: nothing heard, -256). The strongest.
+pub fn signal_dbm(energy: u32) -> i16 {
+    let one = |shift: u32| match ((energy >> shift) & 0xFF) as i16 {
+        0 => -256,
+        e => -e,
+    };
+    one(0).max(one(8)).max(one(16))
+}
+
+/// RX_MPDU: a u16 frame length, two reserved bytes, the frame, then the u32 status. The frame only when it is at
+/// least a management header long, lies wholly inside the packet with its status after it, and the status says
+/// CRC_OK and OVERRUN_OK.
+pub fn parse_rx_mpdu(d: &[u8]) -> Result<&[u8], Why> {
+    let len = le16(d, 0).ok_or(Why::Short)? as usize;
+    if len < MIN_FRAME {
+        return Err(Why::BadLength);
+    }
+    let end = 4 + len;
+    let status = le32(d, end).ok_or(Why::BadLength)?;
+    if status & (RX_RES_CRC_OK | RX_RES_OVERRUN_OK) != RX_RES_CRC_OK | RX_RES_OVERRUN_OK {
+        return Err(Why::BadStatus(status as u16));
+    }
+    Ok(&d[4..end])
+}
+
+/// The end of an LMAC scan pass: channels scanned, its status, the last channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanDone {
+    pub scanned: u8,
+    pub status: u8,
+    pub last_channel: u8,
+}
+
+/// SCAN_ITERATION_COMPLETE: four bytes (scanned, status, Bluetooth status, last channel), the TSF, then per-channel
+/// results the driver does not need. Only the fixed 12 bytes are required.
+pub fn parse_scan_done(d: &[u8]) -> Result<ScanDone, Why> {
+    if d.len() < 12 {
+        return Err(Why::Short);
+    }
+    Ok(ScanDone { scanned: d[0], status: d[1], last_channel: d[3] })
+}
+
+// ---- W7: association, time event, and TX response parsers --------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeEventResp {
+    pub status: u32,
+    pub id: u32,
+    pub unique_id: u32,
+}
+
+pub fn parse_time_event_resp(d: &[u8]) -> Result<TimeEventResp, Why> {
+    if d.len() < 16 {
+        return Err(Why::Short);
+    }
+    Ok(TimeEventResp {
+        status: le32(d, 0).ok_or(Why::Short)?,
+        id: le32(d, 4).ok_or(Why::Short)?,
+        unique_id: le32(d, 8).ok_or(Why::Short)?,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeEventNotif {
+    pub timestamp: u32,
+    pub session_id: u32,
+    pub unique_id: u32,
+    pub id_and_color: u32,
+    pub action: u32,
+    pub status: u32,
+}
+
+pub fn parse_time_event_notif(d: &[u8]) -> Result<TimeEventNotif, Why> {
+    if d.len() < 24 {
+        return Err(Why::Short);
+    }
+    Ok(TimeEventNotif {
+        timestamp: le32(d, 0).ok_or(Why::Short)?,
+        session_id: le32(d, 4).ok_or(Why::Short)?,
+        unique_id: le32(d, 8).ok_or(Why::Short)?,
+        id_and_color: le32(d, 12).ok_or(Why::Short)?,
+        action: le32(d, 16).ok_or(Why::Short)?,
+        status: le32(d, 20).ok_or(Why::Short)?,
+    })
+}
+
+pub fn parse_add_sta_resp(d: &[u8]) -> Result<bool, Why> {
+    let word = le32(d, 0).ok_or(Why::Short)?;
+    Ok((word & 0x3) == 1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxResp {
+    pub frame_count: u8,
+    pub failure_frame: u8,
+    pub status: u8,
+    pub ssn: u16,
+}
+
+/// `REPLY_TX` (`0x1c`): 40 bytes fixed + `4 * (frame_count - 1)` aggregate statuses + trailing `u32` SSN word.
+pub fn parse_tx_resp(d: &[u8]) -> Result<TxResp, Why> {
+    if d.len() < 40 {
+        return Err(Why::Short);
+    }
+    let frame_count = d[0];
+    if frame_count < 1 {
+        return Err(Why::BadLength);
+    }
+    let ssn_off = 36usize.checked_add(4usize * frame_count as usize).ok_or(Why::BadLength)?;
+    let ssn_word = le32(d, ssn_off).ok_or(Why::BadLength)?;
+    let status = (le32(d, 36).ok_or(Why::Short)? & 0xFF) as u8;
+    Ok(TxResp {
+        frame_count,
+        failure_frame: d[3],
+        status,
+        ssn: (ssn_word & 0x0FFF) as u16,
+    })
+}
+
 /// NVM_ACCESS read of `length` bytes of `section` from `offset`.
 pub fn nvm_read_payload(section: u16, offset: u16, length: u16) -> [u8; 8] {
     let (s, o, l) = (section.to_le_bytes(), offset.to_le_bytes(), length.to_le_bytes());
@@ -474,5 +637,85 @@ mod tests {
                 assert_eq!(k.dst, 0x4_0000 + k.from as u32);
             }
         }
+    }
+
+    #[test]
+    fn rx_phy_gives_the_channel_and_the_strongest_antenna() {
+        let mut d = [0u8; RX_PHY_INFO_LEN];
+        d[22] = 11; // channel 11
+        d[28..32].copy_from_slice(&0x0030_4a3cu32.to_le_bytes()); // A 60, B 74, C 48: -48 dBm is the strongest
+        assert_eq!(parse_rx_phy(&d), Ok(RxPhy { system_timestamp: 0, channel: 11, signal: -48 }));
+        assert_eq!(parse_rx_phy(&d[..71]), Err(Why::Short));
+        d[1] = 21;
+        assert_eq!(parse_rx_phy(&d), Err(Why::BadLength), "more configured PHY words than the reference allows");
+        assert_eq!(signal_dbm(0), -256, "nothing heard on any antenna");
+        assert_eq!(signal_dbm(0x0000_0040), -64, "antenna A only");
+    }
+
+    #[test]
+    fn rx_mpdu_takes_a_frame_only_whole_and_good() {
+        let mut d = vec![0u8; 4 + 30 + 4];
+        d[0..2].copy_from_slice(&30u16.to_le_bytes());
+        d[4] = 0x80; // a beacon's frame control
+        d[34..38].copy_from_slice(&3u32.to_le_bytes()); // CRC_OK | OVERRUN_OK
+        let f = parse_rx_mpdu(&d).unwrap();
+        assert_eq!((f.len(), f[0]), (30, 0x80));
+        d[34] = 1;
+        assert_eq!(parse_rx_mpdu(&d), Err(Why::BadStatus(1)), "an overrun frame is dropped");
+        d[34] = 2;
+        assert_eq!(parse_rx_mpdu(&d), Err(Why::BadStatus(2)), "a bad CRC is dropped");
+        d[34] = 3;
+        assert_eq!(parse_rx_mpdu(&d[..37]), Err(Why::BadLength), "the status word must lie inside the packet");
+        d[0..2].copy_from_slice(&23u16.to_le_bytes());
+        assert_eq!(parse_rx_mpdu(&d), Err(Why::BadLength), "shorter than a management header");
+        d[0..2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert_eq!(parse_rx_mpdu(&d), Err(Why::BadLength), "a length past the packet");
+        assert_eq!(parse_rx_mpdu(&[1]), Err(Why::Short));
+    }
+
+    #[test]
+    fn scan_done_reads_the_fixed_part() {
+        let mut d = [0u8; 12];
+        d[0] = 13;
+        d[1] = 1;
+        d[3] = 165;
+        assert_eq!(parse_scan_done(&d), Ok(ScanDone { scanned: 13, status: 1, last_channel: 165 }));
+        assert_eq!(parse_scan_done(&d[..11]), Err(Why::Short));
+    }
+
+    #[test]
+    fn w7_parsers_check_bounds_and_fields() {
+        let mut te_r = [0u8; 16];
+        te_r[0..4].copy_from_slice(&1u32.to_le_bytes());
+        te_r[8..12].copy_from_slice(&42u32.to_le_bytes());
+        assert_eq!(parse_time_event_resp(&te_r), Ok(TimeEventResp { status: 1, id: 0, unique_id: 42 }));
+        assert_eq!(parse_time_event_resp(&te_r[..15]), Err(Why::Short));
+
+        let mut te_n = [0u8; 24];
+        te_n[8..12].copy_from_slice(&42u32.to_le_bytes());
+        te_n[16..20].copy_from_slice(&1u32.to_le_bytes());
+        te_n[20..24].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_time_event_notif(&te_n),
+            Ok(TimeEventNotif { timestamp: 0, session_id: 0, unique_id: 42, id_and_color: 0, action: 1, status: 1 })
+        );
+        assert_eq!(parse_time_event_notif(&te_n[..23]), Err(Why::Short));
+
+        assert_eq!(parse_add_sta_resp(&[1, 0, 0, 0]), Ok(true));
+        assert_eq!(parse_add_sta_resp(&[2, 0, 0, 0]), Ok(false));
+        assert_eq!(parse_add_sta_resp(&[1, 0, 0]), Err(Why::Short));
+
+        let mut tx = vec![0u8; 44];
+        tx[0] = 1;
+        tx[3] = 2;
+        tx[36..40].copy_from_slice(&1u32.to_le_bytes());
+        tx[40..44].copy_from_slice(&0x123u32.to_le_bytes());
+        assert_eq!(parse_tx_resp(&tx), Ok(TxResp { frame_count: 1, failure_frame: 2, status: 1, ssn: 0x123 }));
+        assert_eq!(parse_tx_resp(&tx[..43]), Err(Why::BadLength));
+        tx[0] = 0;
+        assert_eq!(parse_tx_resp(&tx), Err(Why::BadLength));
+        tx[0] = 2;
+        assert_eq!(parse_tx_resp(&tx), Err(Why::BadLength));
+        assert_eq!(parse_tx_resp(&tx[..39]), Err(Why::Short));
     }
 }
