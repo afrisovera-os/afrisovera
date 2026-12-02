@@ -549,7 +549,7 @@ vector), the AMD64 APM vol. 2 (SYSCALL, MSRs, IST), the ELF specification, and t
 | 0 | `NATIVE` | every process before this section; the Mansa call table |
 | 1 | `LINUX_X86_64` | v0.5 |
 | 2 | `WINDOWS_X86_64` | v0.5 (stage W0, §7.8) |
-| 3 | `DARWIN_X86_64` | reserved; the kernel refuses to spawn it until its own plan |
+| 3 | `DARWIN_X86_64` | v0.5 (stage M0/M1, §7.11) |
 
 The kernel never reads a foreign program's file (ELF, PE, Mach-O). The bridge loads it with the calls below.
 
@@ -1066,6 +1066,25 @@ limit, a free of a missing id, a stale handle after `EV_CLOSED` (`E_PEERCLOSED`)
 a strip before the image exists, a strip with a different `w` or `h`, and a call from a process that has no Cell handle.
 Each needs a planted-fault control (the check removed must fail the suite). A clip test proves a FILL sent at the
 window edge never changes a chrome pixel. `uaccess-audit.sh` lists both new handlers.
+
+### 7.11 v0.5 Extension: Personality 3 (Daraja-Mac CLI, Wave 17 `W17-A`)
+
+Personality `3` (`PERS_DARWIN_X86_64`) extends §7.7's foreign-process hook so relocatable x86-64 / Universal Mach-O
+command-line binaries run sandboxed inside the foreign address-space slot (`USER_BASE..USER_BASE + 2^40`) through the
+unprivileged `daraja-mac` bridge:
+- **Zero new kernel syscalls:** Uses §7.7 calls `17` (`channel_write`), `18` (`channel_read`), `24` (`wait_one`),
+  `49..=56` (`fproc_*`), `77` (`random_fill`), `78` (`time_now`), and `79` (`clock_monotonic`).
+- **Clean-room Mach-O parsing (`afri-macho`):** All Mach-O `MH_MAGIC_64` / Fat header validation, slice selection,
+  `LC_SEGMENT_64` bounds checks, `LC_MAIN` entry resolution, and `LC_DYLD_CHAINED_FIXUPS` / `LC_DYLD_INFO_ONLY` rebase
+  and import binding execute strictly inside the sandboxed ring-3 `daraja-mac` server under `W^X` (`fproc_protect` RW
+  -> R or RX before `fproc_start`, zero `PROT_EXEC | PROT_WRITE` mappings).
+- **Trapped syscalls & stub discipline:** Every `syscall` instruction executed inside `PERS_DARWIN_X86_64` traps at
+  `LSTAR` and forwards over the channel to `daraja-mac`, which accepts only calls originating from the bridge-installed
+  clean-room `libSystem` trampoline (`common_ret_va`); raw inline `syscall` instructions inside foreign user code are
+  terminated with exit code `127`.
+- **Fail-closed security:** `spawn_pair` holds the existing capability invariant (`caps.is_empty() && grants.is_empty()`,
+  NX required, hardware DRBG required). Code signatures are parsed strictly for inspection/diagnostics while AfriSovera
+  capabilities enforce file, heap (`<= 32 MiB` combined cap), clock, and syscall bounds.
 
 ## 8. Security considerations
 

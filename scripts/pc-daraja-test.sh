@@ -12,20 +12,20 @@
 #   7. both bases are 0 again in the kernel afterwards;
 #   8. a native program's `syscall` still ends as an invalid opcode at that instruction (pc-ring3 is unchanged);
 #   9. `wrfsbase` in a foreign process is an invalid opcode (ring 3 cannot set its own bases);
-#  10. refused at spawn: a foreign process with a handle or with a grant (S2's cell window), personalities 2 and 3;
+#  10. refused at spawn: a foreign process with a handle or with a grant (S2's cell window), personalities 4 and 5;
 #  11. the frame pool's count is the same before and after.
 #  12. L1.1 (7.7 as amended): ranges grow in place and split, rights are only removed after the start, none frees
 #      the frames, a full table refuses splits, and a write to a page sealed R faults.
-# Graded: the twenty-three PASS lines, "23 of 23 PASS", the call line with the six values, the int 0x80 refusal line, no
+# Graded: the twenty-four PASS lines, "24 of 24 PASS", the call line with the six values, the int 0x80 refusal line, no
 # 0x5a5a line, the native fault line (vector 6 at USER_BASE), no FAIL, EXCEPTION, PANIC or STACK OVERFLOW line, and
-# MANSA-PC BOOT OK. The grader's selftest feeds it a good log and eleven bad ones.
+# MANSA-PC BOOT OK. The grader's selftest feeds it a good log and fourteen bad ones.
 #   scripts/pc-daraja-test.sh              # grader selftest, then the build and the QEMU boot
 #   scripts/pc-daraja-test.sh --selftest   # grader selftest only
 set -uo pipefail
 cd "$(dirname "$0")/.."
 T="${TMPDIR:-/tmp}"
 
-CHECKS='entry: EFER\.SCE true, CR4\.FSGSBASE off true, LSTAR at syscall_entry true, SFMASK clears IF TF DF AC true|IST: stacks set for NMI, #DB, #MC true, boot core.s gates on IST 2, 3, 4 true, core 1.s gates on none true|bundle names: an entry named daraja/trace found true, the same bytes as a file.s data found false, a cut archive found false|call: nr 0x1234 with arguments 0x11 to 0x66 from rdi rsi rdx r10 r8 r9 reached the hook|int 0x80 from a foreign process refused|syscall with TF set: call 0 arrived, the kernel was not stepped|FS/GS per process: A read 0xa1/0xb2, B read 0xb2/0xa1 \(want 0xa1/0xb2 and 0xb2/0xa1\), the native one faulted on fs:\[0\]|back in the kernel: FS base 0x0, GS base 0x0|a native program.s syscall ended it as an invalid opcode|wrfsbase in a foreign process: an invalid opcode|refused: a foreign process with a handle true, with a grant true, personality 3 true, personality 4 true|step 2: the pair spawned \(a foreign process and its bridge with FPROC, CHAN, the bundle\)|step 2: fp0.s three calls went through its bridge \(3 calls, the last 0x30 with 0x21; want 3, 0x30, 0x21\)|step 2: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|L1\.1: a map where a range with the same rights ends grew it|L1\.1: unmapping the middle page split the range in two \(Ok\(0\), ranges 2, both halves mapped true|L1\.1: P protected to R on its first page \(a split true\), then whole \(Ok\(0\) Ok\(0\)\)|L1\.1: after the start RW to RX Err\(-1\), R to RX Err\(-1\), WRITE asked Err\(-5\)|L1\.1: none gave the frame back \(frames [0-9]+ then [0-9]+\), R after none Err\(-1\), unmap Ok\(0\)|L1\.1: a full table \(128 ranges\) refused both splits \(Err\(-6\) Err\(-6\)\), nothing changed|L1\.1: the program.s write to the page sealed R faulted \(vector 14 at 0x[0-9a-f]+; want 14 at 0x[0-9a-f]+\)|L1\.1: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|W0: personality 2 spawned, GS base 0xc0de57ab, EXITED personality 2, frames [0-9]+ before and [0-9]+ after|frames in use before [0-9]+ and after [0-9]+'
+CHECKS='entry: EFER\.SCE true, CR4\.FSGSBASE off true, LSTAR at syscall_entry true, SFMASK clears IF TF DF AC true|IST: stacks set for NMI, #DB, #MC true, boot core.s gates on IST 2, 3, 4 true, core 1.s gates on none true|bundle names: an entry named daraja/trace found true, the same bytes as a file.s data found false, a cut archive found false|call: nr 0x1234 with arguments 0x11 to 0x66 from rdi rsi rdx r10 r8 r9 reached the hook|int 0x80 from a foreign process refused|syscall with TF set: call 0 arrived, the kernel was not stepped|FS/GS per process: A read 0xa1/0xb2, B read 0xb2/0xa1 \(want 0xa1/0xb2 and 0xb2/0xa1\), the native one faulted on fs:\[0\]|back in the kernel: FS base 0x0, GS base 0x0|a native program.s syscall ended it as an invalid opcode|wrfsbase in a foreign process: an invalid opcode|refused: a foreign process with a handle true, with a grant true, personality 4 true, personality 5 true|step 2: the pair spawned \(a foreign process and its bridge with FPROC, CHAN, the bundle\)|step 2: fp0.s three calls went through its bridge \(3 calls, the last 0x30 with 0x21; want 3, 0x30, 0x21\)|step 2: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|L1\.1: a map where a range with the same rights ends grew it|L1\.1: unmapping the middle page split the range in two \(Ok\(0\), ranges 2, both halves mapped true|L1\.1: P protected to R on its first page \(a split true\), then whole \(Ok\(0\) Ok\(0\)\)|L1\.1: after the start RW to RX Err\(-1\), R to RX Err\(-1\), WRITE asked Err\(-5\)|L1\.1: none gave the frame back \(frames [0-9]+ then [0-9]+\), R after none Err\(-1\), unmap Ok\(0\)|L1\.1: a full table \(128 ranges\) refused both splits \(Err\(-6\) Err\(-6\)\), nothing changed|L1\.1: the program.s write to the page sealed R faulted \(vector 14 at 0x[0-9a-f]+; want 14 at 0x[0-9a-f]+\)|L1\.1: frames in use [0-9]+ before and [0-9]+ after, reserved pages [0-9]+ before and [0-9]+ after|W0: personality 2 spawned, GS base 0xc0de57ab, EXITED personality 2, frames [0-9]+ before and [0-9]+ after|frames in use before [0-9]+ and after [0-9]+'
 
 grade() { # grade <serial log>
     local fail=0 S c
@@ -130,9 +130,9 @@ daraja selftest: the foreign-process hook (AFR-0001 7.7, stage 0 step 1; nothing
   PASS wrfsbase in a foreign process: an invalid opcode (CR4.FSGSBASE off)
 [daraja] NOT spawned: a foreign process holds no handles (AFR-0001 7.7), 1 asked
 [daraja] NOT spawned: a foreign process holds no handles (AFR-0001 7.7), 1 asked
-[daraja] NOT spawned: personality 3 is reserved or unknown (AFR-0001 7.7)
 [daraja] NOT spawned: personality 4 is reserved or unknown (AFR-0001 7.7)
-  PASS refused: a foreign process with a handle true, with a grant true, personality 3 true, personality 4 true
+[daraja] NOT spawned: personality 5 is reserved or unknown (AFR-0001 7.7)
+  PASS refused: a foreign process with a handle true, with a grant true, personality 4 true, personality 5 true
 [daraja] P1 personality 1 with its bridge P0
 [P0] 0x0
 [P0] 0xfffffffffffffffb

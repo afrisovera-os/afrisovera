@@ -527,6 +527,24 @@ pub fn mac() -> [u8; 6] {
     mac_of(0)
 }
 
+/// Update cached/hardware MAC (`IDR0..5`) on unit `unit` for privacy MAC rotation.
+pub fn set_mac_on(unit: usize, mac: [u8; 6]) -> bool {
+    // SAFETY: single core.
+    unsafe {
+        if unit >= NDEVS || DEVS[unit].bar == 0 {
+            return false;
+        }
+        let dv = &mut DEVS[unit];
+        dv.w8(CFG9346, 0xC0);
+        dv.w32(0x00, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+        let lo = u16::from_le_bytes([mac[4], mac[5]]) as u32;
+        dv.w32(0x04, lo);
+        dv.w8(CFG9346, 0x00);
+        dv.mac = mac;
+        true
+    }
+}
+
 pub fn link_up_on(unit: usize) -> bool {
     // SAFETY: scalar read.
     unsafe { unit < NDEVS && DEVS[unit].bar != 0 && DEVS[unit].link() }

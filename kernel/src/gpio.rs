@@ -27,12 +27,18 @@ fn reg(off: usize) -> *const u32 {
 
 #[inline]
 fn rd(off: usize) -> u32 {
+    if GPIO_BASE == 0 {
+        return 0;
+    }
     // SAFETY: fixed, valid Device-mapped MMIO on the virt board.
     unsafe { read_volatile(reg(off)) }
 }
 
 #[inline]
 fn wr(off: usize, val: u32) {
+    if GPIO_BASE == 0 {
+        return;
+    }
     // SAFETY: fixed, valid Device-mapped MMIO on the virt board.
     unsafe { write_volatile((GPIO_BASE + off) as *mut u32, val) };
 }
@@ -71,6 +77,9 @@ pub fn part_number() -> u32 {
 
 /// True if a PL061 is present at the expected base (part number 0x061).
 pub fn probe() -> bool {
+    if GPIO_BASE == 0 {
+        return false;
+    }
     part_number() == 0x061
 }
 

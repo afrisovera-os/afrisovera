@@ -215,30 +215,57 @@ pub const A64: Map = Map {
 
 /// Every board the kernel knows an address map for, with the names `board <name>`
 /// accepts (first name is the canonical one).
-pub const KNOWN: [(&str, &[&str], &Map); 4] = [
+pub const KNOWN: [(&str, &[&str], &Map); 5] = [
     ("virt", &["virt", "qemu-virt", "qemu"], &VIRT),
     ("raspi", &["raspi", "pi3", "rpi3", "bcm2837"], &BCM2837),
     ("rpi4", &["rpi4", "pi4", "bcm2711"], &BCM2711),
     ("pine64", &["pine64", "pine", "pinephone", "a64", "sun50i"], &A64),
+    ("m1", &["m1", "macm1", "t6000", "apple-m1", "m1-pro"], &M1_PRO),
 ];
 
+/// Apple Silicon M1 Pro (`MacBookPro18,3` / J314sAP T6000) hardware map.
+pub static M1_PRO: Map = Map {
+    name: "apple-m1-pro (t6000)",
+    uart: 0x3_9b20_0000,
+    uart_kind: "S5L",
+    uart_driver: Some("Apple S5L UART (`s5l`), live FDT override at boot"),
+    // Baseline Apple AIC window matching docs/15; T6000 AIC2 (0x2_8e10_0000) overrides via live FDT.
+    gic_dist: 0x2_3b10_0000,
+    gic_cpu: 0,
+    rtc: 0,
+    gpio: 0,
+    fwcfg: 0,
+    virtio: 0,
+    mailbox: 0,
+    ram_base: 0x100_0000_0000,
+    ram_size: 1024 * MIB,
+    dt_compat: &["apple,j314s", "apple,t6000", "apple,arm-platform"],
+    note: "boots via m1n1 ARM64 Image header with live FDT (S5L UART, AIC FIQ, SimpleFB Retina)",
+};
+
 // --- The board compiled in for this build. Precedence when several board features
-// are somehow enabled at once: raspi > rpi4 > pine64 > virt — i.e. the *bootable*
-// Pi 3 path is never silently rebased onto another SoC's addresses, and the
-// map-only boards never displace a board that actually boots.
+// are somehow enabled at once: raspi > m1 > rpi4 > pine64 > virt.
 #[cfg(all(
     not(feature = "board-raspi"),
+    not(feature = "board-m1"),
     not(feature = "board-rpi4"),
     not(feature = "board-pine64")
 ))]
 pub const ACTIVE: Map = VIRT;
 #[cfg(feature = "board-raspi")]
 pub const ACTIVE: Map = BCM2837;
-#[cfg(all(feature = "board-rpi4", not(feature = "board-raspi")))]
+#[cfg(all(feature = "board-m1", not(feature = "board-raspi")))]
+pub const ACTIVE: Map = M1_PRO;
+#[cfg(all(
+    feature = "board-rpi4",
+    not(feature = "board-raspi"),
+    not(feature = "board-m1")
+))]
 pub const ACTIVE: Map = BCM2711;
 #[cfg(all(
     feature = "board-pine64",
     not(feature = "board-raspi"),
+    not(feature = "board-m1"),
     not(feature = "board-rpi4")
 ))]
 pub const ACTIVE: Map = A64;
@@ -280,6 +307,8 @@ pub const fn uart_driver_for(kind: &str) -> &'static str {
         "pl011"
     } else if str_eq(kind, "8250dw") {
         "ns16550"
+    } else if str_eq(kind, "s5l-uart") || str_eq(kind, "S5L") {
+        "s5l"
     } else {
         "none"
     }
@@ -288,6 +317,18 @@ pub const fn uart_driver_for(kind: &str) -> &'static str {
 /// True when the **active** board's console is a DesignWare 8250/16550 rather than
 /// a PL011. `uart.rs` branches on this constant, so the unused driver folds away.
 pub const UART_IS_8250: bool = str_eq(ACTIVE.uart_kind, "8250dw");
+/// True when the active board's primary UART uses Apple's S5L register layout.
+pub const UART_IS_S5L: bool = str_eq(ACTIVE.uart_kind, "s5l-uart") || str_eq(ACTIVE.uart_kind, "S5L");
+
+/// Read PL031 seconds counter when the resolved board provides a non-zero RTC window, else 0.
+pub fn read_rtc_secs() -> u64 {
+    let base = resolved().rtc;
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: `resolved().rtc` is non-zero and validated via live FDT or board map.
+    unsafe { core::ptr::read_volatile(base as *const u32) as u64 }
+}
 
 /// Look up a board by any of its accepted names (case-insensitive is not needed —
 /// the shell already hands us the raw token; names are lowercase by convention).
@@ -380,19 +421,12 @@ pub fn describe_named(name: &str) {
 // peripheral both values are printed with an explicit verdict, so a wrong constant
 // shows up as a line of output rather than as silence on a serial port.
 
-/// Format a 32-bit MMIO base as `0x........`, or `none` when the value is 0 (which
-/// means "this side does not have this peripheral", never address zero).
-fn addr_str(v: u64, buf: &mut [u8; 10]) -> &str {
+/// Format an MMIO base as `0x........` (widening to 16 hex digits above 4 GiB), or `none` when 0.
+fn addr_str(v: u64, buf: &mut [u8; 18]) -> &str {
     if v == 0 {
         return "none";
     }
-    buf[0] = b'0';
-    buf[1] = b'x';
-    for i in 0..8 {
-        let nib = ((v >> (28 - 4 * i)) & 0xf) as u8;
-        buf[2 + i] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
-    }
-    core::str::from_utf8(&buf[..10]).unwrap_or("?")
+    base_str(v, buf)
 }
 
 /// Format a DRAM base. Unlike [`addr_str`] this never prints `none`: **0 is a real
@@ -501,7 +535,7 @@ pub fn check() {
     crate::kprintln!("  {:<16} {:<12} {:<12} {}", "peripheral", "map", "device tree", "verdict");
 
     let (mut agree, mut disagree) = (0u32, 0u32);
-    let (mut mb, mut db) = ([0u8; 10], [0u8; 10]);
+    let (mut mb, mut db) = ([0u8; 18], [0u8; 18]);
     let (a, d) = check_row(
         "UART base",
         addr_str(ACTIVE.uart as u64, &mut mb),
@@ -860,6 +894,9 @@ pub const RAM_MIN: u64 = MIB;
 /// identity map (512 GiB of VA), so memory beyond it is memory this kernel could not
 /// address even if the board really had it. A bound from our own address space, not a
 /// guess about what boards exist.
+#[cfg(feature = "board-m1")]
+pub const RAM_MAX: u64 = 1 << 48;
+#[cfg(not(feature = "board-m1"))]
 pub const RAM_MAX: u64 = 1 << 39;
 
 /// Why a claimed DRAM range cannot be true, or `None` if it is possible (rule 7).
@@ -868,13 +905,21 @@ pub const RAM_MAX: u64 = 1 << 39;
 /// on QEMU the live path never runs at all, and a rule that only ever sees good input
 /// is a rule nobody has tested.
 pub fn ram_impossible(base: u64, size: u64) -> Option<&'static str> {
-    if base.checked_add(size).is_none() {
+    let Some(end) = base.checked_add(size) else {
         // A range that wraps past the top of the address space describes no memory.
-        Some("the range wraps past the end of the address space")
-    } else if size < RAM_MIN {
+        return Some("the range wraps past the end of the address space");
+    };
+    if size < RAM_MIN {
         Some("less DRAM than the running kernel already occupies")
-    } else if size > RAM_MAX {
-        Some("more DRAM than the 39-bit identity map can address")
+    } else if size > RAM_MAX || end > RAM_MAX {
+        #[cfg(feature = "board-m1")]
+        {
+            Some("more DRAM than the 48-bit address space can address")
+        }
+        #[cfg(not(feature = "board-m1"))]
+        {
+            Some("more DRAM than the 39-bit identity map can address")
+        }
     } else if base % 4096 != 0 || size % 4096 != 0 {
         // The frame allocator hands out 4 KiB frames; a range that is not a whole
         // number of them cannot be what it says it is.
@@ -1020,6 +1065,11 @@ pub fn resolve_from(m: &Map, dt: &crate::fdt::Info, model: &str, compat: &str) -
             r.gic_cpu_src =
                 if dt.gic_cpu_base == m.gic_cpu as u64 { Src::Confirmed } else { Src::Tree };
             r.gic_cpu = dt.gic_cpu_base as usize;
+        }
+        (true, false) if m.gic_cpu == 0 && m.gic_dist != 0 => {
+            r.gic_dist_src =
+                if dt.gic_base == m.gic_dist as u64 { Src::Confirmed } else { Src::Tree };
+            r.gic_dist = dt.gic_base as usize;
         }
         (false, false) => {}
         _ => r.gic_partial = true,

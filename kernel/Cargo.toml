@@ -30,6 +30,7 @@ board-virt = []
 board-raspi = []
 board-rpi4 = []
 board-pine64 = []
+board-m1 = []
 pc = []
 # A build marked for release (PC: --features pc,release). It refuses to compile while any demo key is trusted
 # (AFR-0010 section 7, pc/update.rs); off in every test build, so it changes nothing there.
@@ -52,6 +53,10 @@ compat0 = []
 # cloud job and found through DARAJA_WIN_BRIDGE_BIN and DARAJA_WIN_BUNDLE_DIR at compile time; the shell command
 # `win <name>` runs one. A shipped image never carries them.
 win0 = []
+# Test images only (Daraja stage M1, suite pc-mac1): the macOS bridge program and test bundles, built and found
+# through DARAJA_MAC_BRIDGE_BIN and DARAJA_MAC_BUNDLE_DIR at compile time; the shell command `mac <name>` runs one.
+# A shipped image never carries them.
+mac0 = []
 # The PC test image for Wi-Fi (W4b, suite pc-wifi-sim): a pretend radio and access point (pc/wifisim.rs) over the
 # e1000 uplink, so `wifi scan`, `wifi connect`, DHCP and traffic run in QEMU. Never in a normal or release build.
 wifi-sim = []

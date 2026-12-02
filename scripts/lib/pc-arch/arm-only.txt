@@ -40,6 +40,7 @@ smoke          -- the board command must report qemu-virt and a device tree
 pi             -- Raspberry Pi board image
 board-rpi4     -- board: qemu-virt (aarch64)
 board-pine64   -- board: qemu-virt (aarch64)
+board-m1       -- Apple M1 Pro ARM64 board image and FDT/AIC2/S5L selftests
 board-check    -- qemu-virt (aarch64) vs device tree
 board-resolved -- qemu-virt (aarch64)
 board-machine  -- qemu-virt (aarch64) vs device tree

@@ -54,12 +54,17 @@ pub fn enable_fp_simd() {
 
 /// Disable IRQs and return the previous `DAIF` so it can be restored. Used to
 /// make short critical sections atomic with respect to timer preemption.
+/// On `board-m1`, Apple Silicon AIC delivers interrupts over FIQ as well as IRQ,
+/// so both I (bit 1) and F (bit 0) are masked.
 #[inline]
 pub fn irq_save() -> u64 {
     let daif: u64;
-    // SAFETY: reading DAIF and masking IRQs is always safe.
+    // SAFETY: reading DAIF and masking IRQs (plus FIQs on board-m1) is always safe.
     unsafe {
         asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
+        #[cfg(feature = "board-m1")]
+        asm!("msr daifset, #3", options(nomem, nostack));
+        #[cfg(not(feature = "board-m1"))]
         asm!("msr daifset, #2", options(nomem, nostack)); // set I bit
     }
     daif
@@ -72,11 +77,28 @@ pub fn irq_restore(daif: u64) {
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
 }
 
-/// Unmask IRQs (clear the `DAIF.I` bit).
+/// Unmask IRQs (and FIQs on `board-m1`, where Apple AIC uses FIQ).
 #[inline]
 pub fn irq_enable() {
-    // SAFETY: enabling interrupts once the vector table + GIC are configured.
-    unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
+    // SAFETY: enabling interrupts once the vector table + interrupt controller are configured.
+    unsafe {
+        #[cfg(feature = "board-m1")]
+        asm!("msr daifclr, #3", options(nomem, nostack));
+        #[cfg(not(feature = "board-m1"))]
+        asm!("msr daifclr, #2", options(nomem, nostack));
+    }
+}
+
+/// Mask IRQs (and FIQs on `board-m1`).
+#[inline]
+pub fn irq_disable() {
+    // SAFETY: masking asynchronous interrupts.
+    unsafe {
+        #[cfg(feature = "board-m1")]
+        asm!("msr daifset, #3", options(nomem, nostack));
+        #[cfg(not(feature = "board-m1"))]
+        asm!("msr daifset, #2", options(nomem, nostack));
+    }
 }
 
 /// Low-power wait until an interrupt (or event) arrives. Not `nomem`: an interrupt handler writes memory (the input
@@ -127,4 +149,24 @@ pub fn sync_icache_range(addr: usize, len: usize) {
         asm!("dsb ish", options(nostack));
         asm!("isb", options(nostack));
     }
+}
+
+/// Clean data cache lines covering `[addr, addr + len)` to Point of Coherency (`dc cvac`),
+/// required before Apple DCP / DMA scans out a WB-cached Normal framebuffer.
+pub fn clean_dcache_range(addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = 64usize;
+    let end = addr.saturating_add(len);
+    let mut p = addr & !(line - 1);
+    while p < end {
+        // SAFETY: cache maintenance by VA over a valid kernel-mapped memory range.
+        unsafe { asm!("dc cvac, {}", in(reg) p, options(nostack)) };
+        p = match p.checked_add(line) {
+            Some(n) => n,
+            None => break,
+        };
+    }
+    unsafe { asm!("dsb sy", options(nostack)) };
 }

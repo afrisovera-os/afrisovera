@@ -1,0 +1,30 @@
+# daraja-mac: clean-room macOS compatibility bridge for AfriSovera OS (AFR-0001 section 7.11, Daraja stage M1).
+# Written strictly from published Mach-O structure documentation, System V AMD64 ABI, and POSIX/BSD manuals.
+# Zero Darling, GNUstep, XNU, APSL, or disassembled Apple binary code.
+[package]
+name = "daraja-mac"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Daraja's clean-room macOS bridge: loads 64-bit x86-64/Universal Mach-O binaries and answers libSystem calls."
+
+[dependencies]
+afri-macho = { path = "../afri-macho" }
+
+[[bin]]
+name = "daraja-mac"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+overflow-checks = true
+
+[workspace]

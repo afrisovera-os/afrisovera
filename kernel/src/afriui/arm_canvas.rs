@@ -41,6 +41,11 @@ pub fn pixels() -> *const u32 {
     crate::framebuffer::pixels()
 }
 
+/// Allocated capacity of the framebuffer canvas in pixels.
+pub fn cap_pixels() -> usize {
+    width().saturating_mul(height())
+}
+
 /// True on the phone: the ramfb framebuffer is always present.
 #[allow(dead_code)]
 pub fn ready() -> bool {
@@ -75,8 +80,11 @@ pub fn mix(x: usize, y: usize, rgb: u32, al: u32) {
 /// Something was drawn: ramfb shows it as it is (nothing to copy).
 pub fn mark() {}
 
-/// Nothing to copy to the screen on the phone.
-pub fn flush() {}
+/// Flush buffered display output (present scanout on boards with explicit cache-clean framebuffer).
+pub fn flush() {
+    #[cfg(feature = "board-m1")]
+    crate::framebuffer::sync_simplefb();
+}
 
 /// (last, worst) copy time, copies and rows: always zero on the phone (no copy).
 pub fn copy_perf() -> (u64, u64, u64, u64) {

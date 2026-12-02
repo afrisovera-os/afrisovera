@@ -83,73 +83,9 @@ static mut INFO: Info = Info {
     uart_kind: "",
     reference: false,
 };
-
-/// Read a big-endian u32 at `base + off`.
-unsafe fn be32(base: usize, off: usize) -> u32 {
-    let p = (base + off) as *const u8;
-    ((*p as u32) << 24) | ((*p.add(1) as u32) << 16) | ((*p.add(2) as u32) << 8) | (*p.add(3) as u32)
-}
-
-/// Length of the NUL-terminated string at `base + off` (excluding the NUL).
-unsafe fn cstr_len(base: usize, off: usize) -> usize {
-    let mut n = 0;
-    while *((base + off + n) as *const u8) != 0 {
-        n += 1;
-    }
-    n
-}
-
-/// Compare the NUL-terminated string at `base + off` to `s`.
-unsafe fn name_eq(base: usize, off: usize, s: &[u8]) -> bool {
-    let l = cstr_len(base, off);
-    if l != s.len() {
-        return false;
-    }
-    for (i, &c) in s.iter().enumerate() {
-        if *((base + off + i) as *const u8) != c {
-            return false;
-        }
-    }
-    true
-}
-
-/// Does the NUL-terminated string at `base + off` start with `s`?
-unsafe fn name_starts(base: usize, off: usize, s: &[u8]) -> bool {
-    for (i, &c) in s.iter().enumerate() {
-        let ch = *((base + off + i) as *const u8);
-        if ch == 0 || ch != c {
-            return false;
-        }
-    }
-    true
-}
-
-fn align4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
-/// Does the `len`-byte blob at `base + off` contain the byte sequence `needle`?
-/// Used to match against a `compatible` property (a list of NUL-terminated names).
-unsafe fn mem_contains(base: usize, off: usize, len: usize, needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > len {
-        return false;
-    }
-    let mut i = 0;
-    while i + needle.len() <= len {
-        let mut ok = true;
-        for (j, &c) in needle.iter().enumerate() {
-            if *((base + off + i + j) as *const u8) != c {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
+static mut FRAMEBUFFER: Option<crate::fdt_parse::FdtFramebuffer> = None;
+static mut INTC_PART: crate::fdt_parse::IntcPart = crate::fdt_parse::IntcPart::None;
+static mut UART_SHIFT: u8 = 0;
 
 /// Parse the live DTB pointer `dtb` (from firmware in x0), caching the result.
 pub fn parse(dtb: u64) {
@@ -165,193 +101,54 @@ pub fn parse_reference() {
     parse_ptr(REFERENCE_DTB.as_ptr() as usize, true);
 }
 
-/// Core walker over an FDT at absolute address `base`.
+/// Core walker over an FDT at absolute address `base` using clean-room `#![forbid(unsafe_code)]` [`crate::fdt_parse`].
 fn parse_ptr(base: usize, reference: bool) {
-    // SAFETY: the DTB lives in identity-mapped memory; we only read it.
+    // SAFETY: caller ensures `base` points at a mapped FDT blob; bounds validated via header before slicing.
     unsafe {
-        if be32(base, 0) != FDT_MAGIC {
+        if base == 0 || !crate::paging::translates(base) {
             return;
         }
-        let off_struct = be32(base, 8) as usize;
-        let off_strings = be32(base, 12) as usize;
-
-        let mut p = off_struct;
-        let mut depth = 0i32;
-        let mut addr_cells = 2u32;
-        let mut size_cells = 2u32;
-        let mut in_memory = false;
-        let mut ram_base = 0u64;
-        let mut ram_size = 0u64;
-        let mut uart_base = 0u64;
-        let mut gic_base = 0u64;
-        let mut gic_cpu_base = 0u64;
-        let mut rtc_base = 0u64;
-        let mut uart_kind = "";
-        // Per-node peripheral detection (children of root, depth 2). The UART is
-        // tracked as a *part name* rather than a flag: two boards can both have "a
-        // UART at some address" and still need different drivers.
-        let mut cur_uart: &'static str = "";
-        let mut cur_gic = false;
-        let mut cur_rtc = false;
-        let mut cur_reg = 0u64;
-        let mut cur_has_reg = false;
-        // The second `reg` range of the current node, when it has one. Only the GIC
-        // uses it (distributor window, then CPU-interface window).
-        let mut cur_reg2 = 0u64;
-        let mut cur_has_reg2 = false;
-
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > 100_000 {
-                break; // malformed blob backstop
-            }
-            let tok = be32(base, p);
-            p += 4;
-            match tok {
-                FDT_BEGIN_NODE => {
-                    depth += 1;
-                    let name_off = p;
-                    let nl = cstr_len(base, name_off);
-                    in_memory = depth == 2 && name_starts(base, name_off, b"memory");
-                    if depth == 2 {
-                        cur_uart = "";
-                        cur_gic = false;
-                        cur_rtc = false;
-                        cur_reg = 0;
-                        cur_has_reg = false;
-                        cur_reg2 = 0;
-                        cur_has_reg2 = false;
-                    }
-                    p += align4(nl + 1);
-                }
-                FDT_END_NODE => {
-                    if depth == 2 && cur_has_reg {
-                        if !cur_uart.is_empty() && uart_base == 0 {
-                            uart_base = cur_reg;
-                            uart_kind = cur_uart;
-                        }
-                        if cur_gic && gic_base == 0 {
-                            gic_base = cur_reg;
-                            // The CPU interface is the node's second range; a node
-                            // that has only one leaves this 0 ("not discovered").
-                            if cur_has_reg2 {
-                                gic_cpu_base = cur_reg2;
-                            }
-                        }
-                        if cur_rtc && rtc_base == 0 {
-                            rtc_base = cur_reg;
-                        }
-                    }
-                    depth -= 1;
-                    if depth < 2 {
-                        in_memory = false;
-                    }
-                }
-                FDT_PROP => {
-                    let len = be32(base, p) as usize;
-                    p += 4;
-                    let nameoff = be32(base, p) as usize;
-                    p += 4;
-                    let val = p;
-                    let pn = off_strings + nameoff;
-                    if depth == 1 && name_eq(base, pn, b"#address-cells") && len == 4 {
-                        addr_cells = be32(base, val);
-                    } else if depth == 1 && name_eq(base, pn, b"#size-cells") && len == 4 {
-                        size_cells = be32(base, val);
-                    } else if depth == 1 && name_eq(base, pn, b"model") {
-                        let raw = if len > 0 { len - 1 } else { 0 };
-                        let n = raw.min(MODEL_CAP);
-                        let dst = core::ptr::addr_of_mut!(MODEL) as *mut u8;
-                        for i in 0..n {
-                            *dst.add(i) = *((base + val + i) as *const u8);
-                        }
-                        MODEL_LEN = n;
-                    } else if depth == 1 && name_eq(base, pn, b"compatible") {
-                        // A `compatible` is a list of NUL-terminated names. Store it
-                        // with the separators turned into commas so it is one
-                        // printable string, and so a substring match for one name
-                        // still works — the boundaries carry no extra meaning here.
-                        let raw = if len > 0 { len - 1 } else { 0 };
-                        let n = raw.min(COMPAT_CAP);
-                        let dst = core::ptr::addr_of_mut!(COMPAT) as *mut u8;
-                        for i in 0..n {
-                            let c = *((base + val + i) as *const u8);
-                            *dst.add(i) = if c == 0 { b',' } else { c };
-                        }
-                        COMPAT_LEN = n;
-                    } else if in_memory && name_eq(base, pn, b"reg") && len >= 8 {
-                        let mut o = val;
-                        for _ in 0..addr_cells {
-                            ram_base = (ram_base << 32) | be32(base, o) as u64;
-                            o += 4;
-                        }
-                        for _ in 0..size_cells {
-                            ram_size = (ram_size << 32) | be32(base, o) as u64;
-                            o += 4;
-                        }
-                    } else if depth == 2 && name_eq(base, pn, b"compatible") {
-                        // Name the UART *part* in board.rs's vocabulary. `arm,pl011`
-                        // is the ARM PrimeCell; `snps,dw-apb-uart` / `ns16550a` /
-                        // `8250` are all the 16550-class part `uart_ns16550.rs`
-                        // drives — the distinction the base address cannot carry.
-                        if mem_contains(base, val, len, b"pl011") {
-                            cur_uart = "PL011";
-                        } else if mem_contains(base, val, len, b"dw-apb-uart")
-                            || mem_contains(base, val, len, b"ns16550")
-                            || mem_contains(base, val, len, b"8250")
-                        {
-                            cur_uart = "8250dw";
-                        }
-                        if mem_contains(base, val, len, b"gic") {
-                            cur_gic = true;
-                        }
-                        if mem_contains(base, val, len, b"pl031") {
-                            cur_rtc = true;
-                        }
-                    } else if depth == 2 && name_eq(base, pn, b"reg") && len >= 8 {
-                        // First address in the node's reg, using root cell sizes.
-                        let mut o = val;
-                        let mut a = 0u64;
-                        for _ in 0..addr_cells {
-                            a = (a << 32) | be32(base, o) as u64;
-                            o += 4;
-                        }
-                        cur_reg = a;
-                        cur_has_reg = true;
-                        // A `reg` is a list of (address, size) ranges in root cell
-                        // sizes. Keep the second one too: the GICv2 node carries its
-                        // distributor and CPU-interface windows in exactly that form,
-                        // and taking only the first is what left `gic.rs` half on the
-                        // compile-time map until milestone 2.727.
-                        let range = (addr_cells + size_cells) as usize * 4;
-                        if range > 0 && len >= range * 2 {
-                            let mut o2 = val + range;
-                            let mut b = 0u64;
-                            for _ in 0..addr_cells {
-                                b = (b << 32) | be32(base, o2) as u64;
-                                o2 += 4;
-                            }
-                            cur_reg2 = b;
-                            cur_has_reg2 = true;
-                        }
-                    }
-                    p += align4(len);
-                }
-                FDT_NOP => {}
-                FDT_END => break,
-                _ => break,
-            }
+        let hdr = core::slice::from_raw_parts(base as *const u8, 40);
+        let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let totalsize = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if magic != crate::fdt_parse::FDT_MAGIC || !(40..=4 * 1024 * 1024).contains(&totalsize) {
+            return;
         }
+        let start_page = base & !0xFFF;
+        let end_page = base.saturating_add(totalsize).saturating_add(0xFFF) & !0xFFF;
+        let mut p = start_page;
+        while p < end_page {
+            if !crate::paging::translates(p) {
+                return;
+            }
+            p += 0x1000;
+        }
+        let blob = core::slice::from_raw_parts(base as *const u8, totalsize);
+        let parsed = crate::fdt_parse::parse_blob(blob);
+        if !parsed.valid {
+            return;
+        }
+
+        let mlen = parsed.model_len.min(MODEL_CAP);
+        MODEL[..mlen].copy_from_slice(&parsed.model[..mlen]);
+        MODEL_LEN = mlen;
+
+        let clen = parsed.compat_len.min(COMPAT_CAP);
+        COMPAT[..clen].copy_from_slice(&parsed.compat[..clen]);
+        COMPAT_LEN = clen;
+
+        FRAMEBUFFER = parsed.fb;
+        INTC_PART = parsed.intc_part;
+        UART_SHIFT = parsed.uart_shift;
         INFO = Info {
             valid: true,
-            ram_base,
-            ram_size,
-            uart_base,
-            gic_base,
-            gic_cpu_base,
-            rtc_base,
-            uart_kind,
+            ram_base: parsed.ram_base,
+            ram_size: parsed.ram_size,
+            uart_base: parsed.uart_base,
+            gic_base: parsed.intc_base,
+            gic_cpu_base: parsed.intc_cpu_base,
+            rtc_base: parsed.rtc_base,
+            uart_kind: parsed.uart_part.as_str(),
             reference,
         };
     }
@@ -384,6 +181,21 @@ pub fn root_compat() -> &'static str {
         let s = core::slice::from_raw_parts(core::ptr::addr_of!(COMPAT) as *const u8, COMPAT_LEN);
         core::str::from_utf8(s).unwrap_or("")
     }
+}
+
+pub fn framebuffer() -> Option<crate::fdt_parse::FdtFramebuffer> {
+    // SAFETY: scalar read of Copy Option written once during parse_ptr.
+    unsafe { FRAMEBUFFER }
+}
+
+pub fn intc_part() -> crate::fdt_parse::IntcPart {
+    // SAFETY: scalar read written once during parse_ptr.
+    unsafe { INTC_PART }
+}
+
+pub fn uart_shift() -> u8 {
+    // SAFETY: scalar read written once during parse_ptr.
+    unsafe { UART_SHIFT }
 }
 
 // `ram_end_or()` lived here until 2.731: a raw "tree's RAM end, else this fallback"

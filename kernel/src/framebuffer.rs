@@ -264,9 +264,38 @@ pub fn set_console(on: bool) {
     }
 }
 
-/// Configure `ramfb` and draw the splash. Returns false (gracefully) if no
-/// `ramfb` device is present (e.g. the serial-only smoke-test invocation).
+/// Flush rows `[y0, y1)` of the software 640x480 framebuffer to Apple Silicon SimpleFB when active.
+pub fn sync_simplefb_rows(y0: usize, y1: usize) {
+    #[cfg(feature = "board-m1")]
+    if crate::simplefb::is_active() {
+        let y0 = y0.min(HEIGHT);
+        let y1 = y1.min(HEIGHT);
+        if y1 > y0 {
+            // SAFETY: `FB` is statically allocated and single-writer under main console/desktop.
+            let s = unsafe { core::slice::from_raw_parts(pixels(), WIDTH * HEIGHT) };
+            let _ = crate::simplefb::present_rows(s, WIDTH, HEIGHT, y0, y1);
+        }
+    }
+    #[cfg(not(feature = "board-m1"))]
+    let _ = (y0, y1);
+}
+
+/// Flush the software 640x480 framebuffer to Apple Silicon SimpleFB when active (`board-m1`).
+pub fn sync_simplefb() {
+    sync_simplefb_rows(0, HEIGHT);
+}
+
+/// Configure `ramfb` (or Apple SimpleFB on `board-m1`) and draw the splash. Returns false (gracefully) if no
+/// display device is present (e.g. the serial-only smoke-test invocation).
 pub fn init() -> bool {
+    #[cfg(feature = "board-m1")]
+    if crate::simplefb::is_active() {
+        console_init();
+        sync_simplefb();
+        crate::kprintln!("[fb] simplefb {}x{} — framebuffer console live", WIDTH, HEIGHT);
+        return true;
+    }
+
     let sel = match fwcfg::find_file("etc/ramfb") {
         Some(s) => s,
         None => {
@@ -359,6 +388,7 @@ pub fn brand_splash() {
     fill_rect(0, HEIGHT - 2, WIDTH, 2, gold_word);
     fill_rect(0, 0, 2, HEIGHT, gold_word);
     fill_rect(WIDTH - 2, 0, 2, HEIGHT, gold_word);
+    sync_simplefb();
 }
 
 // --- Framebuffer text console ----------------------------------------------
@@ -409,14 +439,35 @@ fn console_init() {
 pub fn console_write(s: &str) {
     crate::desk::term_feed(s); // the desktop's Terminal shows the shell (desk.rs)
     // SAFETY: callers hold IRQs masked (uart::_print), single core → no aliasing.
-    unsafe {
+    let (y0, y1) = unsafe {
         if !CON_ON {
             return;
         }
+        let mut min_row = CROW;
+        let mut max_row = CROW;
+        let mut scrolled = false;
         for &c in s.as_bytes() {
+            let prev_row = CROW;
+            let prev_col = CCOL;
             con_putc(c);
+            if CROW < min_row {
+                min_row = CROW;
+            }
+            if CROW > max_row {
+                max_row = CROW;
+            }
+            let wrapped = c != b'\r' && c != 0x08 && prev_col >= CON_COLS;
+            if (c == b'\n' || wrapped) && prev_row + 1 >= CON_ROWS {
+                scrolled = true;
+            }
         }
-    }
+        if scrolled {
+            (CON_Y, CON_Y + CON_ROWS * CH)
+        } else {
+            (CON_Y + min_row * CH, CON_Y + (max_row + 1) * CH)
+        }
+    };
+    sync_simplefb_rows(y0, y1);
 }
 
 unsafe fn con_putc(c: u8) {

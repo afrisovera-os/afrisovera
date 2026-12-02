@@ -1346,6 +1346,13 @@ fn spine() {
     cut_frame(cx - 7, cy - 6, 14, 14, 4, 4, 4, 4, c);
     rect(cx - 2, cy - 7, 4, 3, NIGHT); // the ring's gap
     rect(cx - 1, cy - 9, 2, 8, c); // the bar
+    if super::recording() {
+        let rw = (body - 6).max(24);
+        let ry = H() - 180;
+        chip(3, ry, rw, 14, 3, RED);
+        let rb = lang::t(lang::Msg::RecBadgeShort);
+        text(3 + (rw - text_w(rb, 1)) / 2, ry + 3, rb, TEXT, 1);
+    }
 }
 
 // ---- The trial mark (safe updates U4; the architect's note 1 and the desk designer's look, 15 Nov 2026) ----
@@ -1565,6 +1572,17 @@ fn bar() {
         power_net(x + 2, mid_y + 3, x + 4, mid_y - 15);
     } else {
         power_net(W() - 150, mid_y - 6, W() - 190, mid_y - 6);
+    }
+    if super::recording() {
+        let rw = 30;
+        let rx = match trial_layout() {
+            Some((tx, _, _, _)) if matches!(trial_place(), Some(TrialPlace::Bell)) => (tx - rw - 4).max(4),
+            _ => (bar_right_x() - rw - 4).max(4),
+        };
+        let ry = top + WEAVE + 2;
+        chip(rx, ry, rw, 12, 2, RED);
+        let rb = lang::t(lang::Msg::RecBadgeShort);
+        text(rx + (rw - text_w(rb, 1)) / 2, ry + 2, rb, TEXT, 1);
     }
 }
 
@@ -2541,16 +2559,22 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
             _ => {
                 head(y + 62, lang::t(lang::Msg::CloudTabNetAi));
                 draw_svc_row(y + 84, lang::Msg::CloudSvcWall, wall_up);
-                draw_svc_row(y + 106, lang::Msg::CloudSvcSpot, spot_up);
-                let mut jl = Line::new();
-                jl.f(lang::Msg::CloudAiJobs, &[lang::Arg::G(super::cloud_ai_jobs() as u64)]);
-                text(x + 14, y + 130, jl.get(), DIM, 1);
+                rect(x + 14, y + 109, 5, 5, if spot_up { GREEN } else if s.cloud_enabled { GOLD_DEEP } else { DIM });
+                text(x + 26, y + 106, lang::t(lang::Msg::CloudSvcSpot), TEXT, 1);
+                switch(x + w - 50, y + 103, spot_up);
+                let vpn_up = super::cloud_vpn_active();
+                rect(x + 14, y + 134, 5, 5, if vpn_up { GREEN } else { DIM });
+                text(x + 26, y + 131, lang::t(lang::Msg::CloudSvcVpn), TEXT, 1);
+                switch(x + w - 50, y + 128, vpn_up);
                 label(y + 157, lang::t(lang::Msg::CloudAiWorker));
                 switch(x + w - 50, y + 154, s.cloud_ai_worker || ai_live);
                 draw_action_btn(182, SURFACE2, GOLD_DEEP, TEXT, lang::Msg::CloudAiStatus);
+                let mut jl = Line::new();
+                jl.f(lang::Msg::CloudAiJobs, &[lang::Arg::G(super::cloud_ai_jobs() as u64)]);
+                text(x + 14, y + 206, jl.get(), DIM, 1);
                 if let Some(nm) = s.cloud_notice {
                     let (nf, _) = fit(lang::t(nm), (w - 28).max(80), 1);
-                    text(x + 14, y + 214, nf, GOLD_PALE, 1);
+                    text(x + 14, y + 220, nf, GOLD_PALE, 1);
                 }
             }
         }
@@ -3140,9 +3164,11 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
         lang::Msg::CloudSvcLink,
         lang::Msg::CloudSvcSync,
         lang::Msg::CloudSvcSpot,
+        lang::Msg::CloudSvcVpn,
     ] {
         check(name(m), w_of(m), cw_narrow - 48 - max_st);
     }
+    check(name(lang::Msg::AfrifindLocked), w_of(lang::Msg::AfrifindLocked), (afrifind_lock_box().2 - 20).max(16));
     check(name(lang::Msg::CloudAiJobs), w_of(lang::Msg::CloudAiJobs), cw_narrow - 40);
     let sr = super::scale_pill_rects(cw_narrow);
     check(name(lang::Msg::SetScale), w_of(lang::Msg::SetScale), sr[0].0 - 20);
@@ -3188,6 +3214,29 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
     ] {
         check(name(m), w_of(m), cw_narrow - 28);
     }
+    // W17-D desktop utilities (fits 360px portrait and upright 36px Spine)
+    check(name(lang::Msg::RecBadgeShort), w_of(lang::Msg::RecBadgeShort), SPINE_P - WEAVE - 6);
+    check(name(lang::Msg::ShotNone), w_of(lang::Msg::ShotNone), 312);
+    let (_, _, kw, _) = super::kazi_box();
+    check(name(lang::Msg::KaziTitle), w_of(lang::Msg::KaziTitle), kw - 72);
+    for m in [lang::Msg::KaziAll, lang::Msg::KaziOpen, lang::Msg::KaziDone] {
+        check(name(m), w_of(m), (kw - 36) / 3 - 6);
+    }
+    check(name(lang::Msg::KaziNone), w_of(lang::Msg::KaziNone), kw - 28);
+    check(name(lang::Msg::KaziClose), w_of(lang::Msg::KaziClose), (super::kazi_close_rect().2 - 6).max(16));
+    check(name(lang::Msg::PichaTitle), w_of(lang::Msg::PichaTitle), 56);
+    let ptool_w = (super::picha_tool_rects()[0].2 - 4).max(16);
+    for m in [
+        lang::Msg::PichaBrush,
+        lang::Msg::PichaBox,
+        lang::Msg::PichaRedact,
+        lang::Msg::PichaFlipShort,
+        lang::Msg::PichaInvertShort,
+        lang::Msg::PichaSave,
+    ] {
+        check(name(m), w_of(m), ptool_w);
+    }
+    check(name(lang::Msg::PichaClose), w_of(lang::Msg::PichaClose), (super::picha_close_rect().2 - 6).max(16));
 }
 
 /// The Circle (the launcher): an octagon with the monument at its centre and the apps
@@ -3349,6 +3398,123 @@ fn notes_panel() {
     }
 }
 
+fn kazi_panel() {
+    let s = st();
+    let (x, y, w, h) = super::kazi_box();
+    shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
+    cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
+    text(x + 14, y + 10, lang::t(lang::Msg::KaziTitle), GOLD, 1);
+    let (cx, cy, cw, ch) = super::kazi_close_rect();
+    chip(cx, cy, cw, ch, 3, SURFACE2);
+    cut_frame(cx, cy, cw, ch, 3, 3, 3, 3, LINE);
+    let (clbl, _) = fit(lang::t(lang::Msg::KaziClose), (cw - 6).max(16), 1);
+    text(cx + (cw - text_w(clbl, 1)) / 2, cy + 4, clbl, TEXT, 1);
+
+    let filters = [lang::Msg::KaziAll, lang::Msg::KaziOpen, lang::Msg::KaziDone];
+    let frects = super::kazi_filter_rects();
+    for (i, &fr) in frects.iter().enumerate() {
+        let sel = s.kazi_filter as usize == i;
+        chip(fr.0, fr.1, fr.2, fr.3, 3, if sel { GOLD_DARK } else { SURFACE2 });
+        cut_frame(fr.0, fr.1, fr.2, fr.3, 3, 3, 3, 3, if sel { GOLD } else { LINE });
+        let (lbl, _) = fit(lang::t(filters[i]), (fr.2 - 6).max(16), 1);
+        text(fr.0 + (fr.2 - text_w(lbl, 1)) / 2, fr.1 + 4, lbl, if sel { GOLD_PALE } else { TEXT }, 1);
+    }
+
+    let max_rows = ((h - 62) / 22).max(1) as usize;
+    let mut drawn = 0usize;
+    super::kazi_for_each_visible(s.kazi_filter, max_rows, &mut |row, done, prio, txt| {
+        let ry = y + 54 + row as i32 * 22;
+        cut_frame(x + 14, ry + 2, 10, 10, 2, 2, 2, 2, if done { GREEN } else { LINE });
+        if done {
+            rect(x + 16, ry + 4, 6, 6, GREEN);
+        }
+        if prio {
+            rect(x + 28, ry + 1, 3, 12, GOLD);
+        }
+        let (shown, _) = fit(txt, (w - 50).max(40), 1);
+        text(x + 36, ry + 2, shown, if done { DIM } else { TEXT }, 1);
+        rect(x + 14, ry + 19, w - 28, 1, LINE);
+        drawn += 1;
+    });
+    if drawn == 0 {
+        text(x + 14, y + 60, lang::t(lang::Msg::KaziNone), DIM, 1);
+    }
+}
+
+fn picha_panel() {
+    let (ps_open, _, tool, color, pw_img, ph_img) = super::picha_snap();
+    if !ps_open {
+        return;
+    }
+    let (x, y, w, h) = super::picha_box();
+    shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
+    cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
+    let (pt, _) = fit(lang::t(lang::Msg::PichaTitle), 56, 1);
+    text(x + 12, y + 11, pt, GOLD, 1);
+
+    let sw_rects = super::picha_swatch_rects();
+    for (i, &sr) in sw_rects.iter().enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        let c = crate::picha::PALETTE[i];
+        #[cfg(not(target_arch = "x86_64"))]
+        let c = TEXT;
+        rect(sr.0, sr.1, sr.2, sr.3, c);
+        cut_frame(sr.0, sr.1, sr.2, sr.3, 1, 1, 1, 1, if color as usize == i { GOLD_PALE } else { LINE });
+    }
+
+    let (cx, cy, cw, ch) = super::picha_close_rect();
+    chip(cx, cy, cw, ch, 3, SURFACE2);
+    cut_frame(cx, cy, cw, ch, 3, 3, 3, 3, LINE);
+    let (clbl, _) = fit(lang::t(lang::Msg::PichaClose), (cw - 6).max(16), 1);
+    text(cx + (cw - text_w(clbl, 1)) / 2, cy + 4, clbl, TEXT, 1);
+
+    let tools = [
+        lang::Msg::PichaBrush,
+        lang::Msg::PichaBox,
+        lang::Msg::PichaRedact,
+        lang::Msg::PichaFlipShort,
+        lang::Msg::PichaInvertShort,
+        lang::Msg::PichaSave,
+    ];
+    let trects = super::picha_tool_rects();
+    for (i, &tr) in trects.iter().enumerate() {
+        let sel = i < 3 && tool as usize == i;
+        chip(tr.0, tr.1, tr.2, tr.3, 3, if sel { GOLD_DARK } else { SURFACE2 });
+        cut_frame(tr.0, tr.1, tr.2, tr.3, 3, 3, 3, 3, if sel { GOLD } else { LINE });
+        let (lbl, _) = fit(lang::t(tools[i]), (tr.2 - 4).max(12), 1);
+        text(tr.0 + (tr.2 - text_w(lbl, 1)) / 2, tr.1 + 4, lbl, if sel { GOLD_PALE } else { TEXT }, 1);
+    }
+
+    let (vx, vy, vw, vh) = super::picha_canvas_rect();
+    rect(vx, vy, vw, vh, TERM_BG);
+    cut_frame(vx - 1, vy - 1, vw + 2, vh + 2, 0, 0, 0, 0, LINE);
+    let _ = (pw_img, ph_img);
+    #[cfg(target_arch = "x86_64")]
+    if let Some((px, iw, ih)) = crate::picha::pixels_ref() {
+        for dy in 0..vh {
+            let iy = ((dy as usize * ih) / vh.max(1) as usize).min(ih - 1);
+            let row = &px[iy * iw..(iy + 1) * iw];
+            let mut dx = 0i32;
+            while dx < vw {
+                let ix0 = ((dx as usize * iw) / vw.max(1) as usize).min(iw - 1);
+                let col = row[ix0] & 0x00FF_FFFF;
+                let mut end = dx + 1;
+                while end < vw {
+                    let ix1 = ((end as usize * iw) / vw.max(1) as usize).min(iw - 1);
+                    if (row[ix1] & 0x00FF_FFFF) != col {
+                        break;
+                    }
+                    end += 1;
+                }
+                rect(vx + dx, vy + dy, end - dx, 1, col);
+                dx = end;
+            }
+        }
+    }
+}
+
 /// A panel's box with what its shadow can touch (the notifications list, the Circle).
 pub(super) fn panel_box(b: Rect) -> Rect {
     if look::soft() && !st().touch {
@@ -3443,6 +3609,12 @@ pub(super) fn draw() {
     if s.notes_open {
         notes_panel();
     }
+    if s.kazi_open {
+        kazi_panel();
+    }
+    if super::picha_snap().0 {
+        picha_panel();
+    }
     if s.launcher {
         launcher();
     }
@@ -3461,11 +3633,29 @@ pub(super) fn draw() {
         power_panel();
     }
     marks_on_top();
+    afrifind_lock_banner();
     s.frames += 1;
     let us = crate::timer::cycles().wrapping_sub(t0) * 1_000_000 / crate::timer::hz().max(1);
     // SAFETY: mainline only.
     unsafe { DRAW_US = (us, DRAW_US.1.max(us)) };
     crate::canvas::mark();
+}
+
+pub(super) fn afrifind_lock_box() -> Rect {
+    let w = (W() - 60).clamp(240, 360);
+    ((W() - w) / 2, 16, w, 34)
+}
+
+fn afrifind_lock_banner() {
+    if !super::afrifind_locked() {
+        return;
+    }
+    let (x, y, w, h) = afrifind_lock_box();
+    shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x22_0D_0D, if look::glass() { look::GLASS_ALPHA } else { 255 });
+    cut_frame(x, y, w, h, CUT, 0, CUT, 0, RED);
+    let (lbl, _) = fit(lang::t(lang::Msg::AfrifindLocked), (w - 20).max(40), 1);
+    text(x + (w - text_w(lbl, 1)) / 2, y + 12, lbl, GOLD_PALE, 1);
 }
 
 /// The last and the worst whole-desktop draw, in microseconds (`desk perf`).
@@ -3518,6 +3708,14 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
                 notes_panel();
                 layers += 1;
             }
+            if s.kazi_open && touches(panel_box(kazi_box()), r) {
+                kazi_panel();
+                layers += 1;
+            }
+            if super::picha_snap().0 && touches(panel_box(picha_box()), r) {
+                picha_panel();
+                layers += 1;
+            }
         }
         if s.launcher && (touches(panel_box(launcher_box()), r) || touches(grow(circle_info_box(), 4), r)) {
             launcher();
@@ -3539,6 +3737,9 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
         // the power panel last, opaque: its words are never under glass (the architect, 14 Nov)
         if s.power > 0 && touches(panel_box(power_box()), r) {
             power_panel();
+        }
+        if super::afrifind_locked() && touches(panel_box(afrifind_lock_box()), r) {
+            afrifind_lock_banner();
         }
         marks_on_top();
     }

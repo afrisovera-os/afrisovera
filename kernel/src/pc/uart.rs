@@ -122,7 +122,7 @@ unsafe fn put(b: u8) -> bool {
 // last HIST lines, and Up/Down (from ps2.rs and xhci.rs) put DEL bytes for the line being
 // typed and then the recalled line into the ring, as if they had been typed.
 const HIST: usize = 16;
-const LINE: usize = 127; // shell.rs MAX_LINE - 1: the longest line read_line keeps
+const LINE: usize = 255; // shell.rs MAX_LINE - 1: the longest line read_line keeps
 static mut CUR: [u8; LINE] = [0; LINE];
 static mut CUR_LEN: usize = 0;
 static mut HBUF: [[u8; LINE]; HIST] = [[0; LINE]; HIST];

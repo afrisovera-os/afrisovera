@@ -344,6 +344,46 @@ pub fn windows_command(name: &str) {
     crate::kprintln!("win {}: not in this build (test images with the win0 feature only)", name);
 }
 
+#[cfg(feature = "mac0")]
+static MAC_BRIDGE: &[u8] = include_bytes!(env!("DARAJA_MAC_BRIDGE_BIN"));
+#[cfg(feature = "mac0")]
+static MAC_BUNDLE_HELLO1: &[u8] = include_bytes!(concat!(env!("DARAJA_MAC_BUNDLE_DIR"), "/mac_hello1.cpio"));
+#[cfg(feature = "mac0")]
+static MAC_BUNDLE_FILE1: &[u8] = include_bytes!(concat!(env!("DARAJA_MAC_BUNDLE_DIR"), "/mac_file1.cpio"));
+#[cfg(feature = "mac0")]
+static MAC_BUNDLE_HEAP_TIME1: &[u8] = include_bytes!(concat!(env!("DARAJA_MAC_BUNDLE_DIR"), "/mac_heap_time1.cpio"));
+#[cfg(feature = "mac0")]
+static MAC_BUNDLE_WX_RAWSYS1: &[u8] = include_bytes!(concat!(env!("DARAJA_MAC_BUNDLE_DIR"), "/mac_wx_rawsys1.cpio"));
+
+/// The shell's `mac <name>` (PC only, shell_pc.rs): run one of the M1 test programs through daraja-mac.
+pub fn mac_command(name: &str) {
+    #[cfg(feature = "mac0")]
+    {
+        let bundle: &[u8] = match name {
+            "mac_hello1" => MAC_BUNDLE_HELLO1,
+            "mac_file1" => MAC_BUNDLE_FILE1,
+            "mac_heap_time1" => MAC_BUNDLE_HEAP_TIME1,
+            "mac_wx_rawsys1" => MAC_BUNDLE_WX_RAWSYS1,
+            _ => {
+                crate::kprintln!("mac: type mac_hello1, mac_file1, mac_heap_time1, or mac_wx_rawsys1");
+                return;
+            }
+        };
+        crate::kprintln!("[daraja] mac {}: begin (bridge {} bytes, bundle {} bytes)", name, MAC_BRIDGE.len(), bundle.len());
+        TRACE.store(bundle_has(bundle, b"daraja/trace"), Ordering::Relaxed);
+        if proc::spawn_pair(MAC_BRIDGE, proc::PERS_DARWIN_X86_64, bundle).is_none() {
+            TRACE.store(false, Ordering::Relaxed);
+            crate::kprintln!("[daraja] mac {}: the pair was not spawned (reason above)", name);
+            return;
+        }
+        proc::run_all();
+        TRACE.store(false, Ordering::Relaxed);
+        crate::kprintln!("[daraja] mac {}: end", name);
+    }
+    #[cfg(not(feature = "mac0"))]
+    crate::kprintln!("mac {}: not in this build (test images with the mac0 feature only)", name);
+}
+
 /// `int 0x80` from a foreign process: refused, before any Mansa call can run (AFR-0001 7.7).
 pub fn int80_refused(slot: usize, f: &TrapFrame) {
     INT80_REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -628,12 +668,12 @@ pub fn selftest() {
     let with_cap = proc::spawn_as(code, &[(0, proc::RIGHT_SEND)], &[], false, LINUX, 0, 0, 0x2).is_none();
     let cell = [proc::Grant::Cell { title: b"daraja (test)" }];
     let with_grant = proc::spawn_as(code, &[], &cell, false, LINUX, 0, 0, 0x2).is_none();
-    let darwin = proc::spawn_as(code, &[], &[], false, 3, 0, 0, 0x2).is_none();
-    let unknown = proc::spawn_as(code, &[], &[], false, 4, 0, 0, 0x2).is_none();
+    let p4 = proc::spawn_as(code, &[], &[], false, 4, 0, 0, 0x2).is_none();
+    let p5 = proc::spawn_as(code, &[], &[], false, 5, 0, 0, 0x2).is_none();
     run(); // nothing should be there to run
-    t.check(with_cap && with_grant && darwin && unknown, format_args!(
-        "refused: a foreign process with a handle {}, with a grant {}, personality 3 {}, personality 4 {}",
-        with_cap, with_grant, darwin, unknown
+    t.check(with_cap && with_grant && p4 && p5, format_args!(
+        "refused: a foreign process with a handle {}, with a grant {}, personality 4 {}, personality 5 {}",
+        with_cap, with_grant, p4, p5
     ));
 
     // 9. step 2: the pair, the memory vectors, the call channel, the ends

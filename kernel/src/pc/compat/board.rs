@@ -61,6 +61,11 @@ pub fn resolved() -> Resolved {
     Resolved { uart: UART_BASE, gic_dist: 0, rtc: RTC_SHADOW.as_ptr() as usize }
 }
 
+/// Read CMOS seconds counter cleanly when shared `shell.rs` invokes `board::read_rtc_secs()`.
+pub fn read_rtc_secs() -> u64 {
+    crate::cmos::epoch()
+}
+
 fn row(label: &str, v: usize, what: &str) {
     if v == 0 {
         crate::kprintln!("  {:<16} none         {}", label, what);

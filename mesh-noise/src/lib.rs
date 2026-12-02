@@ -408,6 +408,21 @@ impl CipherState {
         self.n += 1;
         Some(p)
     }
+    /// Encrypt using an explicit caller-managed packet `nonce` (for UDP datagram tunnels with anti-replay),
+    /// refusing the reserved `u64::MAX` rekey nonce (review P5).
+    pub fn encrypt_with_nonce(&self, nonce: u64, ad: &[u8], pt: &[u8]) -> Option<Vec<u8>> {
+        if nonce == u64::MAX {
+            return None;
+        }
+        aead_seal(&self.k, nonce, ad, pt)
+    }
+    /// Decrypt using an explicit packet `nonce` without advancing internal sequential counter state.
+    pub fn decrypt_with_nonce(&self, nonce: u64, ad: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
+        if nonce == u64::MAX {
+            return None;
+        }
+        aead_open(&self.k, nonce, ad, ct)
+    }
     /// Noise Rekey (review P5): derive a fresh key without advancing the nonce. AFR-0009 section 4.2 rekeys
     /// after 10000 messages or 1 hour; call this before the nonce nears exhaustion.
     pub fn rekey(&mut self) {

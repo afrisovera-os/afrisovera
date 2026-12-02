@@ -1120,15 +1120,29 @@ pub(crate) const NET_BINDS: &[Part] = &[
 ];
 pub(crate) const AUDIO_BINDS: &[Part] =
     &[usb_class(1, 1, 0, 3, "USB Audio Class 1, control"), usb_class(1, 2, 0, 3, "USB Audio Class 1, streaming")];
-/// FTDI chips by id, the chip's name as the part's name.
+/// USB serial devices by id and CDC-ACM class (`W17-C`). Note: CDC-ACM explicitly excludes
+/// protocol `0xFF` (`RNDIS` belongs to `NET_BINDS`).
 pub(crate) const SERIAL_BINDS: &[Part] = &[
     usb_id(0x0403, 0x6001, "FT232R/FT232BM"),
     usb_id(0x0403, 0x6010, "FT2232"),
     usb_id(0x0403, 0x6011, "FT4232"),
     usb_id(0x0403, 0x6014, "FT232H"),
     usb_id(0x0403, 0x6015, "FT-X"),
+    usb_id(0x10C4, 0xEA60, "CP2102/CP210x"),
+    usb_id(0x10C4, 0xEA70, "CP2105 Dual"),
+    usb_id(0x10C4, 0xEA71, "CP2108 Quad"),
+    usb_id(0x1A86, 0x7523, "CH340"),
+    usb_id(0x1A86, 0x5523, "CH341"),
+    usb_id(0x067B, 0x2303, "PL2303"),
+    usb_id(0x067B, 0x23A3, "PL2303GC"),
+    usb_class(0x02, 0x02, 0x00, 7, "CDC-ACM Serial"),
+    usb_class(0x02, 0x02, 0x01, 7, "CDC-ACM AT Serial"),
+    usb_class(0x02, 0x02, 0x02, 7, "CDC-ACM Serial (V.250)"),
 ];
-pub(crate) const BT_BINDS: &[Part] = &[usb_class(0xE0, 1, 1, 7, "Bluetooth HCI")];
+pub(crate) const BT_BINDS: &[Part] = &[
+    usb_id(0x8087, 0x0033, "Intel AX211 Bluetooth"),
+    usb_class(0xE0, 1, 1, 7, "Bluetooth HCI"),
+];
 pub(crate) const VIDEO_BINDS: &[Part] = &[usb_class(0x0E, 1, 0, 3, "USB Video Class")];
 /// Every USB function driver and its table, in the walk's order, for hwscan's class verdict.
 pub(crate) const USB_TABLES: &[(&str, &[Part])] = &[
@@ -5311,14 +5325,12 @@ pub fn net_recv(dst: &mut [u8]) -> Option<usize> {
     net_recv_on(0, dst)
 }
 
-// --- USB serial cables (FTDI FT232R/FT232H/FT2232/FT4232/FT-X): a console for PCs without COM1 ---
-// No PC or laptop sold in years has a COM1 header, so on real hardware the boot log and the
-// shell were on the screen only: nothing to copy from when bring-up goes wrong. A cheap
-// USB-to-serial cable (most use an FTDI chip) plugged into the PC and another computer gives
-// both: every console line is sent to it (as COM1's are) and what is typed on the far end
-// reaches the shell (as a USB keyboard's keys do). 115200 baud, 8 data bits, no parity, one
-// stop bit, as COM1. FTDI's bulk IN packets each start with two modem/line status bytes; its
-// bulk OUT data is raw. (Linux drivers/usb/serial/ftdi_sio.c; FTDI AN232B-04/05.)
+// --- Universal USB serial cables (`FTDI`, `CDC-ACM`, `CP210x`, `CH340`, `PL2303`): a console for PCs without COM1 ---
+// No PC or laptop sold in years has a COM1 header, so on real hardware the boot log and the shell were on the screen
+// only: nothing to copy from when bring-up goes wrong. USB-to-serial adapters plugged into the PC mirror every console
+// line (115200 8N1, as COM1) and feed far-end input back to the shell. FTDI's bulk IN packets prepend two modem/line
+// status bytes (AN232B-04/05); CDC-ACM, CP210x, CH340, and PL2303 follow USB-IF CDC PSTN v1.2 and OpenBSD/FreeBSD
+// ISC/BSD `uchcom(4)`/`uslcom(4)`/`uplcom(4)` protocol specifications with raw bulk IN payloads.
 const SER_Q: usize = 16384;
 static mut SER_RING: Ring<NXFER> = Ring([TRB0; NXFER]); // bulk OUT
 static mut PSER: Prod = Prod { idx: 0, cycle: 1 };
@@ -5334,73 +5346,69 @@ static mut SER_D: usize = 0;
 static mut SER_DIN: u32 = 0;
 static mut SER_DOUT: u32 = 0;
 static mut SER_MPSI: u32 = 64;
+static mut SER_KIND: crate::usb_serial_proto::SerialKind = crate::usb_serial_proto::SerialKind::Ftdi;
 static mut SER_INFLIGHT: bool = false;
 static mut SER_TX: u64 = 0;
 static mut SER_RX: u64 = 0;
 static mut SER_DROP: u64 = 0;
 static mut SER_ERR: u64 = 0;
 
-/// The chip's name, if `vid:pid` is an FTDI USB-serial chip (SERIAL_BINDS).
-fn ftdi_name(vid: u16, pid: u16) -> Option<&'static str> {
-    crate::hwdb::usb_part(SERIAL_BINDS, (0, 0, 0), vid, pid).map(|q| q.name)
+/// Find a matching serial chip (`FTDI`, `CP210x`, `CH340`, `PL2303`, or `CDC-ACM`) from VID:PID + config descriptors.
+fn serial_match(cfg: &[u8], vid: u16, pid: u16) -> Option<crate::usb_serial_proto::ChipMatch> {
+    if let Some(m) = crate::usb_serial_proto::classify_vid_pid(vid, pid) {
+        return Some(m);
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i + 2 <= cfg.len() && n < crate::usb_serial_proto::MAX_DESCS {
+        n += 1;
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() {
+            break;
+        }
+        if cfg[i + 1] == 4 && i + 9 <= cfg.len() {
+            if let Some(m) = crate::usb_serial_proto::classify_usb(cfg[i + 5], cfg[i + 6], cfg[i + 7], vid, pid) {
+                return Some(m);
+            }
+        }
+        i += len;
+    }
+    None
 }
 
-/// An FTDI cable: its first interface's bulk endpoints configured, the line set to 115200 8N1
-/// with DTR and RTS on and no flow control, a read queued, and the console mirrored to it.
+/// Set up any supported USB serial adapter: configure Bulk IN/OUT endpoints, run its 115200 8N1 setup, and mirror console.
 unsafe fn serial_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> bool {
-    let Some(chip) = ftdi_name(vid, pid) else { return false };
     let slot = DEVS[d].slot;
     if !control(d, 0x80, 6, 0x0200, 0, 9) {
         return false;
     }
     let total = (u16::from_le_bytes([DBUF.0[2], DBUF.0[3]]) as usize).min(512);
-    let cval = DBUF.0[5];
     if !control(d, 0x80, 6, 0x0200, 0, total as u16) {
         return false;
     }
-    // the first interface (a multi-port chip's port A) and its bulk IN / OUT endpoints
-    let (mut i, mut nif, mut ifn, mut ein, mut eout) = (0usize, 0u32, 0u8, None, None);
-    while i + 2 <= total {
-        let len = DBUF.0[i] as usize;
-        if len < 2 {
-            break;
-        }
-        match DBUF.0[i + 1] {
-            4 if i + 9 <= total => {
-                nif += 1;
-                if nif == 1 {
-                    ifn = DBUF.0[i + 2];
-                }
-            }
-            5 if nif == 1 && i + 7 <= total && DBUF.0[i + 3] & 3 == 2 => {
-                let (addr, mps) = (DBUF.0[i + 2], u16::from_le_bytes([DBUF.0[i + 4], DBUF.0[i + 5]]) as u32 & 0x7FF);
-                if addr & 0x80 != 0 {
-                    ein = ein.or(Some((addr & 0xF, mps)));
-                } else {
-                    eout = eout.or(Some((addr & 0xF, mps)));
-                }
-            }
-            _ => {}
-        }
-        i += len;
-    }
-    let (Some((epi, mpsi)), Some((epo, mpso))) = (ein, eout) else {
-        crate::kprintln!("[xhci] port {}: FTDI {} without bulk endpoints, not used", port, chip);
+    let Some(cm) = serial_match(&DBUF.0[..total], vid, pid) else {
         return false;
     };
-    if !control(d, 0x00, 9, cval as u16, 0, 0) {
+    let Some(eps) = crate::usb_serial_proto::parse_config_desc(&DBUF.0[..total], cm.kind) else {
+        crate::kprintln!("[xhci] port {}: {} {} without bulk endpoints, not used", port, cm.kind.driver_label(), cm.name);
+        return false;
+    };
+    if !control(d, 0x00, 9, eps.config_val as u16, 0, 0) {
         return false; // SET_CONFIGURATION
     }
-    // vendor requests; a multi-port chip numbers its ports from 1, a single-port one takes 0
-    let idx = if matches!(pid, 0x6010 | 0x6011) { ifn as u16 + 1 } else { 0 };
-    let line = control(d, 0x40, 0, 0, idx, 0) // SIO_RESET
-        && control(d, 0x40, 1, 0x0303, idx, 0) // SIO_SET_MODEM_CTRL: DTR and RTS on
-        && control(d, 0x40, 2, 0, idx, 0) // SIO_SET_FLOW_CTRL: none
-        && control(d, 0x40, 3, 26, idx, 0) // SIO_SET_BAUD_RATE: 3 MHz / 26 = 115200
-        && control(d, 0x40, 4, 0x0008, idx, 0); // SIO_SET_DATA: 8 bits, no parity, 1 stop bit
-    if !line {
-        return false;
+    let mut reqs = [crate::usb_serial_proto::CtrlReq::empty(); 8];
+    let nreq = crate::usb_serial_proto::line_setup_reqs(cm.kind, &eps, cm.multiport, &mut reqs);
+    for req in &reqs[..nreq] {
+        if req.data_len > 0 {
+            let dl = (req.data_len as usize).min(8);
+            DBUF.0[..dl].copy_from_slice(&req.data[..dl]);
+        }
+        let ok = control(d, req.bm_request_type, req.b_request, req.w_value, req.w_index, req.data_len as u16);
+        if !ok && cm.kind == crate::usb_serial_proto::SerialKind::Ftdi {
+            return false;
+        }
     }
+    let (epi, mpsi, epo, mpso) = (eps.ep_in, eps.mps_in as u32, eps.ep_out, eps.mps_out as u32);
     let (din, dout) = (2 * epi as u32 + 1, 2 * epo as u32);
     *addr_of_mut!(PSER) = Prod { idx: 0, cycle: 1 };
     core::ptr::write_bytes(addr_of_mut!(SER_RING) as *mut u8, 0, core::mem::size_of::<Ring<NXFER>>());
@@ -5424,7 +5432,7 @@ unsafe fn serial_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> b
     DEVS[d].dci = din;
     DEVS[d].kind = KIND_SERIAL;
     NDEVS = NDEVS.max(d + 1);
-    (SER_D, SER_PORT, SER_CTL, SER_DIN, SER_DOUT) = (d, port, CUR, din, dout);
+    (SER_D, SER_PORT, SER_CTL, SER_DIN, SER_DOUT, SER_KIND) = (d, port, CUR, din, dout, cm.kind);
     SER_MPSI = mpsi.clamp(8, 512);
     (SER_TX, SER_RX, SER_DROP, SER_ERR, SER_INFLIGHT) = (0, 0, 0, 0, false);
     SER_QH.store(SER_QT.load(Ordering::Acquire), Ordering::Release); // nothing older than the cable
@@ -5433,10 +5441,54 @@ unsafe fn serial_setup(d: usize, port: u32, speed: u32, vid: u16, pid: u16) -> b
     SER_SLOT = slot; // from here on every console line is copied to it (this one too)
     READY = true;
     crate::kprintln!(
-        "[xhci] port {}: USB serial cable {:04x}:{:04x} (FTDI {}, {} speed), slot {}, 115200 baud 8N1, bulk IN {} / OUT {}: the console is mirrored to it",
-        port, vid, pid, chip, speed_name(speed), slot, epi, epo
+        "[xhci] port {}: USB serial cable {:04x}:{:04x} ({} {}, {} speed), slot {}, 115200 baud 8N1, bulk IN {} / OUT {}: the console is mirrored to it",
+        port, vid, pid, cm.kind.driver_label(), cm.name, speed_name(speed), slot, epi, epo
     );
     true
+}
+
+/// Self-check of all five USB serial codecs (`FTDI`, `CDC-ACM`, `CP210x`, `CH340`, `PL2303`) plus `RNDIS` exclusion (`W17-C`).
+pub fn serial_selftest() {
+    use crate::usb_serial_proto::{
+        classify_usb, line_setup_reqs, parse_config_desc, unframe_rx, CtrlReq, SerialKind,
+    };
+    let mut pass = 0u32;
+    let total = 7u32;
+
+    if classify_usb(0x02, 0x02, 0xFF, 0x1234, 0x5678).is_none() {
+        pass += 1;
+    }
+    let cdc_ok = classify_usb(0x02, 0x02, 0x01, 0x2341, 0x0043).is_some_and(|m| m.kind == SerialKind::CdcAcm);
+    if cdc_ok {
+        pass += 1;
+    }
+    if classify_usb(0xFF, 0, 0, 0x10C4, 0xEA60).is_some_and(|m| m.kind == SerialKind::Cp210x) {
+        pass += 1;
+    }
+    if classify_usb(0xFF, 0, 0, 0x1A86, 0x7523).is_some_and(|m| m.kind == SerialKind::Ch340) {
+        pass += 1;
+    }
+    if classify_usb(0xFF, 0, 0, 0x067B, 0x2303).is_some_and(|m| m.kind == SerialKind::Pl2303) {
+        pass += 1;
+    }
+    let cdc_desc: &[u8] = &[
+        9, 2, 41, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 2, 2, 1, 0,
+        9, 4, 1, 0, 2, 10, 0, 0, 0,
+        7, 5, 0x82, 2, 64, 0, 0,
+        7, 5, 0x02, 2, 64, 0, 0,
+    ];
+    let mut reqs = [CtrlReq::empty(); 8];
+    if let Some(eps) = parse_config_desc(cdc_desc, SerialKind::CdcAcm) {
+        if eps.is_cdc_split && line_setup_reqs(SerialKind::CdcAcm, &eps, false, &mut reqs) == 2 {
+            pass += 1;
+        }
+    }
+    if unframe_rx(SerialKind::Ftdi, b"\x01\x60ok") == b"ok" && unframe_rx(SerialKind::CdcAcm, b"raw") == b"raw" {
+        pass += 1;
+    }
+    let ax211 = crate::hwdb::usb_part(BT_BINDS, (0xE0, 1, 1), 0x8087, 0x0033).is_some();
+    crate::kprintln!("[usb-serial] selftest: {}/{} PASS (ax211_bt={})", pass, total, ax211);
 }
 
 /// Queue one read (one packet) on the cable's bulk-IN ring.
@@ -5474,7 +5526,7 @@ unsafe fn ser_event(d: usize, ev: &Trb, cc: u32) {
         let got = (SER_MPSI as usize).saturating_sub((ev.status & 0xFF_FFFF) as usize).min(512);
         let r = &(*addr_of!(REPORT[d])).0;
         for pkt in r[..got].chunks(SER_MPSI as usize) {
-            for &b in pkt.iter().skip(2) {
+            for &b in crate::usb_serial_proto::unframe_rx(SER_KIND, pkt) {
                 crate::gps::rx(b); // to the shell, unless the cable is a GPS (gps.rs, nmea.rs)
                 SER_RX += 1;
             }

@@ -19,8 +19,17 @@ use core::fmt::{self, Write};
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// PL011 MMIO base on the QEMU `virt` board.
-const PL011_BASE: usize = crate::board::UART_BASE;
+#[inline]
+fn pl011_base() -> usize {
+    #[cfg(feature = "board-m1")]
+    {
+        crate::uart_s5l::base()
+    }
+    #[cfg(not(feature = "board-m1"))]
+    {
+        crate::board::UART_BASE
+    }
+}
 /// Data register offset (write a byte here to transmit; read to receive).
 const UART_DR: usize = 0x00;
 /// Flag register offset; bit 5 (TXFF) set = TX FIFO full, bit 4 (RXFE) = RX empty.
@@ -49,7 +58,7 @@ pub struct Uart;
 impl Uart {
     #[inline]
     fn reg(off: usize) -> *mut u32 {
-        (PL011_BASE + off) as *mut u32
+        (pl011_base() + off) as *mut u32
     }
 
     /// Transmit one byte on whichever console part this board has.
@@ -59,6 +68,11 @@ impl Uart {
             // reportable here — the facade has no error channel and every caller
             // up to `kprintln!` is infallible. Losing output beats hanging.
             let _ = crate::uart_ns16550::CONSOLE.write_byte(b);
+            return;
+        }
+        #[cfg(feature = "board-m1")]
+        if crate::board::UART_IS_S5L && !crate::uart_s5l::use_pl011() {
+            crate::uart_s5l::write_byte(b);
             return;
         }
         // SAFETY: fixed, valid MMIO addresses on the QEMU virt board; Phase 0
@@ -75,6 +89,10 @@ impl Uart {
     pub fn read_byte(&self) -> Option<u8> {
         if crate::board::UART_IS_8250 {
             return crate::uart_ns16550::CONSOLE.read_byte();
+        }
+        #[cfg(feature = "board-m1")]
+        if crate::board::UART_IS_S5L && !crate::uart_s5l::use_pl011() {
+            return crate::uart_s5l::read_byte();
         }
         // SAFETY: fixed, valid MMIO addresses on the QEMU virt board.
         unsafe {
@@ -113,6 +131,10 @@ impl Write for Uart {
 pub fn console_init() {
     if crate::board::UART_IS_8250 {
         crate::uart_ns16550::CONSOLE.init();
+    }
+    #[cfg(feature = "board-m1")]
+    if crate::board::UART_IS_S5L && !crate::uart_s5l::use_pl011() {
+        crate::uart_s5l::init_hw(crate::uart_s5l::base());
     }
 }
 
@@ -223,6 +245,10 @@ pub fn rx_isr() {
         // would land on LCR/MCR — so refuse rather than trust the caller.
         return;
     }
+    #[cfg(feature = "board-m1")]
+    if crate::board::UART_IS_S5L && !crate::uart_s5l::use_pl011() {
+        return;
+    }
     // SAFETY: fixed, valid MMIO on the virt board; runs with IRQs masked.
     unsafe {
         // ACKNOWLEDGE FIRST, THEN DRAIN — never the other way round (2.749).
@@ -238,7 +264,7 @@ pub fn rx_isr() {
         // Clearing first means such a byte is either drained by the loop below or
         // leaves its own interrupt pending for the next entry.
         loop {
-            write_volatile((PL011_BASE + UART_ICR) as *mut u32, INT_RXALL); // clear RXI + RTI
+            write_volatile(Uart::reg(UART_ICR), INT_RXALL); // clear RXI + RTI
             let mut drained = false;
             while read_volatile(Uart::reg(UART_FR)) & FR_RXFE == 0 {
                 // The PL011 puts this character's error flags in DR[11:8] — OE at
@@ -249,7 +275,7 @@ pub fn rx_isr() {
                 let dr = read_volatile(Uart::reg(UART_DR));
                 if dr & DR_OE != 0 {
                     RX_OVERRUNS.fetch_add(1, Ordering::Relaxed);
-                    write_volatile((PL011_BASE + UART_ECR) as *mut u32, 0);
+                    write_volatile(Uart::reg(UART_ECR), 0);
                 }
                 let b = dr as u8;
                 ring_push(b);
@@ -275,16 +301,20 @@ pub fn init_irq() {
         // through the hardware poll, which the 8250 driver implements.
         return;
     }
+    #[cfg(feature = "board-m1")]
+    if crate::board::UART_IS_S5L && !crate::uart_s5l::use_pl011() {
+        return;
+    }
     // SAFETY: fixed, valid MMIO on the virt board.
     unsafe {
         // Enable the 16-deep RX FIFO so a burst of typed bytes (e.g. a pasted or
         // fast-sent command) is buffered in hardware instead of overrunning the
         // 1-byte holding register between interrupts.
-        let lcrh = (PL011_BASE + UART_LCRH) as *mut u32;
+        let lcrh = Uart::reg(UART_LCRH);
         write_volatile(lcrh, read_volatile(lcrh) | LCRH_FEN);
         // Unmask RX (FIFO trigger level) and RX-timeout (drains the last few
         // bytes that never reach the trigger level) interrupts.
-        let imsc = (PL011_BASE + UART_IMSC) as *mut u32;
+        let imsc = Uart::reg(UART_IMSC);
         write_volatile(imsc, read_volatile(imsc) | INT_RXALL);
     }
     RX_IRQ_ON.store(true, Ordering::Release);

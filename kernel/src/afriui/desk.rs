@@ -27,6 +27,8 @@ pub mod cell_abi; // the cell window ABI, one copy for nia.rs and the desk (afri
 #[cfg(target_arch = "x86_64")]
 #[path = "cell_gfx.rs"]
 pub mod cell_gfx; // AFR-0001 7.10 PC-only display-list and strip image store (Wave 16B G0)
+#[path = "png_enc.rs"]
+pub mod png_enc; // W17-D pure Rust lossless PNG + DEFLATE encoder (PC & ARM)
 
 // ---------------------------------------------------------------------------------------
 // Damage (afriui.md section 15): a change repaints only what it touches.
@@ -144,9 +146,13 @@ struct Snap {
     adviser: (bool, u8, u8, u16),
     cloud: CloudSnap,
     health: (u8, bool, u8),
-    cloud_ui: (u8, Option<u8>, bool),
+    cloud_ui: (u8, Option<u8>, bool, bool),
     look: (u8, bool),
     ui_scale: (u8, u8),
+    rec: bool,
+    kazi: (bool, u8, u16),
+    picha: (bool, u16, u8, u8, u16, u16),
+    afrifind: bool,
 }
 
 fn snap() -> Snap {
@@ -199,9 +205,13 @@ fn snap() -> Snap {
         } else {
             (0, false, 0)
         },
-        cloud_ui: (s.cloud_tab, s.cloud_notice.map(|m| m as u8), cloud_spot_active()),
+        cloud_ui: (s.cloud_tab, s.cloud_notice.map(|m| m as u8), cloud_spot_active(), cloud_vpn_active()),
         look: (paint::look::corners() as u8, paint::look::glass_switch()),
         ui_scale: screen_scale_info(),
+        rec: recording(),
+        kazi: (s.kazi_open, s.kazi_filter, s.kazi_gen),
+        picha: picha_snap(),
+        afrifind: afrifind_locked(),
     }
 }
 
@@ -275,6 +285,18 @@ fn diff(a: &Snap, b: &Snap) -> bool {
         if b.wins[App::About as usize].0 {
             damage(b.wins[App::About as usize].1);
         }
+    }
+    if a.rec != b.rec {
+        damage(spine);
+    }
+    if a.kazi != b.kazi {
+        damage(paint::panel_box(kazi_box()));
+    }
+    if a.picha != b.picha {
+        damage(paint::panel_box(picha_box()));
+    }
+    if a.afrifind != b.afrifind {
+        damage(paint::panel_box(paint::afrifind_lock_box()));
     }
     true
 }
@@ -711,6 +733,9 @@ struct State {
     cloud_setup_state: u8, // 0=idle, 1=preview, 2=applied, 3=rolled_back, 4=refused
     cloud_tab: u8, // 0=Overview, 1=Pair&Sync, 2=Web&Mail, 3=Net&AI
     cloud_notice: Option<lang::Msg>,
+    kazi_open: bool,
+    kazi_filter: u8, // 0=All, 1=Open, 2=Done
+    kazi_gen: u16,
 }
 
 static mut S: State = State {
@@ -793,7 +818,24 @@ static mut S: State = State {
     cloud_setup_state: 0,
     cloud_tab: 0,
     cloud_notice: None,
+    kazi_open: false,
+    kazi_filter: 0,
+    kazi_gen: 0,
 };
+
+const MAX_TASKS: usize = 32;
+const TASK_LEN: usize = 48;
+
+#[derive(Clone, Copy)]
+pub(super) struct TaskItem {
+    pub done: bool,
+    pub prio: bool,
+    pub len: u8,
+    pub text: [u8; TASK_LEN],
+}
+
+static mut KAZI_ITEMS: Option<alloc::vec::Vec<TaskItem>> = None;
+static mut KAZI_LOADED: bool = false;
 
 static LAST_FRAME_US: AtomicU32 = AtomicU32::new(0);
 static SLOW_FRAME_STREAK: AtomicU32 = AtomicU32::new(0);
@@ -811,6 +853,541 @@ fn touch_wifi(s: &mut State) {
 
 fn touch_cloud(s: &mut State) {
     s.cloud_gen = s.cloud_gen.wrapping_add(1);
+}
+
+fn touch_kazi(s: &mut State) {
+    s.kazi_gen = s.kazi_gen.wrapping_add(1);
+}
+
+pub(super) fn recording() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::afrirec::is_recording()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn picha_snap() -> (bool, u16, u8, u8, u16, u16) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::picha::ui_snap()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (false, 0, 0, 0, 0, 0)
+    }
+}
+
+pub fn notify_rec_changed() {
+    let before = snap();
+    damage(dock_box());
+    DIRTY.store(true, Ordering::Relaxed);
+    if SHOWN.load(Ordering::Relaxed) {
+        settle(before);
+    }
+}
+
+pub fn notify_picha_changed() {
+    let before = snap();
+    damage(paint::panel_box(picha_box()));
+    DIRTY.store(true, Ordering::Relaxed);
+    if SHOWN.load(Ordering::Relaxed) {
+        settle(before);
+    }
+}
+
+pub fn notify_afrifind_changed() {
+    let before = snap();
+    damage(paint::panel_box(paint::afrifind_lock_box()));
+    DIRTY.store(true, Ordering::Relaxed);
+    if SHOWN.load(Ordering::Relaxed) {
+        settle(before);
+    }
+}
+
+pub(super) fn cloud_vpn_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::afrivpn::is_up()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn afrifind_locked() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::afrifind::is_locked()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn kazi_box() -> Rect {
+    let sw = spine_w();
+    let pw = (W() - sw - 20).clamp(240, 320);
+    let ph = (H() - foot_h() - 32).clamp(200, 310);
+    let pad = ((W() - sw - pw) / 2).clamp(6, 16);
+    (sw + pad, 20, pw, ph)
+}
+
+pub(super) fn kazi_close_rect() -> Rect {
+    let (x, y, w, _) = kazi_box();
+    (x + w - 70, y + 7, 58, 16)
+}
+
+pub(super) fn kazi_filter_rects() -> [Rect; 3] {
+    let (x, y, w, _) = kazi_box();
+    let fw = (w - 28 - 8) / 3;
+    [
+        (x + 14, y + 28, fw, 16),
+        (x + 14 + fw + 4, y + 28, fw, 16),
+        (x + 14 + (fw + 4) * 2, y + 28, fw, 16),
+    ]
+}
+
+pub(super) fn picha_box() -> Rect {
+    let sw = spine_w();
+    let avail = (W() - sw - 20).max(260);
+    let pw = avail.min(440).max(avail.min(340));
+    let ph = (H() - foot_h() - 32).clamp(220, 350);
+    let pad = ((W() - sw - pw) / 2).clamp(6, 16);
+    (sw + pad, 18, pw, ph)
+}
+
+pub(super) fn picha_close_rect() -> Rect {
+    let (x, y, w, _) = picha_box();
+    (x + w - 62, y + 8, 52, 16)
+}
+
+pub(super) fn picha_swatch_rects() -> [Rect; 8] {
+    let (x, y, w, _) = picha_box();
+    let start_x = x + 70;
+    let avail = (w - 70 - 66).max(80);
+    let step = (avail / 8).clamp(10, 18);
+    let sw = (step - 3).max(7);
+    let mut out = [(0, 0, 0, 0); 8];
+    for i in 0..8 {
+        out[i] = (start_x + i as i32 * step, y + 9, sw, 14);
+    }
+    out
+}
+
+pub(super) fn picha_tool_rects() -> [Rect; 6] {
+    let (x, y, w, _) = picha_box();
+    let gap = 4;
+    let tw = ((w - 24 - gap * 5) / 6).max(32);
+    let mut out = [(0, 0, 0, 0); 6];
+    for i in 0..6 {
+        out[i] = (x + 12 + i as i32 * (tw + gap), y + 29, tw, 16);
+    }
+    out
+}
+
+pub(super) fn picha_canvas_rect() -> Rect {
+    let (x, y, w, h) = picha_box();
+    (x + 12, y + 52, (w - 24).max(32), (h - 62).max(32))
+}
+
+fn notify_id_arg(m: lang::Msg, arg: &[u8]) {
+    let mut buf = [0u8; NOTE_LEN];
+    let mut n = 0usize;
+    lang::fill_with(m, &[lang::Arg::S(arg)], &mut |chunk: &[u8]| {
+        let take = chunk.len().min(NOTE_LEN - n);
+        buf[n..n + take].copy_from_slice(&chunk[..take]);
+        n += take;
+    });
+    notify_bytes(&buf[..n]);
+}
+
+fn kazi_ensure_loaded() {
+    // SAFETY: mainline single-core access only.
+    unsafe {
+        if *core::ptr::addr_of!(KAZI_LOADED) {
+            return;
+        }
+        *core::ptr::addr_of_mut!(KAZI_LOADED) = true;
+        let mut items = alloc::vec::Vec::new();
+        if let Some(raw) = crate::vfs::read_full("tasks.txt") {
+            for line in raw.split(|&b| b == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if line.len() < 4 || line[0] != b'[' || line[2] != b']' || line[3] != b' ' {
+                    continue;
+                }
+                let (done, prio) = match line[1] {
+                    b'x' => (true, false),
+                    b'X' => (true, true),
+                    b'!' => (false, true),
+                    b' ' => (false, false),
+                    _ => continue,
+                };
+                let body = &line[4..];
+                let mut n = body.len().min(TASK_LEN);
+                while n > 0 && n < body.len() && (body[n] & 0xC0) == 0x80 {
+                    n -= 1;
+                }
+                if n == 0 {
+                    continue;
+                }
+                let mut text = [0u8; TASK_LEN];
+                text[..n].copy_from_slice(&body[..n]);
+                if items.len() < MAX_TASKS {
+                    items.push(TaskItem { done, prio, len: n as u8, text });
+                }
+            }
+        }
+        *core::ptr::addr_of_mut!(KAZI_ITEMS) = Some(items);
+    }
+}
+
+fn kazi_save() {
+    // SAFETY: mainline single-core access only.
+    let items = unsafe {
+        match (*core::ptr::addr_of!(KAZI_ITEMS)).as_ref() {
+            Some(v) => v,
+            None => return,
+        }
+    };
+    if items.is_empty() {
+        let _ = crate::vfs::remove("tasks.txt");
+    } else {
+        let mut buf = alloc::vec::Vec::with_capacity(items.len() * (TASK_LEN + 6));
+        for it in items {
+            let tag = match (it.done, it.prio) {
+                (true, true) => b"[X] ",
+                (true, false) => b"[x] ",
+                (false, true) => b"[!] ",
+                (false, false) => b"[ ] ",
+            };
+            if buf.len() + 4 + it.len as usize + 1 > crate::vfs::MAX_BIG_FILE_BYTES {
+                break;
+            }
+            buf.extend_from_slice(tag);
+            buf.extend_from_slice(&it.text[..it.len as usize]);
+            buf.push(b'\n');
+        }
+        let _ = crate::vfs::write_full("tasks.txt", &buf);
+    }
+    if crate::virtio::blk_present() {
+        let _ = crate::vfs::sync_to_disk();
+    }
+}
+
+/// Purge all Kazi tasks in RAM and on VFS disk (called by AfriFind remote wipe).
+#[cfg(feature = "pc")]
+pub(crate) fn wipe_kazi() {
+    // SAFETY: mainline UI/shell context only.
+    unsafe {
+        if let Some(ref mut items) = *core::ptr::addr_of_mut!(KAZI_ITEMS) {
+            for it in items.iter_mut() {
+                crate::drbg::wipe(&mut it.text);
+                it.len = 0;
+            }
+            items.clear();
+        }
+        *core::ptr::addr_of_mut!(KAZI_ITEMS) = None;
+        *core::ptr::addr_of_mut!(KAZI_LOADED) = false;
+    }
+    let _ = crate::vfs::remove("tasks.txt");
+    damage(win_box(App::Settings as usize));
+}
+
+fn kazi_matches_filter(item: &TaskItem, filter: u8) -> bool {
+    match filter {
+        1 => !item.done,
+        2 => item.done,
+        _ => true,
+    }
+}
+
+pub(super) fn kazi_for_each_visible(filter: u8, max_rows: usize, f: &mut dyn FnMut(usize, bool, bool, &[u8])) {
+    kazi_ensure_loaded();
+    // SAFETY: mainline single-core access only.
+    unsafe {
+        if let Some(items) = (*core::ptr::addr_of!(KAZI_ITEMS)).as_ref() {
+            let mut row = 0usize;
+            for it in items.iter() {
+                if !kazi_matches_filter(it, filter) {
+                    continue;
+                }
+                if row >= max_rows {
+                    break;
+                }
+                f(row, it.done, it.prio, &it.text[..it.len as usize]);
+                row += 1;
+            }
+        }
+    }
+}
+
+fn kazi_toggle_visible_row(filter: u8, target_row: usize) -> bool {
+    kazi_ensure_loaded();
+    // SAFETY: mainline single-core access only.
+    let changed = unsafe {
+        if let Some(items) = (*core::ptr::addr_of_mut!(KAZI_ITEMS)).as_mut() {
+            let mut row = 0usize;
+            let mut hit = false;
+            for it in items.iter_mut() {
+                if !kazi_matches_filter(it, filter) {
+                    continue;
+                }
+                if row == target_row {
+                    it.done = !it.done;
+                    hit = true;
+                    break;
+                }
+                row += 1;
+            }
+            hit
+        } else {
+            false
+        }
+    };
+    if changed {
+        kazi_save();
+        touch_kazi(st());
+    }
+    changed
+}
+
+pub fn tasks_cmd(rest: &str) {
+    kazi_ensure_loaded();
+    let trimmed = rest.trim();
+    let (sub, arg_rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let arg_rest = arg_rest.trim();
+    let before = snap();
+    let s = st();
+    match sub {
+        "" | "status" => {
+            // SAFETY: mainline single-core access only.
+            unsafe {
+                let items = (*core::ptr::addr_of!(KAZI_ITEMS)).as_deref().unwrap_or(&[]);
+                let done = items.iter().filter(|i| i.done).count();
+                let open = items.len().saturating_sub(done);
+                let fstr = ["all", "open", "done"][(s.kazi_filter as usize).min(2)];
+                crate::kprintln!("[kazi] status: total={} open={} done={} filter={} open_ui={}", items.len(), open, done, fstr, s.kazi_open);
+                for (idx, it) in items.iter().enumerate() {
+                    let mark = match (it.done, it.prio) {
+                        (true, true) => "X",
+                        (true, false) => "x",
+                        (false, true) => "!",
+                        (false, false) => " ",
+                    };
+                    let txt = core::str::from_utf8(&it.text[..it.len as usize]).unwrap_or("?");
+                    crate::kprintln!("[kazi] #{} [{}] {}", idx + 1, mark, txt);
+                }
+            }
+            return;
+        }
+        "open" => {
+            s.kazi_open = true;
+            touch_kazi(s);
+            crate::kprintln!("[kazi] open");
+        }
+        "close" => {
+            s.kazi_open = false;
+            touch_kazi(s);
+            crate::kprintln!("[kazi] closed");
+        }
+        "filter" => {
+            s.kazi_filter = match arg_rest {
+                "open" => 1,
+                "done" => 2,
+                _ => 0,
+            };
+            touch_kazi(s);
+            crate::kprintln!("[kazi] filter={}", ["all", "open", "done"][s.kazi_filter as usize]);
+        }
+        "add" => {
+            if arg_rest.is_empty() {
+                crate::kprintln!("usage: tasks add <[! ]text>");
+                return;
+            }
+            let (prio, raw) = if let Some(r) = arg_rest.strip_prefix("! ") {
+                (true, r.trim())
+            } else if let Some(r) = arg_rest.strip_prefix('!') {
+                (true, r.trim())
+            } else {
+                (false, arg_rest)
+            };
+            if raw.is_empty() {
+                crate::kprintln!("usage: tasks add <[! ]text>");
+                return;
+            }
+            let b = raw.as_bytes();
+            let mut n = b.len().min(TASK_LEN);
+            while n > 0 && n < b.len() && (b[n] & 0xC0) == 0x80 {
+                n -= 1;
+            }
+            let mut text = [0u8; TASK_LEN];
+            text[..n].copy_from_slice(&b[..n]);
+            // SAFETY: mainline single-core access only.
+            let idx_opt = unsafe {
+                let v = (*core::ptr::addr_of_mut!(KAZI_ITEMS)).get_or_insert_with(alloc::vec::Vec::new);
+                if v.len() >= MAX_TASKS {
+                    None
+                } else {
+                    v.push(TaskItem { done: false, prio, len: n as u8, text });
+                    Some(v.len())
+                }
+            };
+            match idx_opt {
+                Some(idx) => {
+                    kazi_save();
+                    touch_kazi(s);
+                    crate::kprintln!("[kazi] added #{} prio={}: {}", idx, prio, core::str::from_utf8(&text[..n]).unwrap_or("?"));
+                }
+                None => {
+                    crate::kprintln!("[kazi] list full (max {})", MAX_TASKS);
+                    return;
+                }
+            }
+        }
+        "toggle" => {
+            let Ok(idx) = arg_rest.parse::<usize>() else {
+                crate::kprintln!("usage: tasks toggle <1..N>");
+                return;
+            };
+            // SAFETY: mainline single-core access only.
+            let res = unsafe {
+                (*core::ptr::addr_of_mut!(KAZI_ITEMS))
+                    .as_mut()
+                    .and_then(|v| idx.checked_sub(1).and_then(|i| v.get_mut(i)))
+                    .map(|it| {
+                        it.done = !it.done;
+                        it.done
+                    })
+            };
+            match res {
+                Some(done) => {
+                    kazi_save();
+                    touch_kazi(s);
+                    crate::kprintln!("[kazi] toggled #{} done={}", idx, done);
+                }
+                None => {
+                    crate::kprintln!("[kazi] no task #{}", idx);
+                    return;
+                }
+            }
+        }
+        "rm" => {
+            let Ok(idx) = arg_rest.parse::<usize>() else {
+                crate::kprintln!("usage: tasks rm <1..N>");
+                return;
+            };
+            // SAFETY: mainline single-core access only.
+            let removed = unsafe {
+                (*core::ptr::addr_of_mut!(KAZI_ITEMS))
+                    .as_mut()
+                    .and_then(|v| idx.checked_sub(1).filter(|&i| i < v.len()).map(|i| v.remove(i)))
+                    .is_some()
+            };
+            if removed {
+                kazi_save();
+                touch_kazi(s);
+                crate::kprintln!("[kazi] removed #{}", idx);
+            } else {
+                crate::kprintln!("[kazi] no task #{}", idx);
+                return;
+            }
+        }
+        "clear" => {
+            // SAFETY: mainline single-core access only.
+            unsafe {
+                if let Some(v) = (*core::ptr::addr_of_mut!(KAZI_ITEMS)).as_mut() {
+                    v.clear();
+                }
+            }
+            kazi_save();
+            touch_kazi(s);
+            crate::kprintln!("[kazi] cleared");
+        }
+        _ => {
+            crate::kprintln!("usage: tasks [open|close|add <[! ]text>|toggle <n>|filter <all|open|done>|rm <n>|clear|status]");
+            return;
+        }
+    }
+    DIRTY.store(true, Ordering::Relaxed);
+    if SHOWN.load(Ordering::Relaxed) {
+        settle(before);
+    }
+}
+
+pub fn shot_cmd(rest: &str) {
+    if !crate::canvas::ready() {
+        crate::kprintln!("[shot] canvas not ready (open the desktop first)");
+        if SHOWN.load(Ordering::Relaxed) {
+            let before = snap();
+            notify_msg(lang::Msg::ShotNone);
+            settle(before);
+        }
+        return;
+    }
+    let mut it = rest.split_whitespace();
+    let mut win_only = false;
+    let mut out_name = "shot.png";
+    if let Some(first) = it.next() {
+        if first == "win" {
+            win_only = true;
+            if let Some(n) = it.next() {
+                out_name = n;
+            }
+        } else if first == "full" {
+            if let Some(n) = it.next() {
+                out_name = n;
+            }
+        } else {
+            out_name = first;
+        }
+    }
+
+    let cw = crate::canvas::width();
+    let ch = crate::canvas::height();
+    let q = crate::canvas::q().max(4);
+    let (mut x0, mut y0, mut rw, mut rh) = (0usize, 0usize, cw, ch);
+    if win_only {
+        if let Some(a) = focused() {
+            let r = win_rect(a);
+            let px0 = ((r.0.max(0) as usize) * q + 3) / 4;
+            let py0 = ((r.1.max(0) as usize) * q + 3) / 4;
+            let prw = (((r.2.max(1) as usize) * q) + 3) / 4;
+            let prh = (((r.3.max(1) as usize) * q) + 3) / 4;
+            x0 = px0.min(cw.saturating_sub(1));
+            y0 = py0.min(ch.saturating_sub(1));
+            rw = prw.min(cw.saturating_sub(x0)).max(1);
+            rh = prh.min(ch.saturating_sub(y0)).max(1);
+        }
+    }
+
+    let need = cw.saturating_mul(ch);
+    let ptr = crate::canvas::pixels();
+    if ptr.is_null() || need == 0 || need > crate::canvas::cap_pixels() {
+        crate::kprintln!("[shot] canvas not ready (open the desktop first)");
+        return;
+    }
+    // SAFETY: `canvas::ready()` and `need <= canvas::cap_pixels()` guarantee `ptr` covers `need` RGBX u32 pixels.
+    let slice = unsafe { core::slice::from_raw_parts(ptr, need) };
+    let Some((png, ow, oh)) = png_enc::encode_region_capped(slice, cw, x0, y0, rw, rh, crate::vfs::MAX_BIG_FILE_BYTES) else {
+        crate::kprintln!("[shot] failed to fit PNG within {} bytes", crate::vfs::MAX_BIG_FILE_BYTES);
+        return;
+    };
+    if !crate::vfs::write_full(out_name, &png) {
+        crate::kprintln!("[shot] failed to save '{}'", out_name);
+        return;
+    }
+    let before = snap();
+    notify_id_arg(lang::Msg::ShotSaved, out_name.as_bytes());
+    crate::kprintln!("[shot] saved {} ({}x{}, {} bytes)", out_name, ow, oh, png.len());
+    if SHOWN.load(Ordering::Relaxed) {
+        settle(before);
+    }
 }
 
 pub(super) fn cloud_setup_summary() -> &'static str {
@@ -3638,6 +4215,9 @@ fn notify_bytes(b: &[u8]) {
 // Input handling (mainline).
 // ---------------------------------------------------------------------------------------
 fn down(px: i32, py: i32) {
+    if afrifind_locked() {
+        return;
+    }
     let s = st();
     s.px = px;
     s.py = py;
@@ -3709,6 +4289,80 @@ fn down(px: i32, py: i32) {
             crate::kprintln!("[desk] power: closed");
             return;
         }
+    }
+    // 1c. Picha overlay: swatches, tools, canvas click, or outside closes it
+    #[cfg(target_arch = "x86_64")]
+    if picha_snap().0 {
+        let box_r = picha_box();
+        if inside(px, py, box_r) {
+            if inside(px, py, picha_close_rect()) {
+                crate::picha::close();
+                return;
+            }
+            for (i, &sr) in picha_swatch_rects().iter().enumerate() {
+                if inside(px, py, sr) {
+                    crate::picha::set_color(i as u8);
+                    return;
+                }
+            }
+            for (i, &tr) in picha_tool_rects().iter().enumerate() {
+                if inside(px, py, tr) {
+                    match i {
+                        0..=2 => crate::picha::set_tool(i as u8),
+                        3 => {
+                            let _ = crate::picha::flip(true);
+                        }
+                        4 => {
+                            let _ = crate::picha::invert();
+                        }
+                        _ => {
+                            if crate::picha::save(None) {
+                                notify_id_arg(lang::Msg::PichaSaved, crate::picha::current_name().as_bytes());
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            let (vx, vy, vw, vh) = picha_canvas_rect();
+            if inside(px, py, (vx, vy, vw, vh)) {
+                if let Some((_, _, _, _, iw, ih)) = Some(picha_snap()).filter(|v| v.4 > 0 && v.5 > 0) {
+                    let ix = ((px - vx).max(0) * iw as i32) / vw.max(1);
+                    let iy = ((py - vy).max(0) * ih as i32) / vh.max(1);
+                    crate::picha::canvas_click(ix, iy);
+                }
+            }
+            return;
+        }
+        crate::picha::close();
+    }
+    // 1d. Kazi Task Notes overlay: close, filters, or row toggle; outside closes it
+    if s.kazi_open {
+        let box_r = kazi_box();
+        if inside(px, py, box_r) {
+            if inside(px, py, kazi_close_rect()) {
+                s.kazi_open = false;
+                touch_kazi(s);
+                return;
+            }
+            for (i, &fr) in kazi_filter_rects().iter().enumerate() {
+                if inside(px, py, fr) {
+                    s.kazi_filter = i as u8;
+                    touch_kazi(s);
+                    return;
+                }
+            }
+            let max_rows = ((box_r.3 - 62) / 22).max(1);
+            if px >= box_r.0 + 10 && px < box_r.0 + box_r.2 - 10 && py >= box_r.1 + 52 {
+                let row = (py - (box_r.1 + 52)) / 22;
+                if row >= 0 && row < max_rows {
+                    let _ = kazi_toggle_visible_row(s.kazi_filter, row as usize);
+                }
+            }
+            return;
+        }
+        s.kazi_open = false;
+        touch_kazi(s);
     }
     // 2. the notification list
     if s.notes_open {
@@ -3843,6 +4497,9 @@ fn pointer_move(px: i32, py: i32) {
     let s = st();
     s.px = px;
     s.py = py;
+    if afrifind_locked() {
+        return;
+    }
     if let Some((a, ox, oy)) = s.drag {
         if s.wins[a].fit != Fit::Normal {
             // a filled window taken by its title: once the pointer has moved 4 px it goes back to its normal size
@@ -3918,6 +4575,9 @@ fn pointer_move(px: i32, py: i32) {
 }
 
 fn up() {
+    if afrifind_locked() {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: mainline only.
     if let Some((lx, ly)) = unsafe { CELL_PTR_DOWN.take() } {
@@ -3988,6 +4648,9 @@ fn resize_edges(a: usize, px: i32, py: i32) -> Option<u8> {
 }
 
 fn key(k: u32) {
+    if afrifind_locked() {
+        return;
+    }
     let s = st();
     DIRTY.store(true, Ordering::Relaxed);
     if k != KEY_DELETE {
@@ -4037,6 +4700,16 @@ fn key(k: u32) {
             activate((k - KEY_SUPER_1) as usize); // as a click on the Spine's tile
         }
         KEY_ESC => {
+            #[cfg(target_arch = "x86_64")]
+            if picha_snap().0 {
+                crate::picha::close();
+                return;
+            }
+            if s.kazi_open {
+                s.kazi_open = false;
+                touch_kazi(s);
+                return;
+            }
             if s.power > 0 {
                 s.power = 0;
                 FULL.store(true, Ordering::Relaxed);
@@ -4320,7 +4993,21 @@ fn body_click(a: usize, bx: i32, by: i32) {
                                 }
                             }
                             _ => {
-                                if in_rect((bw - 50, 154, 36, 20)) {
+                                if in_rect((bw - 50, 103, 36, 20)) {
+                                    #[cfg(target_arch = "x86_64")]
+                                    {
+                                        if crate::virtio::afrispot_enabled() {
+                                            crate::virtio::afrispot_disable();
+                                        } else {
+                                            let _ = crate::virtio::afrispot_enable();
+                                        }
+                                    }
+                                    crate::kprintln!("[desk] cloud: afrispot {}", if cloud_spot_active() { "on" } else { "off" });
+                                } else if in_rect((bw - 50, 128, 36, 20)) {
+                                    #[cfg(target_arch = "x86_64")]
+                                    let _ = crate::afrivpn::ui_toggle();
+                                    crate::kprintln!("[desk] cloud: afrivpn {}", if cloud_vpn_active() { "on" } else { "off" });
+                                } else if in_rect((bw - 50, 154, 36, 20)) {
                                     s.cloud_ai_worker = !s.cloud_ai_worker;
                                     crate::kprintln!("[desk] cloud: ai worker {}", if s.cloud_ai_worker { "on" } else { "off" });
                                 } else if in_rect(full_btn2) {
@@ -5338,8 +6025,7 @@ fn clock_secs() -> u64 {
 fn rtc_secs() -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: the PL031 data register, as `date` reads it.
-        unsafe { core::ptr::read_volatile(crate::board::RTC_BASE as *const u32) as u64 }
+        crate::board::read_rtc_secs()
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -5511,6 +6197,8 @@ pub fn idle() {
     settle(before);
     // Flush status updates such as "Scanning networks" or "Connecting to Wi-Fi" before running blocking I/O.
     crate::canvas::flush();
+    #[cfg(target_arch = "x86_64")]
+    crate::afrirec::tick_capture();
     WALK.store(st().launcher, Ordering::Relaxed);
     FILES_FOCUS.store(files_focus(), Ordering::Relaxed);
     WIFI_TYPING.store(wifi_typing(), Ordering::Relaxed);
@@ -6019,6 +6707,14 @@ pub fn command(rest: &str) {
             }
             s.notes_open = false;
             crate::kprintln!("[desk] power: {}", ["closed", "menu", "shut down now?", "restart now?"][s.power as usize]);
+        }
+        "shot" => {
+            let arg_tail = rest.trim_start().strip_prefix("shot").unwrap_or("").trim();
+            shot_cmd(arg_tail);
+        }
+        "tasks" => {
+            let arg_tail = rest.trim_start().strip_prefix("tasks").unwrap_or("").trim();
+            tasks_cmd(arg_tail);
         }
         "shape" => match arg {
             // SHAPING_PLAN.md C1: Arabic joined and right to left

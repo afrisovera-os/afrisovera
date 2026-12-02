@@ -666,3 +666,18 @@ suite can see land or break. Before landing a call to a `board-raspi`-gated
 (or -ungated) item, build **both** feature configurations a registered suite
 actually compiles (`default` and `--no-default-features --features
 board-raspi`) — not just the one the change was written against.
+
+## Apple Silicon Bring-Up (`board-m1`, MacBookPro18,3 T6000)
+
+Wave 17 adds the Apple Silicon `board-m1` target in `kernel/src/board.rs` (`M1_PRO`, aliases `macm1`, `m1`, `t6000`, `apple-m1`) separately from the three-board table above so existing `board-*.sh` column parsers keep working without drift.
+
+| Peripheral | Apple M1 Pro (T6000 / MacBookPro18,3) |
+|---|---|
+| Primary UART | **Apple S5L UART** (`apple,s5l-uart`) @ `0x3_9b20_0000` (FDT overridden at boot) |
+| Interrupt ctrl | **Apple AIC / AIC2** (`apple,aic`, `apple,aic2`) @ `0x2_3b10_0000` (FDT overridden; FIQ timer) |
+| Timer | ARM generic timer (`CNTFRQ_EL0` 24 MHz on Apple Silicon) |
+| Framebuffer | `simple-framebuffer` (`chosen/framebuffer`, 32-bit `x8r8g8b8` or 10-bit `x2r10g10b10` Retina) |
+| Boot path | `m1n1` chainload, 64-byte ARM64 Linux `Image` header (`0x644d5241`), live FDT in `x0` |
+| Main DRAM | `0x100_0000_0000` nominal (16 GiB MacBookPro18,3, sized dynamically from `/memory`) |
+| Root `compatible` | `apple,j314s`, `apple,t6000`, `apple,arm-platform` |
+

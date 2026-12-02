@@ -76,7 +76,7 @@ const EXT_CSS_MAX: usize = 64 * 1024;
 const MAX_READY_IMGS: usize = 16;
 
 /// One request is at most one segment (virtio TCP_MAX_PAYLOAD).
-const REQ_MAX: usize = 512;
+const REQ_MAX: usize = 1024;
 /// One receive is at most one segment (MSS 1460).
 const SEG: usize = 1460;
 
@@ -721,9 +721,12 @@ fn load(start: Loc) {
                 return set_status(&[b"redirect to a private address not followed"]);
             }
         }
+        let blk = block();
+        let mask_id = blk._r1[0];
+        let mask_seed = u32::from_le_bytes([blk._r1[1], blk._r1[2], blk._r1[3], blk._r1[4]]);
         let mut req = [0u8; REQ_MAX];
-        let Some(n) = http::request(&u, &mut req) else {
-            message_page(&[b"This address is too long for Dira M1 (one request is at most 512 bytes)."]);
+        let Some(n) = http::request_masked(&u, mask_id, mask_seed, &mut req) else {
+            message_page(&[b"This address is too long for Dira M1 (one request is at most 1024 bytes)."]);
             return set_status(&[b"address too long"]);
         };
         if hops.len() > 0 {
@@ -1407,8 +1410,11 @@ fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_byt
                 return None;
             }
         }
+        let blk = block();
+        let mask_id = blk._r1[0];
+        let mask_seed = u32::from_le_bytes([blk._r1[1], blk._r1[2], blk._r1[3], blk._r1[4]]);
         let mut req = [0u8; REQ_MAX];
-        let req_len = http::request_accept(&u, accept, &mut req)?;
+        let req_len = http::request_accept_masked(&u, accept, mask_id, mask_seed, &mut req)?;
         let c = sys(SYS_TCP_DIAL, net, u32::from_be_bytes(ip) as u64, u.port as u64, 5_000, 0);
         if c < 0 {
             return None;

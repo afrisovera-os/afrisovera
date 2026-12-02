@@ -1,0 +1,16 @@
+# afri-macho: clean-room 64-bit Mach-O and Universal Fat reader for the Daraja-Mac bridge (userland/daraja-mac).
+# no_std, no dependencies, no allocation, no unsafe.
+# Written from published Apple Developer Mach-O format specifications and System V AMD64 ABI only
+# (the clean-room rule); no Darling, GNUstep, Cocotron, XNU, or disassembled Apple binary was read.
+#
+# The empty [workspace] table detaches this crate from the kernel workspace.
+[package]
+name = "afri-macho"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Strict clean-room parser for x86-64 and Universal Mach-O binaries for Daraja-Mac."
+
+[dependencies]
+
+[workspace]

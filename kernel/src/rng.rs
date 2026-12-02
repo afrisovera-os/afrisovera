@@ -100,8 +100,15 @@ impl Platform for Arm {
         out[..8].copy_from_slice(&cntpct().to_le_bytes());
         out[8..16].copy_from_slice(&cntfrq().to_le_bytes());
         #[cfg(not(feature = "board-raspi"))]
-        // SAFETY: the board's resolved RTC base is a mapped, readable MMIO register.
-        let ts = unsafe { core::ptr::read_volatile(crate::board::resolved().rtc as *const u32) } as u64;
+        let ts = {
+            let rtc = crate::board::resolved().rtc;
+            if rtc == 0 {
+                0
+            } else {
+                // SAFETY: `board::resolved().rtc` is non-zero and validated via live FDT or board map.
+                unsafe { core::ptr::read_volatile(rtc as *const u32) as u64 }
+            }
+        };
         #[cfg(feature = "board-raspi")]
         // SAFETY: the BCM2837 system-timer low word, always mapped on the Pi.
         let ts = unsafe { core::ptr::read_volatile(0x3F00_3004 as *const u32) } as u64;

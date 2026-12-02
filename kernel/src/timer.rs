@@ -45,11 +45,17 @@ static TICK_GAP_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 #[inline]
 fn mask_irq() -> (u64, bool) {
     let daif: u64;
-    // SAFETY: reads DAIF and masks IRQ bit (bit 7 = I) if clear.
+    // SAFETY: reads DAIF and masks IRQ (plus FIQ on board-m1) if clear.
     unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };
+    #[cfg(feature = "board-m1")]
+    let irq_was_on = (daif & (0b11 << 6)) != (0b11 << 6);
+    #[cfg(not(feature = "board-m1"))]
     let irq_was_on = (daif & (1 << 7)) == 0;
     if irq_was_on {
-        // SAFETY: masks IRQs around two-atomic tick_gap snapshot.
+        // SAFETY: masks IRQs (and FIQs on board-m1) around two-atomic tick_gap snapshot.
+        #[cfg(feature = "board-m1")]
+        unsafe { asm!("msr daifset, #3", options(nomem, nostack)) };
+        #[cfg(not(feature = "board-m1"))]
         unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
     }
     (daif, irq_was_on)
@@ -102,9 +108,15 @@ pub fn rearm() {
     }
 }
 
-/// Configure the GIC to deliver the timer interrupt and arm the first tick.
+/// Configure the interrupt controller (when GICv2) to deliver the timer interrupt and arm the first tick.
 pub fn init() {
-    gic::enable(TIMER_INTID);
+    #[cfg(feature = "board-m1")]
+    let use_gic = crate::fdt::intc_part() == crate::fdt_parse::IntcPart::GicV2;
+    #[cfg(not(feature = "board-m1"))]
+    let use_gic = true;
+    if use_gic {
+        gic::enable(TIMER_INTID);
+    }
     // the first core here sets call 79's zero; the others keep it
     let _ = T0.compare_exchange(0, cycles(), core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed);
     rearm();

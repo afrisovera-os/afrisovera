@@ -167,8 +167,7 @@ fn now_unix() -> u64 {
     #[cfg(not(feature = "pc"))]
     {
         #[cfg(not(feature = "board-raspi"))]
-        // SAFETY: the board's resolved RTC base is a mapped, readable MMIO register.
-        let t = unsafe { core::ptr::read_volatile(crate::board::resolved().rtc as *const u32) } as u64;
+        let t = crate::board::read_rtc_secs();
         #[cfg(feature = "board-raspi")]
         let t = 0u64;
         t
@@ -804,4 +803,86 @@ pub fn show_id() {
         }
         Err(e) => crate::kprintln!("[mesh] identity REFUSED: {:?}", e),
     }
+}
+
+/// Ephemeral Noise_KK initiator handshake wrapper for `AfriVPN` (keeps ADR 0007 `mesh_noise` confinement).
+pub struct VpnHandshake(Handshake);
+
+/// Post-handshake AEAD transport pair for `AfriVPN` UDP encapsulation (`CipherState` drops wipe keys).
+pub struct VpnNoiseTunnel {
+    tx: CipherState,
+    rx: CipherState,
+}
+
+impl VpnNoiseTunnel {
+    /// Authenticate `hdr_aad` and encrypt `pt` with explicit packet counter `nonce`.
+    pub fn seal(&self, nonce: u64, hdr_aad: &[u8], pt: &[u8]) -> Option<Vec<u8>> {
+        self.tx.encrypt_with_nonce(nonce, hdr_aad, pt)
+    }
+
+    /// Authenticate `hdr_aad` and decrypt `ct` with explicit packet counter `nonce`.
+    pub fn open(&self, nonce: u64, hdr_aad: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
+        self.rx.decrypt_with_nonce(nonce, hdr_aad, ct)
+    }
+}
+
+/// Compute X25519 public key corresponding to 32-byte `secret`.
+pub fn vpn_x25519_pub(secret: &[u8; 32]) -> [u8; 32] {
+    mesh_noise::public_key(secret)
+}
+
+/// Start a 1-RTT Noise_KK initiator handshake for `AfriVPN` using strong CSPRNG ephemeral bytes.
+pub fn vpn_kk_init_start(
+    static_priv: &[u8; 32],
+    peer_pub: &[u8; 32],
+    prologue: &[u8],
+    msg1_out: &mut Vec<u8>,
+) -> Option<VpnHandshake> {
+    let mut eph = Secret([0u8; 32]);
+    crate::rng::fill_secret(&mut eph.0).ok()?;
+    vpn_kk_init_start_with_eph(static_priv, &eph.0, peer_pub, prologue, msg1_out)
+}
+
+/// Deterministic initiator start helper (caller supplies 32-byte `eph_priv` for self-tests).
+pub fn vpn_kk_init_start_with_eph(
+    static_priv: &[u8; 32],
+    eph_priv: &[u8; 32],
+    peer_pub: &[u8; 32],
+    prologue: &[u8],
+    msg1_out: &mut Vec<u8>,
+) -> Option<VpnHandshake> {
+    let mut hs = Handshake::kk_initiator(*static_priv, *eph_priv, *peer_pub, prologue);
+    hs.write_message(&[], msg1_out).ok()?;
+    Some(VpnHandshake(hs))
+}
+
+/// Finish a 1-RTT Noise_KK initiator handshake upon receiving the responder's `msg2`.
+pub fn vpn_kk_init_finish(mut hs: VpnHandshake, msg2: &[u8]) -> Option<VpnNoiseTunnel> {
+    let mut pt = Vec::new();
+    hs.0.read_message(msg2, &mut pt).ok()?;
+    if !hs.0.is_finished() {
+        return None;
+    }
+    let (tx, rx) = hs.0.split();
+    Some(VpnNoiseTunnel { tx, rx })
+}
+
+/// Deterministic/DRBG-backed responder step helper for in-kernel Noise_KK tunnel self-testing.
+pub fn vpn_kk_resp_step(
+    resp_priv: &[u8; 32],
+    initiator_pub: &[u8; 32],
+    eph_priv: &[u8; 32],
+    prologue: &[u8],
+    msg1: &[u8],
+    msg2_out: &mut Vec<u8>,
+) -> Option<VpnNoiseTunnel> {
+    let mut hs = Handshake::kk_responder(*resp_priv, *eph_priv, *initiator_pub, prologue);
+    let mut pt = Vec::new();
+    hs.read_message(msg1, &mut pt).ok()?;
+    hs.write_message(&[], msg2_out).ok()?;
+    if !hs.is_finished() {
+        return None;
+    }
+    let (tx, rx) = hs.split();
+    Some(VpnNoiseTunnel { tx, rx })
 }

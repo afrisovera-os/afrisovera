@@ -109,6 +109,8 @@ const _: () = panic!("release build refused: the bench images' feature bench-app
 const _: () = panic!("release build refused: the compat test feature compat0 is set (AFR-0010 section 7)");
 #[cfg(all(feature = "release", feature = "win0"))]
 const _: () = panic!("release build refused: the Windows compat test feature win0 is set (AFR-0010 section 7)");
+#[cfg(all(feature = "release", feature = "mac0"))]
+const _: () = panic!("release build refused: the macOS compat test feature mac0 is set (AFR-0010 section 7)");
 #[cfg(all(feature = "release", feature = "wifi-sim"))]
 const _: () = panic!("release build refused: the Wi-Fi test feature wifi-sim is set (AFR-0010 section 7)");
 

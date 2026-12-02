@@ -7132,13 +7132,26 @@ fn cmd_pmap(line: &str, cmd: &str, rest: &str) {
     crate::kprintln!("  EL0 user code  @ 0x80000000  (per-process, RX)");
     crate::kprintln!("  EL0 user stack @ 0x80200000  (per-process, RW/XN)");
     crate::kprintln!("  device MMIO:");
-    crate::kprintln!("    UART (PL011) @ {:#010x}", crate::board::UART_BASE);
+    #[cfg(feature = "board-m1")]
+    {
+        crate::kprintln!("    UART (S5L)   @ {:#010x}", crate::uart_s5l::base());
+    }
+    #[cfg(not(feature = "board-m1"))]
+    {
+        crate::kprintln!("    UART (PL011) @ {:#010x}", crate::board::UART_BASE);
+    }
     crate::kprintln!("    GIC dist     @ {:#010x}", crate::board::GIC_DIST_BASE);
     crate::kprintln!("    GIC cpu      @ {:#010x}", crate::board::GIC_CPU_BASE);
     crate::kprintln!("    RTC (PL031)  @ {:#010x}", crate::board::RTC_BASE);
     crate::kprintln!("    GPIO (PL061) @ {:#010x}", crate::board::GPIO_BASE);
     crate::kprintln!("    fw_cfg       @ {:#010x}", crate::board::FWCFG_BASE);
     crate::kprintln!("    virtio-mmio  @ {:#010x}", crate::board::VIRTIO_MMIO_BASE);
+    #[cfg(feature = "board-m1")]
+    crate::kprintln!(
+        "pmap: kernel@0x40200000, heap {}/{} (grown {} B), {} frames, wasm 64KiB, 7 MMIO devices",
+        heap::used(), heap::arena(), heap::grown(), frames
+    );
+    #[cfg(not(feature = "board-m1"))]
     crate::kprintln!(
         "pmap: kernel@0x40000000, heap {}/{} (grown {} B), {} frames, wasm 64KiB, 7 MMIO devices",
         heap::used(), heap::arena(), heap::grown(), frames
@@ -11527,7 +11540,24 @@ fn cmd_ascii(line: &str, cmd: &str, rest: &str) {
 #[allow(unused_variables)]
 fn cmd_uartflags(line: &str, cmd: &str, rest: &str) {
     // Read the PL011 UART control/line-control/flag registers over MMIO.
+    #[cfg(target_arch = "aarch64")]
+    if crate::board::UART_IS_8250 {
+        crate::kprintln!("uartflags: PL011 UART not present on this board");
+        return;
+    }
+    #[cfg(feature = "board-m1")]
+    if !crate::uart_s5l::use_pl011() {
+        crate::kprintln!("uartflags: PL011 UART not present on this board (Apple S5L active)");
+        return;
+    }
+    #[cfg(feature = "board-m1")]
+    let base = crate::uart_s5l::base();
+    #[cfg(not(feature = "board-m1"))]
     let base = crate::board::UART_BASE;
+    if base == 0 {
+        crate::kprintln!("uartflags: PL011 UART not present on this board");
+        return;
+    }
     // SAFETY: read-only MMIO of the PL011 registers (present on both boards).
     let rd = |off: usize| unsafe { core::ptr::read_volatile((base + off) as *const u32) };
     let fr = rd(0x018); // UARTFR (flag register)
@@ -14289,7 +14319,24 @@ fn cmd_motzkin(line: &str, cmd: &str, rest: &str) {
 #[allow(unused_variables)]
 fn cmd_uartinfo(line: &str, cmd: &str, rest: &str) {
     // Read the PL011 UART's PrimeCell identification registers over MMIO.
+    #[cfg(target_arch = "aarch64")]
+    if crate::board::UART_IS_8250 {
+        crate::kprintln!("uartinfo: PL011 UART not present on this board");
+        return;
+    }
+    #[cfg(feature = "board-m1")]
+    if !crate::uart_s5l::use_pl011() {
+        crate::kprintln!("uartinfo: PL011 UART not present on this board (Apple S5L active)");
+        return;
+    }
+    #[cfg(feature = "board-m1")]
+    let base = crate::uart_s5l::base();
+    #[cfg(not(feature = "board-m1"))]
     let base = crate::board::UART_BASE;
+    if base == 0 {
+        crate::kprintln!("uartinfo: PL011 UART not present on this board");
+        return;
+    }
     // SAFETY: read-only MMIO of the PL011 ID registers (present on both boards).
     let rd = |off: usize| unsafe { core::ptr::read_volatile((base + off) as *const u32) & 0xff };
     let (p0, p1, p2, p3) = (rd(0xFE0), rd(0xFE4), rd(0xFE8), rd(0xFEC));
@@ -14534,7 +14581,11 @@ fn cmd_rtcinfo(line: &str, cmd: &str, rest: &str) {
     // Read the PL031 RTC's PrimeCell identity + live data register over MMIO.
     #[cfg(not(feature = "board-raspi"))]
     {
-        let base = crate::board::RTC_BASE;
+        let base = crate::board::resolved().rtc;
+        if base == 0 {
+            crate::kprintln!("rtcinfo: PL031 RTC not present on this board");
+            return;
+        }
         // SAFETY: read-only MMIO of the PL031 (present on virt).
         let rd = |off: usize| unsafe {
             core::ptr::read_volatile((base + off) as *const u32) & 0xff
@@ -15687,7 +15738,15 @@ fn cmd_giccinfo(line: &str, cmd: &str, rest: &str) {
     // Read the GICv2 CPU interface identity + control regs (complements gicinfo).
     #[cfg(not(feature = "board-raspi"))]
     {
+        #[cfg(feature = "board-m1")]
+        let not_gic = crate::fdt::intc_part() != crate::fdt_parse::IntcPart::GicV2;
+        #[cfg(not(feature = "board-m1"))]
+        let not_gic = false;
         let base = crate::gic::cpu_base();
+        if not_gic || base == 0 {
+            crate::kprintln!("giccinfo: no GIC CPU interface on this board");
+            return;
+        }
         // SAFETY: read-only MMIO of the GICv2 CPU interface (present on virt).
         let iidr = unsafe { core::ptr::read_volatile((base + 0x0fc) as *const u32) };
         let ctlr = unsafe { core::ptr::read_volatile((base + 0x000) as *const u32) };

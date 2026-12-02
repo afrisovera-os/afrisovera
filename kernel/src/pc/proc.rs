@@ -174,6 +174,7 @@ pub const RIGHT_RECV: u8 = 2;
 pub const PERS_NATIVE: u8 = 0;
 pub const PERS_LINUX_X86_64: u8 = 1;
 pub const PERS_WINDOWS_X86_64: u8 = 2;
+pub const PERS_DARWIN_X86_64: u8 = 3;
 
 /// The process table's size, for tables kept per slot elsewhere (foreign.rs).
 pub const SLOTS: usize = N;
@@ -502,6 +503,8 @@ pub struct Start<'a> {
     pub mode: u8,
     pub arg: &'a [u8],
     pub file: Option<&'a [u8]>,
+    pub mask_persona: u8,
+    pub mask_seed: u32,
 }
 
 /// The start block at the start of the data page (userland/dira/src/main.rs, `Block`, reads it).
@@ -524,6 +527,8 @@ fn write_block(d: usize, st: &Start, cell_h: u8, net_h: u8, rand_h: u8, time_h: 
     b[12..16].copy_from_slice(&file_len.to_le_bytes());
     b[16..24].copy_from_slice(&crate::timer::hz().to_le_bytes());
     b[36] = time_h;
+    b[37] = st.mask_persona;
+    b[38..42].copy_from_slice(&st.mask_seed.to_le_bytes());
     b[64..64 + n].copy_from_slice(&st.arg[..n]);
     // SAFETY: a fresh, zeroed data frame of 4 KiB, 1:1 mapped; the block is 576 bytes.
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), crate::mem::virt_of(d as u64), b.len()) }; // uaccess: a fresh frame by its 1:1 address
@@ -561,7 +566,11 @@ fn spawn_full(
     rflags: u64,
     start: Option<&Start>,
 ) -> Option<usize> {
-    if personality != PERS_NATIVE && personality != PERS_LINUX_X86_64 && personality != PERS_WINDOWS_X86_64 {
+    if personality != PERS_NATIVE
+        && personality != PERS_LINUX_X86_64
+        && personality != PERS_WINDOWS_X86_64
+        && personality != PERS_DARWIN_X86_64
+    {
         crate::kprintln!("[daraja] NOT spawned: personality {} is reserved or unknown (AFR-0001 7.7)", personality);
         return None;
     }
@@ -933,7 +942,11 @@ fn spawn_pair_bundle(
     bundle_grant: Grant<'_>,
     app_work: Option<crate::vfs::ScopeKind>,
 ) -> Option<(usize, usize)> {
-    if (personality != PERS_LINUX_X86_64 && personality != PERS_WINDOWS_X86_64) || !mmu::nx() {
+    if (personality != PERS_LINUX_X86_64
+        && personality != PERS_WINDOWS_X86_64
+        && personality != PERS_DARWIN_X86_64)
+        || !mmu::nx()
+    {
         crate::kprintln!("[daraja] pair NOT spawned: personality {} or no NX on this CPU", personality);
         return None;
     }
@@ -3627,7 +3640,8 @@ pub fn spawn_dira(code: &[u8], window: bool, arg: &[u8], file: Option<&[u8]>) ->
     ];
     let grants: &[Grant] = if window { &all } else { &all[1..] };
     // mode: bit 0 text, bit 1 the test rig (Dira's two test addresses work only then)
-    let start = Start { mode: if window { 0 } else { 1 } | if rig { 2 } else { 0 }, arg, file };
+    let (mask_persona, mask_seed) = crate::afrivpn::mask_state();
+    let start = Start { mode: if window { 0 } else { 1 } | if rig { 2 } else { 0 }, arg, file, mask_persona, mask_seed };
     spawn_full(code, &[], grants, true, PERS_NATIVE, 0, 0, 0x202, Some(&start))
 }
 
@@ -5773,6 +5787,20 @@ fn vault_drop_if_empty() {
                 let _ = v.wipe_all(&mut crate::drbg::wipe);
                 *core::ptr::addr_of_mut!(VAULT) = None;
             }
+        }
+    }
+}
+
+/// W17-E: unconditionally wipe every parked vault page and drop the vault container cleanly (`AfriFind` wipe).
+pub fn wipe_all_vault_pages() -> usize {
+    // SAFETY: single core.
+    unsafe {
+        if let Some(ref mut v) = *core::ptr::addr_of_mut!(VAULT) {
+            let n = v.wipe_all(&mut crate::drbg::wipe);
+            *core::ptr::addr_of_mut!(VAULT) = None;
+            n
+        } else {
+            0
         }
     }
 }

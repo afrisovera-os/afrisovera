@@ -91,8 +91,10 @@ static mut INFO: Info = Info {
 
 /// The AfriSovera test controller (scripts/ci/qemu-hci-test.patch), which plays an Intel legacy chip.
 const TEST_ID: (u16, u16) = (0x46F4, 0xAF02);
-/// Intel's legacy controllers (before the bootloader parts), as Linux's btusb lists them.
+/// Intel's legacy controllers (before the bootloader parts).
 const INTEL_LEGACY: [u16; 4] = [0x07DC, 0x0A2A, 0x0A2B, 0x0AA7];
+/// Intel Generation-2 TLV controllers (e.g. AX211 `8087:0033`), which do not use legacy `.bseq` patches (`W17-C`).
+const INTEL_GEN2_TLV: [u16; 1] = [0x0033];
 
 /// One event packet from the interrupt endpoint (xhci.rs, timer interrupt).
 pub fn packet(pkt: &[u8]) {
@@ -547,8 +549,15 @@ fn start() -> bool {
     ACL_MAX_CREDITS.store(info.acl.1, Ordering::Release);
     let (vid, pid) = crate::xhci::bt_id();
     let intel = (vid == 0x8087 && INTEL_LEGACY.contains(&pid)) || (vid, pid) == TEST_ID;
+    let intel_gen2 = vid == 0x8087 && INTEL_GEN2_TLV.contains(&pid);
     info.fw = "ROM (the controller's own)";
-    if intel {
+    if intel_gen2 {
+        // AX211 / Gen-2 TLV path: probe TLV version (0xFC05 param [0xFF]) without running legacy .bseq patching.
+        if call(0xFC05, &[0xFF], &mut r).is_ok() {
+            crate::kprintln!("bt: Intel Gen-2 TLV controller {:04x}:{:04x} probed cleanly", vid, pid);
+        }
+        info.fw = "ROM (Intel Gen-2 TLV controller; no legacy .bseq patch needed)";
+    } else if intel {
         match call(0xFC05, &[], &mut r) {
             Ok(n) if n >= 9 => {
                 let mut v = [0u8; 9];

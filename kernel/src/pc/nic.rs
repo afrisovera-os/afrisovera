@@ -188,7 +188,12 @@ pub fn slot(idx: usize) -> Option<NicSlot> {
 }
 
 pub fn set_mac_on(idx: usize, mac: [u8; 6]) {
-    if idx < count() {
+    if let Some(s) = slot(idx) {
+        match s.kind {
+            DriverKind::Intel => { let _ = crate::e1000::set_mac_on(s.unit as usize, mac); }
+            DriverKind::Realtek => { let _ = crate::rtl8169::set_mac_on(s.unit as usize, mac); }
+            _ => {}
+        }
         // SAFETY: single core.
         unsafe { SLOTS[idx].mac = mac };
     }

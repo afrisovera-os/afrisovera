@@ -424,6 +424,22 @@ fn persist_saved() {
     }
 }
 
+/// Wipe cached Wi-Fi PMKs in RAM and delete saved credentials from VFS.
+pub fn wipe_saved() {
+    // SAFETY: mainline UI/shell context only.
+    unsafe {
+        for slot in &mut SAVED {
+            if let Some(ref mut entry) = slot {
+                crate::drbg::wipe(&mut entry.ssid);
+                crate::drbg::wipe(&mut entry.pmk);
+            }
+            *slot = None;
+        }
+    }
+    SAVED_LOADED.store(false, core::sync::atomic::Ordering::Release);
+    let _ = crate::vfs::remove(WIFI_CONF);
+}
+
 fn saved_pmk(ssid: &[u8]) -> Option<[u8; 32]> {
     if ssid.is_empty() || ssid.len() > 32 {
         return None;

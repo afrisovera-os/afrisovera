@@ -85,13 +85,61 @@ pub fn mask_macs(b: &mut [u8]) {
     }
 }
 
+/// Star out key=value or token secrets for `AfriVPN` and `AfriFind` in field reports (same-length in-place redaction).
+pub fn mask_vpn(b: &mut [u8]) {
+    const KEYS: [&[u8]; 7] = [
+        b"secret=",
+        b"psk=",
+        b"peer_pub=",
+        b"vpn_secret=",
+        b"AFRIFIND-UNLOCK:",
+        b"AFRIFIND-WIPE:",
+        b"sig=",
+    ];
+    let mut i = 0;
+    while i < b.len() {
+        let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k);
+        let line = &mut b[i..end];
+        for key in KEYS {
+            let mut pos = 0usize;
+            while pos + key.len() <= line.len() {
+                if let Some(rel) = line[pos..].windows(key.len()).position(|w| w.eq_ignore_ascii_case(key)) {
+                    let match_at = pos + rel;
+                    let boundary = match_at == 0
+                        || matches!(
+                            line[match_at - 1],
+                            b' ' | b'\t' | b'\r' | b',' | b';' | b':' | b'(' | b'[' | b'"' | b'\''
+                        );
+                    let val_start = match_at + key.len();
+                    if !boundary {
+                        pos = val_start;
+                        continue;
+                    }
+                    let val_end = line[val_start..]
+                        .iter()
+                        .position(|&c| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\''))
+                        .map_or(line.len(), |k| val_start + k);
+                    for c in &mut line[val_start..val_end] {
+                        *c = b'*';
+                    }
+                    pos = val_end;
+                } else {
+                    break;
+                }
+            }
+        }
+        i = (end + 1).min(b.len());
+    }
+}
+
 /// The report's whole masking, in report.rs's order: MACs to their maker half, then network names and passphrase
-/// prompts, then mail credentials and DKIM seed lines, then AfriCloud pairing and cluster key material. The fuzz target report_mask runs this.
+/// prompts, then mail credentials and DKIM seed lines, then AfriCloud pairing and cluster key material, then VPN/AfriFind secrets. The fuzz target report_mask runs this.
 pub fn mask_all(b: &mut [u8]) {
     mask_macs(b);
     mask_wifi(b);
     mask_mail(b);
     mask_cloud(b);
+    mask_vpn(b);
 }
 
 /// The refusal for any other address (the architect's words, 22 Nov 2026).
@@ -228,6 +276,42 @@ fn typed_wifi(line: &[u8]) -> Option<usize> {
             let verb = &rest[va..vb];
             if !AFRICLOUD_SAFE.iter().any(|s| verb.eq_ignore_ascii_case(s)) {
                 return Some(p + va);
+            }
+        }
+        if rest[a..b].eq_ignore_ascii_case(b"vpn") && w + 1 < n {
+            let (va, vb) = words[w + 1];
+            let verb = &rest[va..vb];
+            if verb.eq_ignore_ascii_case(b"set") && w + 2 < n {
+                let (ka, kb) = words[w + 2];
+                let fld = &rest[ka..kb];
+                if (fld.eq_ignore_ascii_case(b"secret")
+                    || fld.eq_ignore_ascii_case(b"psk")
+                    || fld.eq_ignore_ascii_case(b"peer_pub")
+                    || fld.eq_ignore_ascii_case(b"user"))
+                    && w + 3 < n
+                {
+                    return Some(p + words[w + 3].0);
+                }
+            } else if !(verb.eq_ignore_ascii_case(b"status")
+                || verb.eq_ignore_ascii_case(b"up")
+                || verb.eq_ignore_ascii_case(b"down")
+                || verb.eq_ignore_ascii_case(b"killswitch")
+                || verb.eq_ignore_ascii_case(b"selftest")
+                || verb.eq_ignore_ascii_case(b"load"))
+            {
+                return Some(p + va);
+            }
+        }
+        if rest[a..b].eq_ignore_ascii_case(b"afrifind") && w + 1 < n {
+            let (va, vb) = words[w + 1];
+            let verb = &rest[va..vb];
+            if (verb.eq_ignore_ascii_case(b"enroll")
+                || verb.eq_ignore_ascii_case(b"unlock")
+                || verb.eq_ignore_ascii_case(b"wipe")
+                || verb.eq_ignore_ascii_case(b"lock"))
+                && w + 2 < n
+            {
+                return Some(p + words[w + 2].0);
             }
         }
         if !rest[a..b].eq_ignore_ascii_case(b"wifi") {

@@ -747,3 +747,18 @@ pub fn present() -> bool {
     // SAFETY: boot-time state.
     unsafe { NDEVS > 0 }
 }
+
+/// Update active hardware MAC filter (`RAL0`/`RAH0`) for privacy MAC rotation.
+pub fn set_mac_on(unit: usize, mac: [u8; 6]) -> bool {
+    // SAFETY: single core.
+    unsafe {
+        if unit >= NDEVS || DEVS[unit].bar_pa == 0 {
+            return false;
+        }
+        let dv = &mut DEVS[unit];
+        dv.w(RAL0, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+        dv.w(RAH0, u32::from_le_bytes([mac[4], mac[5], 0, 0]) | 1 << 31);
+        dv.mac = mac;
+        true
+    }
+}

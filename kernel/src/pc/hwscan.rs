@@ -1135,6 +1135,13 @@ fn lookup(arg: &str) {
         } else if let Some((name, fam)) = hwdb::stick(v, d) {
             crate::kprintln!("hwscan: usb {:04x}:{:04x} is {} (Wi-Fi stick): missing; {}", v, d, name, hwdb::fw_line(hwdb::ufam_fw(fam)));
         } else {
+            for &(drv, how) in hwdb::DRIVERS {
+                if let How::Usb(parts) = how {
+                    if let Some(p) = parts.iter().find(|p| matches!(p.bind, hwdb::Bind::UsbId { vendor, product } if vendor == v && (product == 0xFFFF || product == d))) {
+                        return crate::kprintln!("hwscan: usb {:04x}:{:04x} is {}: {} drives it", v, d, p.name, drv);
+                    }
+                }
+            }
             crate::kprintln!("hwscan: usb {:04x}:{:04x}: USB devices are matched by their class when plugged in; plug it in and run hwscan", v, d);
         }
         return;

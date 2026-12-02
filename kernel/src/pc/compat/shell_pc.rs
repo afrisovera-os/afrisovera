@@ -384,6 +384,8 @@ pub fn intercept(line: &str) -> bool {
         "linux" => crate::foreign::linux_command(_rest),
         // Daraja stage W0: a Windows PE32+ test program through daraja-win (test images with win0; pc-win0)
         "win" => crate::foreign::windows_command(_rest),
+        // Daraja stage M1: a macOS Mach-O CLI test program through daraja-mac (test images with mac0; pc-mac1)
+        "mac" => crate::foreign::mac_command(_rest),
         // a CDC-NCM adapter's block counters; `usbnettest ncm`: the NCM block parser's selftest (reads only)
         "usbnettest" => crate::xhci::ncm_command(_rest),
         // where AfriSovera's boot file and boot entry would go next to Windows (reads only)
@@ -527,6 +529,7 @@ pub fn intercept(line: &str) -> bool {
         "lsusb" if _rest == "stallhub" => crate::xhci::stallhub_check(),
         // the stick's gathered writes, then SYNCHRONIZE CACHE when it caches (AFR-0011 V2's msc_sync)
         "lsusb" if _rest == "sync" => crate::xhci::sync_cmd(),
+        "lsusb" if _rest == "serialtest" => crate::xhci::serial_selftest(),
         "lsusb" => crate::xhci::list(),
         "lsps2" if _rest == "late" => crate::ps2::late_check(),
         "lsps2" if _rest == "cfg" => crate::ps2::cfg_check(),
@@ -715,6 +718,12 @@ pub fn intercept(line: &str) -> bool {
             not_here(cmd, "AArch64 ID_AA64* feature register")
         }
         "pmcr" => not_here(cmd, "PMCR_EL0 (AArch64 performance monitors)"),
+        "record" => crate::afrirec::cmd(_rest),
+        "picha" => crate::picha::cmd(_rest),
+        "hotspot" => crate::virtio::hotspot_cmd(_rest),
+        "vpn" => crate::afrivpn::cmd(_rest),
+        "privacy" => crate::afrivpn::privacy_cmd(_rest),
+        "afrifind" => crate::afrifind::cmd(_rest),
         _ => return false,
     }
     true

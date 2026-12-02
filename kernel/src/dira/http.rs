@@ -469,3 +469,110 @@ pub fn request_accept(u: &Url, accept: &[u8], out: &mut [u8]) -> Option<usize> {
     out[..b.len()].copy_from_slice(b.get());
     Some(b.len())
 }
+
+/// W17-E (`AfriMask`): self-contained HTTP request synthesis (copied directly into `/tmp/dira-canon` by `build-dira.sh`).
+pub fn request_masked(u: &Url, mask: u8, seed: u32, out: &mut [u8]) -> Option<usize> {
+    if mask == 0 {
+        return request(u, out);
+    }
+    request_accept_masked(u, b"text/html, text/plain;q=0.9", mask, seed, out)
+}
+
+/// W17-E (`AfriMask`): synthesized coherent browser headers matching OS persona `1..=5` (`0` = default Dira).
+pub fn request_accept_masked(u: &Url, accept: &[u8], mask: u8, seed: u32, out: &mut [u8]) -> Option<usize> {
+    if mask == 0 {
+        return request_accept(u, accept, out);
+    }
+    let eff = match mask {
+        5 => ((seed & 3) as u8) + 1,
+        m @ 1..=4 => m,
+        _ => return request_accept(u, accept, out),
+    };
+    let v = ((seed >> 2) % 3) as usize;
+    let al: &[u8] = match (seed >> 4) % 3 {
+        0 => b"en-US,en;q=0.9",
+        1 => b"en-GB,en;q=0.9",
+        _ => b"en-US,en;q=0.8",
+    };
+    let (ua, ch_ua, ch_plat): (&[u8], Option<&[u8]>, Option<&[u8]>) = match eff {
+        1 => {
+            const U: [&[u8]; 3] = [
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+            ];
+            (U[v], Some(b"\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""), Some(b"\"Windows\""))
+        }
+        2 => {
+            const U: [&[u8]; 3] = [
+                b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+                b"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+                b"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+            ];
+            (U[v], None, None)
+        }
+        3 => {
+            const U: [&[u8]; 3] = [
+                b"Mozilla/5.0 (iPad; CPU OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
+                b"Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+                b"Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Mobile/15E148 Safari/604.1",
+            ];
+            (U[v], None, None)
+        }
+        _ => {
+            const U: [&[u8]; 3] = [
+                b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                b"Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+                b"Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+            ];
+            (U[v], None, Some(b"\"Linux\""))
+        }
+    };
+    let mut b: Buf<1024> = Buf::new();
+    let mut port = [0u8; 6];
+    let mut pn = 0;
+    if u.port != if u.https { 443 } else { 80 } {
+        let mut pv = u.port;
+        let mut d = [0u8; 5];
+        let mut k = 0;
+        loop {
+            d[4 - k] = b'0' + (pv % 10) as u8;
+            k += 1;
+            pv /= 10;
+            if pv == 0 {
+                break;
+            }
+        }
+        port[0] = b':';
+        port[1..1 + k].copy_from_slice(&d[5 - k..]);
+        pn = 1 + k;
+    }
+    let mut ok = b.push(b"GET ")
+        && b.push(u.path.get())
+        && b.push(b" HTTP/1.1\r\nHost: ")
+        && b.push(u.host.get())
+        && b.push(&port[..pn])
+        && b.push(b"\r\nUser-Agent: ")
+        && b.push(ua);
+    if ok {
+        if let Some(cu) = ch_ua {
+            ok = b.push(b"\r\nSec-CH-UA: ") && b.push(cu);
+        }
+    }
+    if ok {
+        if let Some(cp) = ch_plat {
+            ok = b.push(b"\r\nSec-CH-UA-Platform: ") && b.push(cp);
+        }
+    }
+    ok = ok
+        && b.push(b"\r\nAccept: ")
+        && b.push(accept)
+        && b.push(b"\r\nAccept-Language: ")
+        && b.push(al)
+        && b.push(b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    if !ok || b.len() > out.len() {
+        return None;
+    }
+    out[..b.len()].copy_from_slice(b.get());
+    Some(b.len())
+}

@@ -554,18 +554,48 @@ pub fn init() {
 /// mistake as the heap `assert!` below — a bound that takes the machine down instead of
 /// failing the spawn. Both frames are taken up front so a half-built address space is
 /// never left behind: if the second one is not there, the first is released.
+/// Helper returning the level-1 translation table pointer for a process's `ttbr0`.
+/// On `board-m1` (`T0SZ=16` 48-bit walk), `ttbr0` points to a level-0 table whose
+/// slot `0` holds the level-1 table covering `[0, 512 GiB)`.
+#[inline]
+unsafe fn proc_l1(ttbr0: u64) -> *mut u64 {
+    #[cfg(feature = "board-m1")]
+    {
+        let l0 = crate::paging::phys_to_kernel_va(ttbr0 & DESC_ADDR) as *const u64;
+        let l1_pa = l0.read_volatile() & DESC_ADDR; // uaccess: a page-table entry
+        crate::paging::phys_to_kernel_va(l1_pa) as *mut u64
+    }
+    #[cfg(not(feature = "board-m1"))]
+    {
+        ttbr0 as *mut u64
+    }
+}
+
 unsafe fn build_address_space(idx: usize, mmio: Option<u64>) -> Option<u64> {
     let (code_pa, stack_pa) = user_slot_pas(idx)?;
-    let l1 = frame::alloc()? as *mut u64;
+    #[cfg(feature = "board-m1")]
+    let l0 = frame::alloc()? as *mut u64;
+    let l1 = match frame::alloc() {
+        Some(f) => f as *mut u64,
+        None => {
+            #[cfg(feature = "board-m1")]
+            frame::free(l0 as usize);
+            return None;
+        }
+    };
     let l2 = match frame::alloc() {
         Some(f) => f as *mut u64,
         None => {
             frame::free(l1 as usize);
+            #[cfg(feature = "board-m1")]
+            frame::free(l0 as usize);
             return None;
         }
     };
     // Zero both tables (frame allocator does not clear).
     for i in 0..512 {
+        #[cfg(feature = "board-m1")]
+        l0.add(i).write(0); // uaccess: a page-table entry
         l1.add(i).write(0); // uaccess: a page-table entry
         l2.add(i).write(0); // uaccess: a page-table entry
     }
@@ -587,6 +617,8 @@ unsafe fn build_address_space(idx: usize, mmio: Option<u64>) -> Option<u64> {
         if !(MMIO_PHYS_BASE..MMIO_PHYS_BASE + TWO_MIB as u64).contains(&pa) || pa & 0xFFF != 0 {
             frame::free(l2 as usize);
             frame::free(l1 as usize);
+            #[cfg(feature = "board-m1")]
+            frame::free(l0 as usize);
             return None;
         }
         let l3 = addr_of_mut!(DEVICE_L3[idx].0) as *mut u64;
@@ -594,9 +626,16 @@ unsafe fn build_address_space(idx: usize, mmio: Option<u64>) -> Option<u64> {
             l3.add(i).write(0); // uaccess: a page-table entry
         }
         l3.add(((pa - MMIO_PHYS_BASE) >> 12) as usize).write(user_device_page(pa)); // uaccess: a page-table entry
-        l2.add(3).write(l3 as u64 | paging::TABLE_DESC); // uaccess: a page-table entry; VA 0x8060_0000
+        l2.add(3).write(paging::kernel_virt_to_phys(l3 as u64) | paging::TABLE_DESC); // uaccess: a page-table entry; VA 0x8060_0000
     }
 
+    #[cfg(feature = "board-m1")]
+    {
+        crate::paging::copy_kernel_el1_mappings(l0, l1); // uaccess: a page-table entry (copies EL1 peripheral/RAM/FB windows)
+        l0.add(0).write(l1 as u64 | paging::TABLE_DESC); // uaccess: a page-table entry
+        Some(l0 as u64)
+    }
+    #[cfg(not(feature = "board-m1"))]
     Some(l1 as u64)
 }
 
@@ -681,13 +720,15 @@ unsafe fn reap(pid: usize) {
         return;
     }
     if (*p).ttbr0 != 0 {
-        let l1 = (*p).ttbr0 as *mut u64;
+        let l1 = proc_l1((*p).ttbr0);
         let l2 = l1.add(2).read_volatile() & DESC_ADDR; // uaccess: the ended process's own L1 table (a frame)
         asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack));
         if l2 != 0 {
             frame::free(l2 as usize);
         }
         frame::free(l1 as usize);
+        #[cfg(feature = "board-m1")]
+        frame::free((*p).ttbr0 as usize);
         (*p).ttbr0 = 0;
     }
     free_kstack(core::mem::replace(&mut (*p).kstack, 0));
@@ -958,9 +999,10 @@ unsafe fn el0_reach_audit(ttbr0: u64, mmio: Option<u64>) -> (usize, usize, usize
     const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
     unsafe fn walk(table: u64, level: u32, va_base: u64, mmio: Option<u64>, leaves: &mut usize, outside: &mut usize, dev: &mut usize) {
         let shift = 39 - 9 * level; // level 1: 30, level 2: 21, level 3: 12
+        let table_va = crate::paging::phys_to_kernel_va(table) as *const u64;
         for i in 0..512u64 {
-            // SAFETY: page tables are 1:1 mapped frames the kernel built (or its own static tables).
-            let e = unsafe { (table as *const u64).add(i as usize).read_volatile() }; // uaccess: a page-table entry
+            // SAFETY: page tables are 1:1 mapped frames or relocated kernel tables mapped via phys_to_kernel_va.
+            let e = unsafe { table_va.add(i as usize).read_volatile() }; // uaccess: a page-table entry
             if e & 1 == 0 {
                 continue;
             }
@@ -989,8 +1031,12 @@ unsafe fn el0_reach_audit(ttbr0: u64, mmio: Option<u64>) -> (usize, usize, usize
         }
     }
     let (mut leaves, mut outside, mut dev) = (0usize, 0usize, 0usize);
+    #[cfg(feature = "board-m1")]
+    let start_level = 0u32;
+    #[cfg(not(feature = "board-m1"))]
+    let start_level = 1u32;
     // SAFETY: as above.
-    unsafe { walk(ttbr0 & ADDR, 1, 0, mmio, &mut leaves, &mut outside, &mut dev) };
+    unsafe { walk(ttbr0 & ADDR, start_level, 0, mmio, &mut leaves, &mut outside, &mut dev) };
     (leaves, outside, dev)
 }
 
@@ -1292,6 +1338,90 @@ extern "C" fn rust_irq_from_el0() {
     }
 }
 
+#[cfg(feature = "board-m1")]
+static EL0_FIQ_PREEMPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "board-m1")]
+pub fn el0_fiq_preempts() -> u64 {
+    EL0_FIQ_PREEMPTS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Timer FIQ taken while a preemptible process runs at EL0 (`board-m1`).
+/// Rearms the Generic Timer (which also deasserts level-triggered CNTP PPI on QEMU GICv2)
+/// and invokes the preemptive round-robin scheduler.
+#[no_mangle]
+extern "C" fn rust_fiq_from_el0() {
+    #[cfg(feature = "board-m1")]
+    if crate::aic::handle_fiq_common() {
+        EL0_FIQ_PREEMPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: called from lower EL0 FIQ frame after timer rearm.
+        unsafe { preempt() };
+    }
+}
+
+/// Shell verification (`fiq selftest`) proving real FIQ interrupts trigger EL0 preemption
+/// (`SPSR_EL1 = 0x300` -> both I and F unmasked at EL0t) under QEMU GICv2 Group 0 `FIQEn`.
+#[cfg(feature = "board-m1")]
+pub fn run_fiq_selftest() {
+    let part = crate::fdt::intc_part();
+    if part != crate::fdt_parse::IntcPart::GicV2 {
+        crate::kprintln!(
+            "fiq selftest: non-GIC board {:?}, existing fiq_ticks={}, el0_preempts={}",
+            part,
+            crate::aic::fiq_ticks(),
+            el0_fiq_preempts()
+        );
+        return;
+    }
+    let gicd = crate::gic::dist_base();
+    let gicc = crate::gic::cpu_base();
+    if gicd == 0 || gicc == 0 {
+        crate::kprintln!("fiq selftest: FAIL (missing GIC base)");
+        return;
+    }
+
+    let saved_daif = crate::cpu::irq_save();
+    let ticks_before = crate::aic::fiq_ticks();
+    let preempts_before = el0_fiq_preempts();
+
+    // SAFETY: single-core, IRQ+FIQ masked while switching GICv2 temporarily to Group 0 FIQEn.
+    unsafe {
+        let old_gicd_ctlr = core::ptr::read_volatile(gicd as *const u32); // uaccess: GIC MMIO
+        let old_gicc_ctlr = core::ptr::read_volatile(gicc as *const u32); // uaccess: GIC MMIO
+        // Mask PL011 UART RX (INTID 33 = bit 1 of ICENABLER1) during FIQEn so serial RX cannot storm FIQ.
+        core::ptr::write_volatile((gicd + 0x184) as *mut u32, 1 << 1); // uaccess: GIC MMIO
+        core::ptr::write_volatile((gicd + 0x080) as *mut u32, 0); // uaccess: GIC MMIO (IGROUPR0 = Group 0)
+        core::ptr::write_volatile((gicd + 0x100) as *mut u32, 1 << crate::timer::TIMER_INTID); // uaccess: GIC MMIO
+        core::ptr::write_volatile(gicd as *mut u32, 0x3); // uaccess: GIC MMIO (EnableGrp0 | EnableGrp1)
+        core::ptr::write_volatile((gicc + 0x004) as *mut u32, 0xFF); // uaccess: GIC MMIO (PMR)
+        core::ptr::write_volatile(gicc as *mut u32, 0x9); // uaccess: GIC MMIO (FIQEn | EnableGrp0)
+        crate::cpu::dsb();
+        crate::cpu::isb();
+
+        if spawn_or_refuse(3, &user_worker_start as *const u8, &user_worker_end as *const u8, true, None) {
+            let _ = spawn_or_refuse(4, &user_worker_start as *const u8, &user_worker_end as *const u8, true, None);
+            schedule_switch();
+        }
+
+        // Quiesce timer and restore Group 1 IRQ mode before unmasking UART RX / CPU interrupts.
+        crate::timer::rearm();
+        core::ptr::write_volatile(gicc as *mut u32, old_gicc_ctlr); // uaccess: GIC MMIO
+        core::ptr::write_volatile(gicd as *mut u32, old_gicd_ctlr); // uaccess: GIC MMIO
+        core::ptr::write_volatile((gicd + 0x104) as *mut u32, 1 << 1); // uaccess: GIC MMIO (re-enable INTID 33)
+        crate::cpu::dsb();
+        crate::cpu::isb();
+    }
+    crate::cpu::irq_restore(saved_daif);
+
+    let dt = crate::aic::fiq_ticks().saturating_sub(ticks_before);
+    let dp = el0_fiq_preempts().saturating_sub(preempts_before);
+    if dt > 0 && dp > 0 {
+        crate::kprintln!("fiq selftest: 2/2 PASS (fiq_ticks={}, el0_fiq_preempts={})", dt, dp);
+    } else {
+        crate::kprintln!("fiq selftest: FAIL (fiq_ticks={}, el0_fiq_preempts={})", dt, dp);
+    }
+}
+
 // --- Syscalls ----------------------------------------------------------------
 unsafe fn cap_lookup(pid: usize, handle: usize, need: u8) -> Option<usize> {
     if handle >= N_CAPS {
@@ -1457,7 +1587,7 @@ extern "C" fn rust_svc_dispatch(frame: *mut u64) {
             }
             SYS_TIME => {
                 // PL031 RTC seconds since epoch (already in an unsafe context).
-                core::ptr::read_volatile(0x0901_0000 as *const u32) as u64 // uaccess: the PL031 RTC register
+                crate::board::read_rtc_secs()
             }
             SYS_AI => {
                 // Pointer-arg host call: read the prompt from the CALLER's memory
@@ -2316,7 +2446,7 @@ unsafe fn time_now(pid: usize, h: u64, ptr: u64) -> u64 {
     if !user_range(ptr, 16, true) {
         return err(E_FAULT);
     }
-    let secs = core::ptr::read_volatile(0x0901_0000 as *const u32) as u64; // uaccess: the PL031 RTC register
+    let secs = crate::board::read_rtc_secs();
     let flags: u32 = if secs < CLOCK_SET_AFTER { 1 } else { 0 };
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&secs.to_le_bytes());
@@ -2377,7 +2507,7 @@ unsafe fn map_entry(pid: usize, va: u64, make: bool) -> Option<*mut u64> {
     if (*p).ttbr0 == 0 || !(MAP_LO..MAP_HI).contains(&va) {
         return None;
     }
-    let l1 = (*p).ttbr0 as *mut u64;
+    let l1 = proc_l1((*p).ttbr0);
     if (*p).map_l2 == 0 {
         if !make {
             return None;
@@ -2559,7 +2689,7 @@ fn vmo_release(pid: usize) {
         }
         if (*p).map_l2 != 0 {
             let l2 = (*p).map_l2 as *mut u64;
-            ((*p).ttbr0 as *mut u64).add(MAP_SLOT).write_volatile(0); // uaccess: a page-table entry
+            proc_l1((*p).ttbr0).add(MAP_SLOT).write_volatile(0); // uaccess: a page-table entry
             core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack));
             for i in 0..512 {
                 let e = l2.add(i).read_volatile(); // uaccess: a page-table entry
@@ -2580,7 +2710,6 @@ fn vmo_release(pid: usize) {
 /// G2 part 2's condition 1 (architect's S5 verdict): every page EL0 can reach in pid's tables lies inside its code,
 /// its stack or its map area (or the device window a driver was granted). Walks L1, L2 and L3 and prints one line.
 unsafe fn el0_walk(pid: usize) {
-    let l1 = (*proc_ptr(pid)).ttbr0 as *const u64;
     let (mut n, mut bad) = (0u32, 0u32);
     let inside = |va: u64, size: u64| -> bool {
         let end = va + size;
@@ -2589,42 +2718,69 @@ unsafe fn el0_walk(pid: usize) {
             || (va >= USER_MMIO_VA && end <= USER_MMIO_VA + TWO_MIB as u64)
     };
     let el0 = |d: u64| d & (1 << 6) != 0; // AP[1]: EL0 may access
-    for i1 in 0..512u64 {
-        let d1 = l1.add(i1 as usize).read_volatile(); // uaccess: a page-table entry
-        if d1 & 1 == 0 {
-            continue;
-        }
-        let va1 = i1 << 30;
-        if d1 & 2 == 0 {
-            if el0(d1) {
-                n += 1;
-                bad += (!inside(va1, 1 << 30)) as u32;
-            }
-            continue;
-        }
-        let l2 = (d1 & DESC_ADDR) as *const u64;
-        for i2 in 0..512u64 {
-            let d2 = l2.add(i2 as usize).read_volatile(); // uaccess: a page-table entry
-            if d2 & 1 == 0 {
+    let walk_l1 = |l1: *const u64, base_va0: u64, n: &mut u32, bad: &mut u32| {
+        for i1 in 0..512u64 {
+            let d1 = l1.add(i1 as usize).read_volatile(); // uaccess: a page-table entry
+            if d1 & 1 == 0 {
                 continue;
             }
-            let va2 = va1 + (i2 << 21);
-            if d2 & 2 == 0 {
-                if el0(d2) {
-                    n += 1;
-                    bad += (!inside(va2, 1 << 21)) as u32;
+            let va1 = base_va0 | (i1 << 30);
+            if d1 & 2 == 0 {
+                if el0(d1) {
+                    *n += 1;
+                    *bad += (!inside(va1, 1 << 30)) as u32;
                 }
                 continue;
             }
-            let l3 = (d2 & DESC_ADDR) as *const u64;
-            for i3 in 0..512u64 {
-                let d3 = l3.add(i3 as usize).read_volatile(); // uaccess: a page-table entry
-                if d3 & 3 == 3 && el0(d3) {
-                    n += 1;
-                    bad += (!inside(va2 + (i3 << 12), 4096)) as u32;
+            let l2 = crate::paging::phys_to_kernel_va(d1 & DESC_ADDR) as *const u64;
+            for i2 in 0..512u64 {
+                let d2 = l2.add(i2 as usize).read_volatile(); // uaccess: a page-table entry
+                if d2 & 1 == 0 {
+                    continue;
+                }
+                let va2 = va1 + (i2 << 21);
+                if d2 & 2 == 0 {
+                    if el0(d2) {
+                        *n += 1;
+                        *bad += (!inside(va2, 1 << 21)) as u32;
+                    }
+                    continue;
+                }
+                let l3 = crate::paging::phys_to_kernel_va(d2 & DESC_ADDR) as *const u64;
+                for i3 in 0..512u64 {
+                    let d3 = l3.add(i3 as usize).read_volatile(); // uaccess: a page-table entry
+                    if d3 & 3 == 3 && el0(d3) {
+                        *n += 1;
+                        *bad += (!inside(va2 + (i3 << 12), 4096)) as u32;
+                    }
                 }
             }
         }
+    };
+    #[cfg(feature = "board-m1")]
+    {
+        let l0 = crate::paging::phys_to_kernel_va((*proc_ptr(pid)).ttbr0 & DESC_ADDR) as *const u64;
+        for i0 in 0..512u64 {
+            let d0 = l0.add(i0 as usize).read_volatile(); // uaccess: a page-table entry
+            if d0 & 1 == 0 {
+                continue;
+            }
+            let va0 = i0 << 39;
+            if d0 & 2 == 0 {
+                if el0(d0) {
+                    n += 1;
+                    bad += (!inside(va0, 1 << 39)) as u32;
+                }
+                continue;
+            }
+            let l1 = crate::paging::phys_to_kernel_va(d0 & DESC_ADDR) as *const u64;
+            walk_l1(l1, va0, &mut n, &mut bad);
+        }
+    }
+    #[cfg(not(feature = "board-m1"))]
+    {
+        let l1 = proc_l1((*proc_ptr(pid)).ttbr0) as *const u64;
+        walk_l1(l1, 0, &mut n, &mut bad);
     }
     crate::kprintln!(
         "[vmo] walk P{}: {} EL0 entries, {} outside its code, stack and map area ({})",
@@ -2638,7 +2794,14 @@ unsafe fn el0_walk(pid: usize) {
 /// The boot check for the map area (architect's S5 verdict): a board whose RAM reaches MAP_LO would put objects in
 /// the kernel's view of RAM, so the boot stops here, loudly, rather than run that way.
 pub fn map_area_check() {
-    let end = crate::board::resolved().ram_end();
+    let r = crate::board::resolved();
+    let base = r.ram_base;
+    let end = r.ram_end();
+    #[cfg(feature = "board-m1")]
+    if base < MAP_HI && end > MAP_LO {
+        panic!("map area: this board's RAM {:#x}..{:#x} overlaps the map area {:#x}..{:#x}", base, end, MAP_LO, MAP_HI);
+    }
+    #[cfg(not(feature = "board-m1"))]
     if end > MAP_LO {
         panic!("map area: this board's RAM ends at {:#x}, at or past the map area at {:#x} (process.rs MAP_SLOT)", end, MAP_LO);
     }
@@ -2708,7 +2871,11 @@ extern "C" fn user_bootstrap(idx: usize) -> ! {
         cpu::set_ttbr0(ttbr0);
         // SPSR EL0t: preemptible → IRQ unmasked (0x340 masks D/A/F, enables I);
         // cooperative → all DAIF masked (0x3C0).
-        let spsr: u64 = if (*proc_ptr(idx)).preempt { 0x340 } else { 0x3C0 };
+        let spsr: u64 = if (*proc_ptr(idx)).preempt {
+        if cfg!(feature = "board-m1") { 0x300 } else { 0x340 }
+    } else {
+        0x3C0
+    };
         asm!(
             "msr sp_el0, {sp}",
             "msr elr_el1, {entry}",

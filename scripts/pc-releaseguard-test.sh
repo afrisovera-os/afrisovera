@@ -24,6 +24,7 @@ TA="release build refused: the test images' feature test-apps is set \\(AFR-0010
 BA="release build refused: the bench images' feature bench-apps is set \\(AFR-0010 section 7\\)"
 C0="release build refused: the compat test feature compat0 is set \\(AFR-0010 section 7\\)"
 W0="release build refused: the Windows compat test feature win0 is set \\(AFR-0010 section 7\\)"
+M0="release build refused: the macOS compat test feature mac0 is set \\(AFR-0010 section 7\\)"
 WS="release build refused: the Wi-Fi test feature wifi-sim is set \\(AFR-0010 section 7\\)"
 PLANT="release build refused: the planted row \(demo: false\) holds the DEMO update key's bytes \(AFR-0010 section 7\)"
 CAT_PLANT="release build refused: the planted catalog row \(demo: false\) holds the DEMO catalog key's bytes \(DRV-AI-2\)"
@@ -63,6 +64,10 @@ grade_c0() {
 
 grade_w0() {
     grade_feat "$1" "$2" "$W0" "win0"
+}
+
+grade_m0() {
+    grade_feat "$1" "$2" "$M0" "mac0"
 }
 
 grade_ws() {
@@ -194,6 +199,9 @@ selftest() {
     { cat "$W/rel.log"; echo "error[E0080]: evaluation panicked: release build refused: the Windows compat test feature win0 is set (AFR-0010 section 7)"; } > "$W/w0.log"
     if grade_w0 101 "$W/w0.log" > /dev/null 2>&1; then pass=$((pass+1)); echo "    arm win0-refused: green (expected green) OK"; else bad=$((bad+1)); echo "    arm win0-refused: red  <-- GRADER BUG"; fi
     if grade_w0 101 "$W/rel.log" > /dev/null 2>&1; then bad=$((bad+1)); echo "    arm win0-unnamed: green  <-- GRADER BUG"; else pass=$((pass+1)); echo "    arm win0-unnamed: red (expected red) OK"; fi
+    { cat "$W/rel.log"; echo "error[E0080]: evaluation panicked: release build refused: the macOS compat test feature mac0 is set (AFR-0010 section 7)"; } > "$W/m0.log"
+    if grade_m0 101 "$W/m0.log" > /dev/null 2>&1; then pass=$((pass+1)); echo "    arm mac0-refused: green (expected green) OK"; else bad=$((bad+1)); echo "    arm mac0-refused: red  <-- GRADER BUG"; fi
+    if grade_m0 101 "$W/rel.log" > /dev/null 2>&1; then bad=$((bad+1)); echo "    arm mac0-unnamed: green  <-- GRADER BUG"; else pass=$((pass+1)); echo "    arm mac0-unnamed: red (expected red) OK"; fi
     { cat "$W/rel.log"; echo "error[E0080]: evaluation panicked: release build refused: the Wi-Fi test feature wifi-sim is set (AFR-0010 section 7)"; } > "$W/ws.log"
     if grade_ws 101 "$W/ws.log" > /dev/null 2>&1; then pass=$((pass+1)); echo "    arm wifisim-refused: green (expected green) OK"; else bad=$((bad+1)); echo "    arm wifisim-refused: red  <-- GRADER BUG"; fi
     if grade_ws 101 "$W/rel.log" > /dev/null 2>&1; then bad=$((bad+1)); echo "    arm wifisim-unnamed: green  <-- GRADER BUG"; else pass=$((pass+1)); echo "    arm wifisim-unnamed: red (expected red) OK"; fi
@@ -216,7 +224,7 @@ VEOF
     if grade_rig "$W/qemu_bad.rs" "$W/vfs_ok.rs" > /dev/null 2>&1; then bad=$((bad+1)); echo "    arm rig-unguarded: green  <-- GRADER BUG"; else pass=$((pass+1)); echo "    arm rig-unguarded: red (expected red) OK"; fi
     rm -rf "$W"
     echo "  grader selftest: $pass ok / $bad FAIL"
-    [ "$bad" -eq 0 ] && [ "$pass" -eq 28 ]
+    [ "$bad" -eq 0 ] && [ "$pass" -eq 30 ]
 }
 
 echo "== PC safe updates: release guard against demo keys (AFR-0010 section 7) =="
@@ -227,12 +235,15 @@ W="$(mktemp -d "$T/pc-releaseguard.XXXXXX")"
 # its own target folder, so the main build's artifacts are left as they are
 TD=target/releaseguard
 chk() { cargo check -p mansa-kernel --bin mansa-pc --features "$1" --target x86_64-unknown-uefi --target-dir "$TD" > "$W/$2.log" 2>&1; }
-mkdir -p "$W/compat0" "$W/win0"
+mkdir -p "$W/compat0" "$W/win0" "$W/mac0"
 for f in b hello0.cpio fault0.cpio bench0.cpio mprot0.cpio mprot1.cpio lua_base.cpio clock1.cpio fs0.cpio fs1.cpio fs2.cpio sqlite3_base.cpio busybox_base.cpio; do
     : > "$W/compat0/$f"
 done
 for f in wb win_hello0.cpio win_file0.cpio win_caps0.cpio win_raw_sys0.cpio; do
     : > "$W/win0/$f"
+done
+for f in dm mac_hello1.cpio mac_file1.cpio mac_heap_time1.cpio mac_wx_rawsys1.cpio; do
+    : > "$W/mac0/$f"
 done
 chk pc control; crc=$?
 chk pc,release release; rrc=$?
@@ -245,6 +256,8 @@ DARAJA_BRIDGE_BIN="$W/compat0/b" DARAJA_BUNDLE_DIR="$W/compat0" chk pc,release,c
 DARAJA_BRIDGE_BIN="$W/compat0/b" DARAJA_BUNDLE_DIR="$W/compat0" chk pc,compat0 c0ctl; c0crc=$?
 DARAJA_WIN_BRIDGE_BIN="$W/win0/wb" DARAJA_WIN_BUNDLE_DIR="$W/win0" chk pc,release,win0 win0; w0rc=$?
 DARAJA_WIN_BRIDGE_BIN="$W/win0/wb" DARAJA_WIN_BUNDLE_DIR="$W/win0" chk pc,win0 w0ctl; w0crc=$?
+DARAJA_MAC_BRIDGE_BIN="$W/mac0/dm" DARAJA_MAC_BUNDLE_DIR="$W/mac0" chk pc,release,mac0 mac0; m0rc=$?
+DARAJA_MAC_BRIDGE_BIN="$W/mac0/dm" DARAJA_MAC_BUNDLE_DIR="$W/mac0" chk pc,mac0 m0ctl; m0crc=$?
 chk pc,release,wifi-sim wifisim; wsrc=$?
 chk pc,wifi-sim wsctl; wscrc=$?
 grep -aE "bench images' feature" "$W/benchapps.log" | sed "s/^/  benchapps | /"
@@ -253,6 +266,8 @@ grep -aE "compat0 is set" "$W/compat0.log" | sed "s/^/  compat0 | /"
 echo "  compat0 control (pc,compat0): exit $c0crc; compat0 release (pc,release,compat0): exit $c0rc"
 grep -aE "win0 is set" "$W/win0.log" | sed "s/^/  win0 | /"
 echo "  win0 control (pc,win0): exit $w0crc; win0 release (pc,release,win0): exit $w0rc"
+grep -aE "mac0 is set" "$W/mac0.log" | sed "s/^/  mac0 | /"
+echo "  mac0 control (pc,mac0): exit $m0crc; mac0 release (pc,release,mac0): exit $m0rc"
 grep -aE "wifi-sim is set" "$W/wifisim.log" | sed "s/^/  wifisim | /"
 echo "  wifi-sim control (pc,wifi-sim): exit $wscrc; wifi-sim release (pc,release,wifi-sim): exit $wsrc"
 grep -aE "test images' feature" "$W/testapps.log" | sed "s/^/  testapps | /"
@@ -264,6 +279,7 @@ if grade "$crc" "$W/control.log" "$rrc" "$W/release.log" "$prc" "$W/plant.log" &
     && grade_ba "$brc" "$W/benchapps.log" && [ "$bcrc" -eq 0 ] \
     && grade_c0 "$c0rc" "$W/compat0.log" && [ "$c0crc" -eq 0 ] \
     && grade_w0 "$w0rc" "$W/win0.log" && [ "$w0crc" -eq 0 ] \
+    && grade_m0 "$m0rc" "$W/mac0.log" && [ "$m0crc" -eq 0 ] \
     && grade_ws "$wsrc" "$W/wifisim.log" && [ "$wscrc" -eq 0 ] \
     && grade_rig kernel/src/pc/qemu.rs kernel/src/vfs.rs; then
     rm -rf "$W"

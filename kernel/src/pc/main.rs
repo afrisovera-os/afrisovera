@@ -229,6 +229,7 @@ mod btparse;
 mod bt_l2cap;
 mod bt_gatt;
 mod hidparse;
+mod usb_serial_proto;
 mod bt;
 mod fwdb;
 mod drvidx;
@@ -255,6 +256,11 @@ mod pppoe_proto; // AfriLink SC-11a PPPoE Discovery/Session, TCP MSS clamp, and 
 mod afrilink; // AfriLink SC-11a multi-WAN failover & Starlink satellite profile engine
 #[allow(dead_code)]
 mod afriadmin; // SC-9 Deterministic Preview-and-Confirm server admin engine
+mod afrirec; // W17-D bounded tile-RLE screen recorder
+mod picha; // W17-D image viewer & pixel editor
+mod vpn_proto; // W17-E frozen Wire/SOCKS5/HTTP-CONNECT/Mask parser & policy
+mod afrivpn; // W17-E pluggable VPN, leak kill-switch & AfriMask privacy shield
+mod afrifind; // W17-E opt-in Ed25519 lock & secret wipe
 
 use alloc::vec::Vec;
 use core::panic::PanicInfo;

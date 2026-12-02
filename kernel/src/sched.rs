@@ -265,10 +265,24 @@ cpu_switch:
 
 .global thread_trampoline
 thread_trampoline:
-    msr daifclr, #2      // enable IRQs so this thread can be preempted
-    mov x0, x20          // arg
-    blr x19              // entry(arg)
-1:  wfe                  // entry is `-> !`; if it ever returns, park
+    bl  thread_unmask_irqs // unmask IRQ (and FIQ on board-m1) so thread can be preempted
+    mov x0, x20            // arg
+    blr x19                // entry(arg)
+1:  wfe                    // entry is `-> !`; if it ever returns, park
     b   1b
 "#
 );
+
+/// Unmask timer interrupts on entry to a newly spawned kernel thread.
+#[no_mangle]
+pub extern "C" fn thread_unmask_irqs() {
+    // SAFETY: modifies DAIF.I (and DAIF.F on board-m1 where timer uses FIQ) on current CPU.
+    #[cfg(feature = "board-m1")]
+    unsafe {
+        core::arch::asm!("msr daifclr, #3", options(nomem, nostack));
+    }
+    #[cfg(not(feature = "board-m1"))]
+    unsafe {
+        core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+    }
+}

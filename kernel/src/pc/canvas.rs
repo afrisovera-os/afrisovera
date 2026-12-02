@@ -222,6 +222,14 @@ pub fn pixels() -> *const u32 {
     }
 }
 
+/// Allocated capacity of the active canvas buffer in pixels (`0` if backed only by the fallback page).
+pub fn cap_pixels() -> usize {
+    match ensure_buf() {
+        Some((_, cap)) => cap,
+        None => 0,
+    }
+}
+
 /// The rows drawn since the screen last copied the canvas, as up to NSPAN separate spans
 /// [top, bottom) (architect's notes, 10 Nov 2026: copy only what changed; N4: boxes far apart
 /// must not copy every row between them). Spans that overlap or nearly touch merge; a span

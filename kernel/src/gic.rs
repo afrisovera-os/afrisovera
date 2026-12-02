@@ -85,11 +85,15 @@ fn mmio_r(addr: usize) -> u32 {
 
 /// Initialize the distributor and this CPU's interface.
 pub fn init() {
+    let gicd = dist_base();
+    let gicc = cpu_base();
+    if gicd == 0 || gicc == 0 {
+        return;
+    }
     // Enable the distributor.
-    mmio_w(dist_base() + GICD_CTLR, 1);
+    mmio_w(gicd + GICD_CTLR, 1);
     // Allow all interrupt priorities through the CPU interface (0xFF = lowest
     // threshold → nothing masked by priority).
-    let gicc = cpu_base();
     mmio_w(gicc + GICC_PMR, 0xFF);
     // Enable signalling of interrupts from the CPU interface to this core.
     mmio_w(gicc + GICC_CTLR, 1);
@@ -110,6 +114,9 @@ pub fn init_secondary() {
         SECONDARY_EARLY.fetch_add(1, Ordering::Relaxed);
     }
     let gicc = cpu_base();
+    if gicc == 0 {
+        return;
+    }
     mmio_w(gicc + GICC_PMR, 0xFF); // this core's priority mask
     mmio_w(gicc + GICC_CTLR, 1); // signal interrupts to this core
 }
@@ -117,6 +124,9 @@ pub fn init_secondary() {
 /// Enable a specific interrupt ID and give it a priority.
 pub fn enable(intid: u32) {
     let gicd = dist_base();
+    if gicd == 0 {
+        return;
+    }
     let reg = gicd + GICD_ISENABLER + (intid as usize / 32) * 4;
     mmio_w(reg, 1 << (intid % 32));
     // Priority 0 = highest. Byte-addressed priority register.
@@ -130,18 +140,30 @@ pub fn enable(intid: u32) {
 /// bitmask, so bit `target_core` is set. SGIs are the GIC's inter-processor
 /// signalling mechanism (cross-core wakeups, IPIs, TLB-shootdown kicks).
 pub fn send_sgi(target_core: u32, intid: u32) {
+    let gicd = dist_base();
+    if gicd == 0 {
+        return;
+    }
     let target_list = 1u32 << target_core;
-    mmio_w(dist_base() + GICD_SGIR, (target_list << 16) | (intid & 0xF));
+    mmio_w(gicd + GICD_SGIR, (target_list << 16) | (intid & 0xF));
 }
 
 /// Acknowledge the pending interrupt; returns the raw IAR (INTID in low bits).
 pub fn acknowledge() -> u32 {
-    mmio_r(cpu_base() + GICC_IAR)
+    let gicc = cpu_base();
+    if gicc == 0 {
+        return 1023;
+    }
+    mmio_r(gicc + GICC_IAR)
 }
 
 /// Signal end-of-interrupt for a value previously returned by [`acknowledge`].
 pub fn end_of_interrupt(iar: u32) {
-    mmio_w(cpu_base() + GICC_EOIR, iar);
+    let gicc = cpu_base();
+    if gicc == 0 {
+        return;
+    }
+    mmio_w(gicc + GICC_EOIR, iar);
 }
 
 /// Print the bases this driver is actually using, their provenance, and the ordering

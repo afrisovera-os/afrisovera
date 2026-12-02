@@ -11,7 +11,7 @@
 use crate::{asili, frame, heap, sched, vfs};
 include!("shell_arch.rs");
 include!("shell_exec_cmds.rs");
-const MAX_LINE: usize = 128;
+const MAX_LINE: usize = 256;
 
 /// Run the shell forever.
 pub fn run() -> ! {
@@ -2052,30 +2052,34 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             // Layout (ARM virt): DATA @ +0x0 (byte reads auto-advance), 16-bit
             // SELECTOR @ +0x8 (big-endian write), DMA @ +0x10.
             let base = crate::board::FWCFG_BASE;
-            // Select a key (big-endian) then read `n` bytes from the data port.
-            let read_key = |key: u16, out: &mut [u8]| {
-                // SAFETY: fixed, valid fw_cfg MMIO on the virt board.
-                unsafe {
-                    core::ptr::write_volatile((base + 0x8) as *mut u16, key.to_be());
-                    for b in out.iter_mut() {
-                        *b = core::ptr::read_volatile(base as *const u8);
+            if base == 0 {
+                crate::kprintln!("fwcfg: fw_cfg device not present on this board");
+            } else {
+                // Select a key (big-endian) then read `n` bytes from the data port.
+                let read_key = |key: u16, out: &mut [u8]| {
+                    // SAFETY: fixed, valid fw_cfg MMIO on the virt board.
+                    unsafe {
+                        core::ptr::write_volatile((base + 0x8) as *mut u16, key.to_be());
+                        for b in out.iter_mut() {
+                            *b = core::ptr::read_volatile(base as *const u8);
+                        }
                     }
-                }
-            };
-            let mut sig = [0u8; 4];
-            read_key(0x0000, &mut sig); // FW_CFG_SIGNATURE -> "QEMU"
-            let mut id = [0u8; 4];
-            read_key(0x0001, &mut id); // FW_CFG_ID (little-endian feature bitmap)
-            let id_val = u32::from_le_bytes(id);
-            let mut nb = [0u8; 4];
-            read_key(0x0019, &mut nb); // FW_CFG_NB_FILES (big-endian count)
-            let file_count = u32::from_be_bytes(nb);
-            crate::kprintln!(
-                "fwcfg: signature = {}",
-                core::str::from_utf8(&sig).unwrap_or("?")
-            );
-            crate::kprintln!("fwcfg: id = 0x{:08x}", id_val);
-            crate::kprintln!("fwcfg: file count = {}", file_count);
+                };
+                let mut sig = [0u8; 4];
+                read_key(0x0000, &mut sig); // FW_CFG_SIGNATURE -> "QEMU"
+                let mut id = [0u8; 4];
+                read_key(0x0001, &mut id); // FW_CFG_ID (little-endian feature bitmap)
+                let id_val = u32::from_le_bytes(id);
+                let mut nb = [0u8; 4];
+                read_key(0x0019, &mut nb); // FW_CFG_NB_FILES (big-endian count)
+                let file_count = u32::from_be_bytes(nb);
+                crate::kprintln!(
+                    "fwcfg: signature = {}",
+                    core::str::from_utf8(&sig).unwrap_or("?")
+                );
+                crate::kprintln!("fwcfg: id = 0x{:08x}", id_val);
+                crate::kprintln!("fwcfg: file count = {}", file_count);
+            }
         }
         #[cfg(feature = "board-raspi")]
         "fwcfg" => {
@@ -3548,21 +3552,29 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             // than the driver drives is worse than no inspector.
             #[cfg(not(feature = "board-raspi"))]
             {
+                #[cfg(feature = "board-m1")]
+                let not_gic = crate::fdt::intc_part() != crate::fdt_parse::IntcPart::GicV2;
+                #[cfg(not(feature = "board-m1"))]
+                let not_gic = false;
                 let base = crate::gic::dist_base();
-                // SAFETY: read-only MMIO of the GICv2 distributor (present on virt).
-                let typer = unsafe { core::ptr::read_volatile((base + 0x004) as *const u32) };
-                let ctlr = unsafe { core::ptr::read_volatile((base + 0x000) as *const u32) };
-                let it_lines = typer & 0x1f;
-                let irq_lines = (it_lines + 1) * 32;
-                let cpu_number = ((typer >> 5) & 0x7) + 1;
-                let enabled = ctlr & 1 != 0;
-                crate::kprintln!("gicinfo: GICD_TYPER = 0x{:08x}", typer);
-                crate::kprintln!("gicinfo: IRQ lines = {} (ITLinesNumber={})", irq_lines, it_lines);
-                crate::kprintln!("gicinfo: CPU interfaces = {}", cpu_number);
-                crate::kprintln!(
-                    "gicinfo: distributor {}",
-                    if enabled { "enabled" } else { "disabled" }
-                );
+                if not_gic || base == 0 || crate::gic::cpu_base() == 0 {
+                    crate::kprintln!("gicinfo: GICv2 distributor not modeled on this board");
+                } else {
+                    // SAFETY: read-only MMIO of the GICv2 distributor (present on virt).
+                    let typer = unsafe { core::ptr::read_volatile((base + 0x004) as *const u32) };
+                    let ctlr = unsafe { core::ptr::read_volatile((base + 0x000) as *const u32) };
+                    let it_lines = typer & 0x1f;
+                    let irq_lines = (it_lines + 1) * 32;
+                    let cpu_number = ((typer >> 5) & 0x7) + 1;
+                    let enabled = ctlr & 1 != 0;
+                    crate::kprintln!("gicinfo: GICD_TYPER = 0x{:08x}", typer);
+                    crate::kprintln!("gicinfo: IRQ lines = {} (ITLinesNumber={})", irq_lines, it_lines);
+                    crate::kprintln!("gicinfo: CPU interfaces = {}", cpu_number);
+                    crate::kprintln!(
+                        "gicinfo: distributor {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                }
             }
             #[cfg(feature = "board-raspi")]
             {
@@ -3578,20 +3590,28 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             // addresses.
             #[cfg(not(feature = "board-raspi"))]
             {
+                #[cfg(feature = "board-m1")]
+                let not_gic = crate::fdt::intc_part() != crate::fdt_parse::IntcPart::GicV2;
+                #[cfg(not(feature = "board-m1"))]
+                let not_gic = false;
                 let base = crate::gic::dist_base();
-                // SAFETY: read-only MMIO of the GICv2 distributor (present on virt).
-                let iidr = unsafe { core::ptr::read_volatile((base + 0x008) as *const u32) };
-                let implementer = iidr & 0xfff;
-                let revision = (iidr >> 12) & 0xf;
-                let variant = (iidr >> 16) & 0xf;
-                let product = (iidr >> 24) & 0xff;
-                let name = if implementer == 0x43b { "ARM" } else { "?" };
-                crate::kprintln!("gicid: GICD_IIDR = 0x{:08x}", iidr);
-                crate::kprintln!(
-                    "gicid: implementer = 0x{:03x} ({})  product = 0x{:02x}",
-                    implementer, name, product
-                );
-                crate::kprintln!("gicid: variant = {}  revision = {}", variant, revision);
+                if not_gic || base == 0 || crate::gic::cpu_base() == 0 {
+                    crate::kprintln!("gicid: no GICv2 distributor on this board");
+                } else {
+                    // SAFETY: read-only MMIO of the GICv2 distributor (present on virt).
+                    let iidr = unsafe { core::ptr::read_volatile((base + 0x008) as *const u32) };
+                    let implementer = iidr & 0xfff;
+                    let revision = (iidr >> 12) & 0xf;
+                    let variant = (iidr >> 16) & 0xf;
+                    let product = (iidr >> 24) & 0xff;
+                    let name = if implementer == 0x43b { "ARM" } else { "?" };
+                    crate::kprintln!("gicid: GICD_IIDR = 0x{:08x}", iidr);
+                    crate::kprintln!(
+                        "gicid: implementer = 0x{:03x} ({})  product = 0x{:02x}",
+                        implementer, name, product
+                    );
+                    crate::kprintln!("gicid: variant = {}  revision = {}", variant, revision);
+                }
             }
             #[cfg(feature = "board-raspi")]
             {
@@ -7310,10 +7330,9 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
         "gpio" => cmd_gpio(line, cmd, rest),
         "stat" => cmd_stat(line, cmd, rest),
         "date" => {
-            // Read the PL031 RTC (seconds since the Unix epoch) and format it as
-            // civil UTC time. On QEMU virt the RTC tracks the host wall clock.
-            let secs =
-                unsafe { core::ptr::read_volatile(crate::board::RTC_BASE as *const u32) } as u64;
+            // Read the resolved PL031 RTC (seconds since the Unix epoch) and format it as
+            // civil UTC time. Returns 0 when the active board has no PL031 window.
+            let secs = crate::board::read_rtc_secs();
             let (y, mo, d, hh, mm, ss) = epoch_to_utc(secs);
             crate::kprintln!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC  (epoch {})",
@@ -7888,6 +7907,19 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             // otherwise arithmetic nobody ever runs.
             crate::paging::selftest();
         }
+        #[cfg(feature = "board-m1")]
+        "s5l" if rest == "selftest" => crate::uart_s5l::selftest(),
+        #[cfg(feature = "board-m1")]
+        "aic" if rest == "selftest" => crate::aic::selftest(),
+        #[cfg(feature = "board-m1")]
+        "m1dt" if rest == "selftest" => m1dt_selftest(),
+        #[cfg(feature = "board-m1")]
+        "fiq" if rest == "selftest" => crate::process::run_fiq_selftest(),
+        #[cfg(feature = "board-m1")]
+        "simplefb" => match rest {
+            "selftest" => crate::simplefb::selftest(),
+            _ => crate::simplefb::describe(),
+        },
         "pmap" => cmd_pmap(line, cmd, rest),
         "sysinfo" => cmd_sysinfo(line, cmd, rest),
         "echo" => {
@@ -7906,6 +7938,12 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             crate::desk::hide();
             crate::framebuffer::console_reset();
         }
+        "shot" => {
+            crate::desk::shot_cmd(rest);
+        }
+        "tasks" => {
+            crate::desk::tasks_cmd(rest);
+        }
         "caps" => {
             crate::kprintln!("Capabilities: authority is an unforgeable token the kernel grants.");
             crate::kprintln!("No root, no ambient power. An app can ONLY do what its caps allow.");
@@ -7916,4 +7954,210 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
             crate::kprintln!("unknown command: '{}'  (try 'help')", cmd);
         }
     }
+}
+
+/// Synthetic Apple Silicon M1 Pro (`apple,j314s`) device-tree parser + board resolver self-test.
+#[cfg(feature = "board-m1")]
+fn m1dt_selftest() {
+    use crate::fdt_parse::{parse_blob, FbFormat, FdtFramebuffer, IntcPart, FDT_MAGIC};
+
+    struct FdtMock {
+        st: [u8; 1536],
+        st_len: usize,
+        strb: [u8; 512],
+        str_len: usize,
+    }
+    impl FdtMock {
+        fn new() -> Self {
+            Self { st: [0; 1536], st_len: 0, strb: [0; 512], str_len: 0 }
+        }
+        fn push_u32(&mut self, v: u32) {
+            self.st[self.st_len..self.st_len + 4].copy_from_slice(&v.to_be_bytes());
+            self.st_len += 4;
+        }
+        fn push_padded(&mut self, b: &[u8]) {
+            self.st[self.st_len..self.st_len + b.len()].copy_from_slice(b);
+            self.st_len += b.len();
+            while self.st_len % 4 != 0 {
+                self.st[self.st_len] = 0;
+                self.st_len += 1;
+            }
+        }
+        fn intern(&mut self, name: &[u8]) -> u32 {
+            let need = name.len() + 1;
+            let mut i = 0;
+            while i + need <= self.str_len {
+                if &self.strb[i..i + name.len()] == name && self.strb[i + name.len()] == 0 {
+                    return i as u32;
+                }
+                i += 1;
+            }
+            let off = self.str_len as u32;
+            self.strb[self.str_len..self.str_len + name.len()].copy_from_slice(name);
+            self.strb[self.str_len + name.len()] = 0;
+            self.str_len += need;
+            off
+        }
+        fn begin(&mut self, name: &[u8]) {
+            self.push_u32(1);
+            let mut buf = [0u8; 48];
+            buf[..name.len()].copy_from_slice(name);
+            self.push_padded(&buf[..name.len() + 1]);
+        }
+        fn end(&mut self) {
+            self.push_u32(2);
+        }
+        fn prop(&mut self, name: &[u8], val: &[u8]) {
+            let off = self.intern(name);
+            self.push_u32(3);
+            self.push_u32(val.len() as u32);
+            self.push_u32(off);
+            self.push_padded(val);
+        }
+        fn build(&mut self, out: &mut [u8; 2048]) -> usize {
+            self.push_u32(9);
+            let off_rsv = 40usize;
+            let off_struct = off_rsv + 16;
+            let sz_struct = self.st_len;
+            let off_strings = off_struct + sz_struct;
+            let sz_strings = self.str_len;
+            let total = off_strings + sz_strings;
+            let hdr: [u32; 10] = [
+                FDT_MAGIC,
+                total as u32,
+                off_struct as u32,
+                off_strings as u32,
+                off_rsv as u32,
+                17,
+                16,
+                0,
+                sz_strings as u32,
+                sz_struct as u32,
+            ];
+            for (idx, w) in hdr.iter().enumerate() {
+                out[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            out[off_rsv..off_struct].fill(0);
+            out[off_struct..off_strings].copy_from_slice(&self.st[..sz_struct]);
+            out[off_strings..total].copy_from_slice(&self.strb[..sz_strings]);
+            total
+        }
+    }
+
+    let mut m = FdtMock::new();
+    m.begin(b"");
+    m.prop(b"#address-cells", &2u32.to_be_bytes());
+    m.prop(b"#size-cells", &2u32.to_be_bytes());
+    m.prop(b"model", b"Apple MacBook Pro (M1 Pro, J314s)\0");
+    m.prop(b"compatible", b"apple,j314s\0apple,t6000\0apple,arm-platform\0");
+
+    m.begin(b"memory@10000000000");
+    m.prop(b"device_type", b"memory\0");
+    let mut mem_reg = [0u8; 16];
+    mem_reg[0..8].copy_from_slice(&0x100_0000_0000u64.to_be_bytes());
+    mem_reg[8..16].copy_from_slice(&0x4_0000_0000u64.to_be_bytes());
+    m.prop(b"reg", &mem_reg);
+    m.end();
+
+    m.begin(b"soc");
+    m.prop(b"#address-cells", &2u32.to_be_bytes());
+    m.prop(b"#size-cells", &2u32.to_be_bytes());
+    let mut ranges = [0u8; 48];
+    ranges[0..8].copy_from_slice(&0u64.to_be_bytes());
+    ranges[8..16].copy_from_slice(&0x2_0000_0000u64.to_be_bytes());
+    ranges[16..24].copy_from_slice(&0x4000_0000u64.to_be_bytes());
+    ranges[24..32].copy_from_slice(&0x1_0000_0000u64.to_be_bytes());
+    ranges[32..40].copy_from_slice(&0x3_8000_0000u64.to_be_bytes());
+    ranges[40..48].copy_from_slice(&0x4000_0000u64.to_be_bytes());
+    m.prop(b"ranges", &ranges);
+
+    // Disabled UART must be skipped cleanly before active S5L UART at 0x3_9b20_0000.
+    m.begin(b"serial@11b000000");
+    m.prop(b"compatible", b"apple,s5l-uart\0");
+    let mut reg_dis = [0u8; 16];
+    reg_dis[0..8].copy_from_slice(&0x1_1b00_0000u64.to_be_bytes());
+    reg_dis[8..16].copy_from_slice(&0x4000u64.to_be_bytes());
+    m.prop(b"reg", &reg_dis);
+    m.prop(b"status", b"disabled\0");
+    m.end();
+
+    m.begin(b"serial@11b200000");
+    m.prop(b"compatible", b"apple,s5l-uart\0");
+    let mut reg_s5l = [0u8; 16];
+    reg_s5l[0..8].copy_from_slice(&0x1_1b20_0000u64.to_be_bytes());
+    reg_s5l[8..16].copy_from_slice(&0x4000u64.to_be_bytes());
+    m.prop(b"reg", &reg_s5l);
+    m.end();
+
+    m.begin(b"aic@3b100000");
+    m.prop(b"compatible", b"apple,aic2\0");
+    let mut reg_aic = [0u8; 16];
+    reg_aic[0..8].copy_from_slice(&0x3b10_0000u64.to_be_bytes());
+    reg_aic[8..16].copy_from_slice(&0x1_0000u64.to_be_bytes());
+    m.prop(b"reg", &reg_aic);
+    m.end();
+    m.end();
+
+    m.begin(b"chosen");
+    m.prop(b"#address-cells", &2u32.to_be_bytes());
+    m.prop(b"#size-cells", &2u32.to_be_bytes());
+    m.begin(b"framebuffer@1003f000000");
+    m.prop(b"compatible", b"simple-framebuffer\0");
+    let mut reg_fb = [0u8; 16];
+    reg_fb[0..8].copy_from_slice(&0x100_3f00_0000u64.to_be_bytes());
+    reg_fb[8..16].copy_from_slice(&((3024u64) * 1964 * 4).to_be_bytes());
+    m.prop(b"reg", &reg_fb);
+    m.prop(b"width", &3024u32.to_be_bytes());
+    m.prop(b"height", &1964u32.to_be_bytes());
+    m.prop(b"stride", &(3024u32 * 4).to_be_bytes());
+    m.prop(b"format", b"x2r10g10b10\0");
+    m.end();
+    m.end();
+    m.end();
+
+    let mut raw = [0u8; 2048];
+    let n = m.build(&mut raw);
+    let p = parse_blob(&raw[..n]);
+    assert!(p.valid, "m1dt: FDT invalid");
+    assert_eq!(p.uart_base, 0x3_9b20_0000, "m1dt: S5L multi-range / disabled skip");
+    assert_eq!(p.intc_part, IntcPart::AppleAic2, "m1dt: AppleAic2 part");
+    assert_eq!(p.intc_base, 0x2_3b10_0000, "m1dt: AIC2 multi-range");
+    assert_eq!(p.ram_base, 0x100_0000_0000, "m1dt: 1 TiB RAM base");
+    assert_eq!(p.ram_size, 0x4_0000_0000, "m1dt: 16 GiB RAM size");
+    assert_eq!(
+        p.fb,
+        Some(FdtFramebuffer {
+            base: 0x100_3f00_0000,
+            size: (3024u64) * 1964 * 4,
+            width: 3024,
+            height: 1964,
+            stride: 3024 * 4,
+            format: FbFormat::X2R10G10B10,
+        }),
+        "m1dt: M1 Pro Retina framebuffer"
+    );
+
+    let model = core::str::from_utf8(&p.model[..p.model_len]).unwrap_or("");
+    let compat = core::str::from_utf8(&p.compat[..p.compat_len]).unwrap_or("");
+    let dt = crate::fdt::Info {
+        valid: p.valid,
+        ram_base: p.ram_base,
+        ram_size: p.ram_size,
+        uart_base: p.uart_base,
+        gic_base: p.intc_base,
+        gic_cpu_base: p.intc_cpu_base,
+        rtc_base: p.rtc_base,
+        uart_kind: p.uart_part.as_str(),
+        reference: false,
+    };
+    let r = crate::board::resolve_from(&crate::board::M1_PRO, &dt, model, compat);
+    assert!(r.live && !r.wrong_machine && !r.uart_conflict && !r.gic_partial);
+    assert!(r.ram_refused.is_none());
+    assert_eq!(r.uart, 0x3_9b20_0000);
+    assert_eq!(r.gic_dist, 0x2_3b10_0000);
+    assert!(r.uart_src == crate::board::Src::Confirmed);
+    assert!(r.gic_dist_src == crate::board::Src::Confirmed);
+    crate::kprintln!(
+        "m1dt selftest: 6/6 PASS (apple,j314s multi-ranges + disabled-skip + aic2 + s5l + 16GiB@1TiB)"
+    );
 }

@@ -148,6 +148,7 @@ pub const DRIVERS: &[(&str, How)] = &[
     ("usb-tablet", How::Usb(crate::xhci::TABLET_BINDS)),
     ("usb-audio", How::Usb(crate::xhci::AUDIO_BINDS)),
     ("usb-serial", How::Usb(crate::xhci::SERIAL_BINDS)),
+    ("bt", How::Usb(crate::xhci::BT_BINDS)),
     ("ps2-keyboard", How::Platform),
     ("ps2-mouse", How::Platform),
     ("16550-uart", How::Platform),

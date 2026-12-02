@@ -24,6 +24,7 @@ mod drbg_kat;
 mod ed25519;
 mod exceptions;
 mod uaccess; // G2 part 2: EL0 memory only through LDTRB/STTRB, with a link-time fault table
+mod fdt_parse;
 mod fdt;
 mod fmtbuf;
 mod font;
@@ -57,6 +58,12 @@ mod desk;
 mod canvas; // the desktop draws straight into the ramfb framebuffer
 #[path = "pc/font_lower.rs"]
 mod font_lower;
+#[cfg(feature = "board-m1")]
+mod aic;
+#[cfg(feature = "board-m1")]
+mod simplefb;
+#[cfg(feature = "board-m1")]
+mod uart_s5l;
 mod uart;
 mod uart_ns16550;
 #[path = "pc/dnscheck.rs"] // the checked DNS answer, shared with the PC since Dira S5c (to a shared folder by S5d)
@@ -68,6 +75,7 @@ mod vfs;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
+#[cfg(not(feature = "board-m1"))]
 use core::ptr::addr_of;
 
 // The DRAM range is no longer a constant here (2.731): it comes from
@@ -83,6 +91,7 @@ extern "C" {
 // Boot: park secondary cores, install a stack, drop EL2→EL1 if needed, clear
 // BSS, enter Rust. Placed in `.text.boot` (kept first by the linker script).
 // ---------------------------------------------------------------------------
+#[cfg(not(feature = "board-m1"))]
 global_asm!(
     r#"
 .section ".text.boot"
@@ -174,6 +183,94 @@ el1_entry:
     bl      kernel_main
 4:  wfe
     b       4b
+"#
+);
+
+#[cfg(feature = "board-m1")]
+global_asm!(
+    r#"
+.section ".text.boot"
+.global _start
+_start:
+    // --- arm64 m1n1 / Linux Image header (relocatable LE 4K) ---
+    b       m1_header_end           // code0: branch to entry
+    .long   0                       // code1
+    .quad   0                       // text_offset
+    .quad   __image_size            // image_size: total footprint
+    .quad   0x0a                    // flags: LE, 4K pages, relocatable anywhere 2 MiB-aligned
+    .quad   0                       // res2
+    .quad   0                       // res3
+    .quad   0                       // res4
+    .long   0x644d5241              // magic: "ARM\x64"
+    .long   0                       // res5
+m1_header_end:
+    mov     x20, x0                 // x20 = live DTB pointer
+    adr     x19, _start             // x19 = runtime physical load base (PC-relative)
+    mrs     x1, mpidr_el1
+    and     x1, x1, #0xff
+    cbnz    x1, m1_park_secondary
+
+    mrs     x0, CurrentEL
+    lsr     x0, x0, #2
+    cmp     x0, #2
+    b.eq    m1_el2_to_el1
+    cmp     x0, #1
+    b.eq    m1_el1_setup_sp
+    b       m1_park_secondary
+
+m1_el2_to_el1:
+    mov     x0, #(1 << 31)          // HCR_EL2.RW = 1
+    msr     hcr_el2, x0
+    mov     x0, #0x0800             // SCTLR_EL1 RES1, MMU/caches off
+    movk    x0, #0x30d0, lsl #16
+    msr     sctlr_el1, x0
+    mrs     x0, cnthctl_el2
+    orr     x0, x0, #3              // EL1PCTEN | EL1PCEN
+    msr     cnthctl_el2, x0
+    msr     cntvoff_el2, xzr
+    mov     x0, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
+    msr     spsr_el2, x0
+    adr     x0, m1_el1_entry
+    msr     elr_el2, x0
+    adrp    x0, __stack_top
+    add     x0, x0, :lo12:__stack_top
+    msr     sp_el1, x0
+    eret
+
+m1_el1_setup_sp:
+    adrp    x0, __stack_top
+    add     x0, x0, :lo12:__stack_top
+    mov     sp, x0
+
+m1_el1_entry:
+    // Enable FP/SIMD (CPACR_EL1.FPEN=0b11) before calling Rust `m1_mmu_boot` in release mode.
+    mov     x0, #(3 << 20)
+    msr     cpacr_el1, x0
+    isb
+    // Clear .bss physically before MMU is enabled using PC-relative adrp/add.
+    adrp    x0, __bss_start
+    add     x0, x0, :lo12:__bss_start
+    adrp    x1, __bss_end
+    add     x1, x1, :lo12:__bss_end
+2:  cmp     x0, x1
+    b.ge    3f
+    str     xzr, [x0], #8
+    b       2b
+3:
+    mov     x0, x19                 // load_pa
+    mov     x1, x20                 // dtb_pa
+    bl      m1_mmu_boot             // maps VA 0x4020_0000 -> load_pa & enables MMU; x0 = va_dtb
+    mov     x20, x0                 // save virtual DTB pointer before changing sp
+
+    ldr     x0, =__stack_top        // switch to canonical virtual stack
+    mov     sp, x0
+    mov     x0, x20                 // pass virtual DTB pointer to kernel_main
+    ldr     x9, =kernel_main
+    br      x9
+
+m1_park_secondary:
+1:  wfe
+    b       1b
 "#
 );
 
@@ -323,7 +420,7 @@ pub fn pi_timer_tick() {
 // --- SMP: a secondary CPU core, plus a shared work queue it drains ---
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-#[cfg(not(feature = "board-raspi"))]
+#[cfg(all(not(feature = "board-raspi"), not(feature = "board-m1")))]
 extern "C" {
     fn _start_secondary();
 }
@@ -472,6 +569,7 @@ fn job_push(id: u32) {
 /// the UART (kprintln's lock/framebuffer tee aren't safe from a second, MMU-off
 /// core), signals the primary, then drains the shared job queue until the
 /// primary raises SMP_SHUTDOWN. A bounded idle spin guarantees it never hangs.
+#[cfg(not(feature = "board-m1"))]
 #[no_mangle]
 pub extern "C" fn kernel_secondary() {
     let uart = board::UART_BASE as *mut u32;
@@ -622,7 +720,7 @@ fn c1_tick(label: &[u8], n: u64) {
 /// Core 1's handler for a cross-core SGI from the primary, dispatched by id:
 /// id 0 is a bare wakeup (2.56), id IPC_SGI carries a mailbox message (2.57).
 /// Called from the IRQ path (`exceptions::rust_irq_handler`) on core 1.
-#[cfg(not(feature = "board-raspi"))]
+#[cfg(all(not(feature = "board-raspi"), not(feature = "board-m1")))]
 pub fn c1_on_sgi(intid: u32) {
     if intid == PROBE_SGI {
         // Probe instrument: count the delivery and return. Deliberately does no
@@ -638,13 +736,8 @@ pub fn c1_on_sgi(intid: u32) {
     }
 }
 
-/// board-raspi sibling: this build has no core-1 bring-up, so an SGI taken here
-/// carries no mailbox work. Defined as a no-op ONLY so the name is TOTAL across
-/// both cfg arms - `process.rs:696` (`rust_irq_from_el0`) calls it un-gated, and
-/// without this arm the board-raspi build dies at name resolution (E0425), which
-/// is the whole of the `pi` FAIL in walk 2995 (findings 3.121 / 3.122 / 3.123).
-/// Same idiom the tree already uses for `rust_irq_handler` and `kernel_main`.
-#[cfg(feature = "board-raspi")]
+/// board-raspi / board-m1 sibling: single-core bring-up in Phase 1.
+#[cfg(any(feature = "board-raspi", feature = "board-m1"))]
 pub fn c1_on_sgi(_intid: u32) {}
 
 /// Core 1 consumes one IPC message: read the payload under the lock, compute a
@@ -726,7 +819,7 @@ fn psci_cpu_on(target: u64, entry: u64) -> i64 {
 
 /// Bring up secondary core 1 (best-effort; single-core boots fine if absent),
 /// then hand it a batch of jobs to drain in parallel and confirm it finished.
-#[cfg(not(feature = "board-raspi"))]
+#[cfg(all(not(feature = "board-raspi"), not(feature = "board-m1")))]
 fn bring_up_secondary() {
     let entry = _start_secondary as *const () as usize as u64;
     // F7: paint core 1's stack (and push it past the caches) before core 1 starts on it.
@@ -838,6 +931,23 @@ fn send_ipc_to_core1(payload: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: u64) -> ! {
     cpu::enable_fp_simd();
+    #[cfg(feature = "board-m1")]
+    {
+        // Discover UART / AIC / SimpleFB from the live DTB BEFORE printing the first character,
+        // so Apple Silicon S5L UART vs QEMU PL011 fallback is selected cleanly on frame 0.
+        fdt::parse(dtb);
+        if !fdt::info().valid {
+            fdt::parse_reference();
+        }
+        board::resolve();
+        let dt0 = fdt::info();
+        let is_pl011 = dt0.uart_kind == "PL011";
+        let uart_addr = if is_pl011 { dt0.uart_base } else { board::resolved().uart as u64 };
+        paging::init_m1_peripherals(uart_addr, board::resolved().gic_dist as u64);
+        uart_s5l::init_from_fdt(uart_addr, is_pl011);
+        aic::init(board::resolved().gic_dist as u64, fdt::intc_part());
+        simplefb::init(fdt::framebuffer());
+    }
     // Console first: on a PL011 board this is a no-op (the part is live at reset),
     // but the `board-pine64` build compiles this same entry path and its 8250 wants
     // its FIFOs enabled before the first character of the banner.
@@ -854,6 +964,9 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     // 1) Address space: identity map + MMU on. After this, memory is cached and
     //    atomics work.
     paging::init();
+    #[cfg(feature = "board-m1")]
+    kprintln!("[mansa] M1 48-bit MMU active (VA->PA relocated + stack guards)");
+    #[cfg(not(feature = "board-m1"))]
     kprintln!("[mansa] MMU enabled — identity map live (device + DRAM)");
     // F7 measure-first: paint the unused boot stack so `stack` can report its high-water mark.
     stackwater::paint_boot();
@@ -862,9 +975,12 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     // instead of trusting only the compile-time board map. QEMU's ELF boot passes
     // x0=0 (no live DTB); fall back to the bundled reference blob so the parser is
     // still exercised (its RAM figure is a fixture and never sizes the allocator).
-    fdt::parse(dtb);
-    if !fdt::info().valid {
-        fdt::parse_reference();
+    #[cfg(not(feature = "board-m1"))]
+    {
+        fdt::parse(dtb);
+        if !fdt::info().valid {
+            fdt::parse_reference();
+        }
     }
     let dt = fdt::info();
     if dt.valid && !dt.reference {
@@ -897,6 +1013,7 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     // constants for peripheral consumers (never the bundled fixture, never a row the
     // walker did not find, never the console — see board.rs "letting the machine
     // override the map"). On QEMU's -kernel path this is a no-op by design.
+    #[cfg(not(feature = "board-m1"))]
     board::resolve();
     {
         let r = board::resolved();
@@ -914,11 +1031,27 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     }
 
     // Register the always-present platform devices with the Device Manager.
-    asili::register("pl011-uart", asili::Class::Console, board::UART_BASE as u64, true);
-    asili::register("fw-cfg", asili::Class::Firmware, board::FWCFG_BASE as u64, true);
+    #[cfg(feature = "board-m1")]
+    {
+        let u_name = if uart_s5l::use_pl011() { "pl011-uart" } else { "s5l-uart" };
+        asili::register(u_name, asili::Class::Console, uart_s5l::base() as u64, true);
+    }
+    #[cfg(not(feature = "board-m1"))]
+    {
+        asili::register("pl011-uart", asili::Class::Console, board::UART_BASE as u64, true);
+        asili::register("fw-cfg", asili::Class::Firmware, board::FWCFG_BASE as u64, true);
+    }
 
     // Bring up the framebuffer console early so the rest of boot mirrors on screen.
     let display_ok = framebuffer::init();
+    #[cfg(feature = "board-m1")]
+    asili::register(
+        if simplefb::is_active() { "simplefb" } else { "ramfb" },
+        asili::Class::Display,
+        0,
+        display_ok,
+    );
+    #[cfg(not(feature = "board-m1"))]
     asili::register("ramfb", asili::Class::Display, 0, display_ok);
     if display_ok {
         kprintln!("[mansa] display online — framebuffer console ({}x{})", framebuffer::WIDTH, framebuffer::HEIGHT);
@@ -933,8 +1066,10 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     // board — it was the last one still walking around those rules. The identity-map
     // clamp moved into `frame::plan`, which now *names* the bound instead of
     // silently applying `.min()` here.
-    let kend = addr_of!(__kernel_end) as usize;
+    let raw_kend = paging::phys_kernel_end();
+    let ram_base = board::resolved().ram_base as usize;
     let ram_end = board::resolved().ram_end() as usize;
+    let kend = if raw_kend >= ram_base && raw_kend < ram_end { raw_kend } else { ram_base };
     let free_start = process::reserve_user_mem(kend, ram_end);
     frame::init(free_start, ram_end);
     kprintln!(
@@ -974,29 +1109,49 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
         );
     }
 
-    // 4) Interrupts: vector table (incl. the SVC syscall path), GIC, timer.
+    // 4) Interrupts: vector table (incl. the SVC syscall path), GIC/AIC, timer.
     exceptions::init();
     uaccess::init(); // G2 part 2: UAO off where present; says EL0 memory moves only through LDTR/STTR
-    gic::init();
-    timer::init();
-    // Interrupt-driven console input: route the PL011 RX interrupt to this core
-    // and unmask it at the UART. Virt-only (INTID 33 / GICv2 / PL011); the Pi
-    // uses a different UART + interrupt controller and stays on polling.
-    #[cfg(not(feature = "board-raspi"))]
+    #[cfg(feature = "board-m1")]
     {
-        gic::enable(uart::UART_RX_INTID);
-        uart::init_irq();
+        if fdt::intc_part() == fdt_parse::IntcPart::GicV2 {
+            gic::init();
+            timer::init();
+            gic::enable(uart::UART_RX_INTID);
+            uart::init_irq();
+            asili::register("gicv2", asili::Class::Interrupt, board::resolved().gic_dist as u64, true);
+            kprintln!("[mansa] exceptions + GICv2 + generic timer online (M1 QEMU harness)");
+        } else {
+            timer::init();
+            asili::register("apple-aic", asili::Class::Interrupt, aic::base() as u64, true);
+            kprintln!("[mansa] exceptions + Apple AIC FIQ + generic timer online");
+        }
+        asili::register("arm-generic-timer", asili::Class::Timer, 0, true);
     }
-    // The Device Manager reports the address actually in use, which after a live
-    // tree is not necessarily the compiled-in one.
-    asili::register("gicv2", asili::Class::Interrupt, board::resolved().gic_dist as u64, true);
-    asili::register("arm-generic-timer", asili::Class::Timer, 0, true);
-    asili::register("pl031-rtc", asili::Class::Timer, board::resolved().rtc as u64, true);
-    #[cfg(not(feature = "board-raspi"))]
-    asili::register("pl061-gpio", asili::Class::Gpio, board::GPIO_BASE as u64, gpio::probe());
+    #[cfg(not(feature = "board-m1"))]
+    {
+        gic::init();
+        timer::init();
+        // Interrupt-driven console input: route the PL011 RX interrupt to this core
+        // and unmask it at the UART. Virt-only (INTID 33 / GICv2 / PL011); the Pi
+        // uses a different UART + interrupt controller and stays on polling.
+        #[cfg(not(feature = "board-raspi"))]
+        {
+            gic::enable(uart::UART_RX_INTID);
+            uart::init_irq();
+        }
+        // The Device Manager reports the address actually in use, which after a live
+        // tree is not necessarily the compiled-in one.
+        asili::register("gicv2", asili::Class::Interrupt, board::resolved().gic_dist as u64, true);
+        asili::register("arm-generic-timer", asili::Class::Timer, 0, true);
+        asili::register("pl031-rtc", asili::Class::Timer, board::resolved().rtc as u64, true);
+        #[cfg(not(feature = "board-raspi"))]
+        asili::register("pl061-gpio", asili::Class::Gpio, board::GPIO_BASE as u64, gpio::probe());
+    }
 
     // Enumerate the virtio-mmio bus and negotiate with the audio device (if any).
     virtio::init();
+    #[cfg(not(feature = "board-m1"))]
     kprintln!("[mansa] exceptions + GICv2 + generic timer online");
 
     // Auto-configure networking via DHCP when a net device is present. On a
@@ -1007,6 +1162,7 @@ pub extern "C" fn kernel_main(dtb: u64) -> ! {
     }
 
     // SMP: try to bring up a second CPU core (harmless if only one is present).
+    #[cfg(not(feature = "board-m1"))]
     bring_up_secondary();
 
     // 5) Userspace: register idle, then run the capability-secured IPC demo.

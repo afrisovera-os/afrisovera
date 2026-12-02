@@ -68,6 +68,9 @@ unsafe fn read_more(buf: &mut [u8]) -> Result<(), ()> {
 
 /// Select an item and write `buf` into it (used for `etc/ramfb`).
 pub fn write_item(selector: u16, buf: &[u8]) -> Result<(), ()> {
+    if FWCFG_BASE == 0 {
+        return Err(());
+    }
     // SAFETY: buffer is a valid, identity-mapped guest-memory region.
     unsafe {
         dma(((selector as u32) << 16) | CTL_SELECT | CTL_WRITE, buf.as_ptr() as u64, buf.len() as u32)
@@ -81,6 +84,9 @@ unsafe fn rd(p: *const u8, i: usize) -> u8 {
 
 /// Find a named `fw_cfg` file and return its selector, if present.
 pub fn find_file(name: &str) -> Option<u16> {
+    if FWCFG_BASE == 0 {
+        return None;
+    }
     // SAFETY: single-threaded bring-up; MMIO addresses are valid on virt.
     unsafe {
         let mut cnt = [0u8; 4];
