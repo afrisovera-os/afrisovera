@@ -13,6 +13,13 @@ Cargo.lock
 !/mesh-link/Cargo.lock
 !/drbg-host/Cargo.lock
 !/wlan-crypto/Cargo.lock
+!/userland/dira/Cargo.lock
+!/userland/afri-httpd/Cargo.lock
+!/userland/afri-relay/Cargo.lock
+!/userland/afri-mail/Cargo.lock
+!/userland/afri-sync/Cargo.lock
+!/userland/afri-pair/Cargo.lock
+!/userland/afri-ai-cluster/Cargo.lock
 !/vendor/**
 
 # QEMU run artefacts
