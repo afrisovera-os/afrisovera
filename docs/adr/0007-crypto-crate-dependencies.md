@@ -111,6 +111,84 @@ vendored in `vendor/` from `userland/dira/Cargo.lock` and `userland/afri-httpd/C
   Local path-only `afri-mail-proto` `0.0.1` entries in the host fuzz lockfiles add zero
   external crates (`0` crates.io sources).
 
+## Amendment: Ring-3 AfriCloud Pairing Confinement (29 Nov 2026, Wave 15A W15-1 AFR-0013)
+
+Ring-3 `AFR-0013` one-step LAN node pairing and rotating UDP `:51821` discovery in `userland/afri-pair` (`SC-2`) extends
+`mesh-noise` and `mesh-crypto` alongside `userland/afri-relay` (`0` new `vendor/` crates):
+- **Reuses existing path crates only (`0` new `vendor/` crates):** `userland/afri-pair` depends solely on `mesh-noise`,
+  `mesh-crypto`, `zeroize = "=1.9.1"`, and crate-free `userland/afri-pair-proto` (`#![no_std]`, `#![forbid(unsafe_code)]`,
+  `0` external crates), sharing the exact `=2.0.1` / `=0.10.1` / `=1.9.1` pins already in `Cargo.lock`.
+- **Kernel DRBG only & key immutability:** `userland/afri-pair` seeds pairing codes, nonces, and X25519 keys solely from
+  `SYS_RANDOM_FILL` (`77`, fail-closed `E_NOSOURCE`) and monotonic timers from `SYS_CLOCK_MONOTONIC` (`79`). Static
+  `node.sk` is seal-once immutable (`E_ROFS` on overwrite, delete, or rename once present), and freed heap blocks/VMOs
+  are zeroized immediately.
+- **Confinement, reproducible build, & audit:** `scripts/mesh-crypto-test.sh` confines `mesh-noise` / `mesh-crypto`
+  imports strictly to `kernel/src/mesh/`, `userland/afri-relay/src/`, `userland/afri-sync/src/`, and `userland/afri-pair/src/` (keeping
+  `userland/afri-pair-proto` crate-free), and `scripts/wifi-crypto-test.sh` verifies zero raw Wi-Fi crate hits.
+  `scripts/build-afrihost.sh` and `scripts/repro-userland-check.sh` build `afri-pair-x86_64.bin` (`<= 256 KiB`) cleanly
+  inside `/tmp/afrihost-canon`, and `.github/workflows/audit.yml` audits `userland/afri-pair/Cargo.lock`. Local path-only
+  `afri-pair-proto` `0.0.1` entries in `fuzz-host` lockfiles add zero crates.io sources.
+
+## Amendment: Ring-3 AfriSync SC-3 Replication & At-Rest Chunk Sealing (29 Nov 2026, Wave 15B W15-2 AFR-0014)
+
+Ring-3 `AFR-0014` `Noise KK` replication and `AFRI_SYNC_CHUNK_V1` (`ChaCha20-Poly1305` + SHA-256) at-rest chunk sealing
+in `userland/afri-sync` reuse ONLY crates already vendored in `vendor/` (`0` new `vendor/` crates):
+- **Crates (exact pins, `default-features = false`):** path crates `afri-sync-proto` (`#![forbid(unsafe_code)]`, `0`
+  external crates), `mesh-crypto`, and `mesh-noise`, plus `chacha20poly1305` `=0.10.1` (`alloc`), `sha2` `=0.10.9`,
+  and `zeroize` `=1.9.1`.
+- **Kernel DRBG only & zero `.data`/`.bss`:** `userland/afri-sync` sources static, ephemeral, and 12-byte `AFSC` AEAD
+  nonces exclusively from `SYS_RANDOM_FILL` (`77`, fail-closed on `E_NOSOURCE`), wipes scratch and key buffers via
+  `zeroize`, and zeroes freed heap blocks on `free()`.
+- **Confinement & audit:** `scripts/mesh-crypto-test.sh` confines `mesh_crypto`/`mesh_noise` and `chacha20poly1305`/`sha2`
+  in `afri-sync` strictly to `userland/afri-sync/src/`, keeping `userland/afri-sync-proto` 100% external-crate-free.
+  `scripts/build-afrihost.sh` builds `afri-sync` inside `/tmp/afrihost-canon` with all five soft-crypto cfgs, and
+  `.github/workflows/audit.yml` runs `cargo audit` and `cargo vendor --locked` over `userland/afri-sync/Cargo.lock`.
+  Local path-only `afri-sync-proto` `0.0.1` entries in the host fuzz lockfiles add zero external crates (`0` crates.io
+  sources).
+
+## Amendment: Ring-3 AfriCloud AI Cluster Job Router & Webmail Loopback TLS Client (29 Nov 2026, Wave 15C W15-3 SC-5 & SC-8c)
+
+Ring-3 `Noise KK` cluster AI job routing in `userland/afri-ai-cluster` and loopback `IMAPS`/`SMTPS` TLS 1.3 leaf-pinned
+client + AEAD-sealed webmail session helpers in `userland/afri-httpd/src/tls_srv.rs` reuse ONLY crates already vendored
+in `vendor/` (`0` new `vendor/` crates):
+- **Crates (`userland/afri-ai-cluster`, exact pins, `default-features = false`):** path crates `afri-ai-cluster-proto`
+  (`#![forbid(unsafe_code)]`, `0` external crates), `mesh-crypto`, and `mesh-noise`, plus `sha2` `=0.10.9` and `zeroize`
+  `=1.9.1`. Zero `rsa`, zero `hmac`, zero crate RNG.
+- **Crates (`userland/afri-httpd` webmail):** reuses existing `rustls` `=0.23.46`, `chacha20poly1305` `=0.10.1`, `hmac`
+  `=0.12.1`, `sha2` `=0.10.9`, and `zeroize` `=1.9.1` already in `userland/afri-httpd/Cargo.lock`, confined strictly to
+  `userland/afri-httpd/src/tls_srv.rs` (`afri-httpd-proto` remains 100% external-crate-free).
+- **Kernel DRBG, clock, and zeroing:** `afri-ai-cluster` and `afri-httpd` webmail draw keys, session IDs, and AEAD nonces
+  exclusively from `SYS_RANDOM_FILL` (`77`, fail-closed on `E_NOSOURCE`), enforce timeouts and session TTLs via
+  `SYS_TIME_NOW` (`78`) / `SYS_CLOCK_MONOTONIC` (`79`), wipe secrets via `zeroize`, and zero freed heap blocks on `free()`.
+- **Confinement & audit:** `scripts/mesh-crypto-test.sh` and `scripts/wifi-crypto-test.sh` confine `mesh_crypto`/`mesh_noise`
+  and `sha2` in `afri-ai-cluster` strictly to `userland/afri-ai-cluster/src/`, keeping `userland/afri-ai-cluster-proto`
+  and `userland/afri-httpd-proto` 100% external-crate-free. `scripts/build-afrihost.sh` builds both binaries inside
+  `/tmp/afrihost-canon` with all five soft-crypto cfgs, and `.github/workflows/audit.yml` runs `cargo audit` and
+  `cargo vendor --locked` over `userland/afri-ai-cluster/Cargo.lock`. Local path-only `afri-ai-cluster-proto` `0.0.1`
+  entries in the host fuzz lockfiles add zero external crates (`0` crates.io sources).
+
+## Audit Dispositions
+
+`.cargo/audit.toml` records the technical dispositions for vendored lockfile advisories that do not apply to
+AfriSovera OS builds, and the public-tree export retains `.cargo/audit.toml` alongside `.cargo/config.toml` so
+both private and public `audit.yml` runs enforce the same vetted rules:
+
+- **`RUSTSEC-2023-0071` (`rsa` `0.9.10`) and `RUSTSEC-2026-0387` (`crypto-bigint` `0.5.5`):** `userland/dira` holds no
+  private keys (`NoKeys`) and uses RSA/ECDSA strictly for public-key certificate and handshake signature verification;
+  no private-key decryption or signing path is linked.
+- **`RUSTSEC-2026-0620` (`curve25519-dalek` `4.1.3` AVX-512 IFMA borrow propagation):** Unreachable across every target
+  in AfriSovera OS. In `vendor/curve25519-dalek/src/backend/mod.rs` and `vendor/curve25519-dalek/src/backend/vector/mod.rs`,
+  `BackendKind::Avx512` and `mod ifma` are compiled solely under `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`.
+  `rust-toolchain.toml` pins stable Rust `1.97.1` (where `vendor/curve25519-dalek/build.rs` never emits `nightly`),
+  `.cargo/config.toml` (`x86_64-unknown-uefi`) and `scripts/build-afrihost.sh` (`x86_64-unknown-none`) enforce
+  `--cfg curve25519_dalek_backend="serial"`, ARM builds target `aarch64-unknown-none`, and `scripts/pc-nosimd-check.sh`
+  verifies zero SIMD or IFMA instructions in the built binaries.
+- **`RUSTSEC-2026-0626` (`snow` `0.9.6` `HandshakeState` error rollback):** Unreachable in any shipped ARM kernel, PC
+  kernel, or ring-3 userland binary. `snow = "=0.9.6"` appears only in `mesh-noise/Cargo.toml` `[dev-dependencies]`
+  (host-only reference interop tests) and detached host crate `mesh-link/Cargo.toml`. All shipped `Noise_XX` and
+  `Noise_KK` handshakes execute on `mesh-noise::Handshake`, which sets `self.failed = true` on any write or read error
+  and rejects all subsequent calls.
+
 ## Consequences
 
 - The kernel's crypto rests on reviewed code, and the parts that are ours stay small enough to read.

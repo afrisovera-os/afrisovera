@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cross-host bit-identical reproducibility check for all 6 committed ring-3 PC binaries:
-#   afri-httpd-x86_64.bin, afri-dns-x86_64.bin, afri-relay-x86_64.bin, afri-mail-x86_64.bin (scripts/build-afrihost.sh)
+# Cross-host bit-identical reproducibility check for all 9 committed ring-3 PC binaries:
+#   afri-httpd-x86_64.bin, afri-dns-x86_64.bin, afri-relay-x86_64.bin, afri-mail-x86_64.bin, afri-sync-x86_64.bin, afri-pair-x86_64.bin, afri-ai-cluster-x86_64.bin (scripts/build-afrihost.sh)
 #   afri-dhcpd-x86_64.bin (scripts/build-afrispot.sh)
 #   dira-x86_64.bin + dira_bin.rs (scripts/dira-bin-test.sh; skip with --skip-dira on non-ubuntu-24.04 runners)
 set -uo pipefail
@@ -30,13 +30,22 @@ if ! bash scripts/build-afrispot.sh "$W/bins"; then
 fi
 
 fail=0
-for bin in afri-httpd-x86_64.bin afri-dns-x86_64.bin afri-relay-x86_64.bin afri-mail-x86_64.bin afri-dhcpd-x86_64.bin; do
+for bin in afri-httpd-x86_64.bin afri-dns-x86_64.bin afri-relay-x86_64.bin afri-mail-x86_64.bin afri-sync-x86_64.bin afri-pair-x86_64.bin afri-ai-cluster-x86_64.bin afri-dhcpd-x86_64.bin; do
     if ! cmp -s "$W/bins/$bin" "kernel/src/pc/$bin"; then
         echo "  FAIL: kernel/src/pc/$bin differs from canonical rebuild"
         sha256sum "$W/bins/$bin" "kernel/src/pc/$bin" || true
         fail=1
     else
-        echo "  OK cmp -s kernel/src/pc/$bin ($(wc -c < "kernel/src/pc/$bin" | tr -d ' ') B, sha256=$(sha256sum "kernel/src/pc/$bin" | cut -d' ' -f1))"
+        sz="$(wc -c < "kernel/src/pc/$bin" | tr -d ' ')"
+        echo "  OK cmp -s kernel/src/pc/$bin ($sz B, sha256=$(sha256sum "kernel/src/pc/$bin" | cut -d' ' -f1))"
+        if [ "$bin" = afri-pair-x86_64.bin ] && [ "$sz" -gt $((256 * 1024)) ]; then
+            echo "  FAIL: kernel/src/pc/$bin ($sz B) exceeds 256 KiB cap"
+            fail=1
+        fi
+        if { [ "$bin" = afri-sync-x86_64.bin ] || [ "$bin" = afri-ai-cluster-x86_64.bin ]; } && [ "$sz" -gt $((384 * 1024)) ]; then
+            echo "  FAIL: kernel/src/pc/$bin ($sz B) exceeds 384 KiB cap"
+            fail=1
+        fi
     fi
 done
 
@@ -44,7 +53,7 @@ done
 import pathlib, re, sys
 bad = 0
 pat = re.compile(rb"(?:/home/|/Users/|[A-Za-z]:[/\\]+Users[/\\]+|/tmp/afrihost-canon|/tmp/afrispot-canon)")
-for name in ["afri-httpd-x86_64.bin", "afri-dns-x86_64.bin", "afri-relay-x86_64.bin", "afri-mail-x86_64.bin", "afri-dhcpd-x86_64.bin", "dira-x86_64.bin"]:
+for name in ["afri-httpd-x86_64.bin", "afri-dns-x86_64.bin", "afri-relay-x86_64.bin", "afri-mail-x86_64.bin", "afri-sync-x86_64.bin", "afri-pair-x86_64.bin", "afri-ai-cluster-x86_64.bin", "afri-dhcpd-x86_64.bin", "dira-x86_64.bin"]:
     b = (pathlib.Path("kernel/src/pc") / name).read_bytes()
     hits = pat.findall(b)
     if hits:

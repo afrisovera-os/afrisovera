@@ -898,9 +898,20 @@ HTTP, WebDAV, TLS, or DNS wire bytes.
   - `ScopeKind::TlsKeys`: read-only (`R_READ`, `grant_private = true`) `/etc/afrihost/tls` (domain leaf certificate chain and private key; never reachable from `/srv/www` or `/srv/drive`).
   - `ScopeKind::Drive`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/drive` (bucket paths `/srv/drive/<bucket>/...`, subject to the mandatory `25%` free-space floor and trial-boot read-only refusal).
   - `ScopeKind::Mail`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/mail` (per-domain/user Maildir tree `<domain>/<user>/{tmp,new,cur}/<msg_id>`, subject to the mandatory `25%` free-space floor, trial-boot read-only refusal, and `fs.sync()` on delivery and `EXPUNGE`).
-  - `ScopeKind::MailKeys`: read-only (`R_READ`, `grant_private = true`) `/etc/afrihost/mail` (mail TLS chain/key, DKIM `Ed25519` seed, domain config, and salted iterated HMAC-SHA256 `users.auth` verifiers). `vfs_list` (`91`) MUST refuse `ScopeKind::TlsKeys`, `ScopeKind::MailKeys`, and `ScopeKind::Relay` with `E_PERM` (`-1`).
+  - `ScopeKind::MailKeys`: read-only (`R_READ`, `grant_private = true`) `/etc/afrihost/mail` (mail TLS chain/key, DKIM `Ed25519` seed, domain config, and salted iterated HMAC-SHA256 `users.auth` verifiers). `vfs_list` (`91`) MUST refuse `ScopeKind::TlsKeys`, `ScopeKind::MailKeys`, `ScopeKind::Relay`, `ScopeKind::ClusterKeys`, and `ScopeKind::ClusterKeysWrite` with `E_PERM` (`-1`).
+  - `ScopeKind::ClusterKeys`: read-only (`R_READ`, `grant_private = true`) `/etc/afrihost/cluster` (pinned peer static X25519 keys `peers.db`, local `node.sk`, and optional backup seal key; granted to `afri-sync` and `afri-ai-cluster` with `R_READ` ONLY, never `R_WRITE`, and refused with `E_PERM` in `vfs_list` `91`).
+  - `ScopeKind::ClusterKeysWrite`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/etc/afrihost/cluster` (granted strictly to `afri-pair`, refused with `E_PERM` in `vfs_list` `91`, and restricted to `peers.db`, `epoch.dat`, `cluster.conf`, and create-once `node.sk`).
+  - `ScopeKind::AiModels`: read-only (`R_READ`, `grant_private = false`) `/srv/ai/models` (B1 `AFRIW001` `.afriw` quantized model files; granted to `afri-ai-cluster` with `R_READ` ONLY, never `R_WRITE`).
+  - `ScopeKind::DriveSync`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/drive` (granted ONLY to `afri-sync` and NEVER to `afri-httpd`). Permits dot-segments strictly when segment index `0` is a valid bucket name and segment index `1` is `.sync_tmp` (`<bucket>/.sync_tmp`, `<bucket>/.sync_tmp/epochs.db`, or `<bucket>/.sync_tmp/<hex_id>` with `16..=64` lowercase hex digits), while rejecting `.tokens.db` and every other dotfile across all read, stat, write, delete, mkdir, rename, and list operations.
   - `ScopeKind::AppWork { app: [u8; 32], app_len: u8 }`: read/write (`R_READ | R_WRITE`, `grant_private = true`) `/srv/apps/<app>/work` (`<app>` validated to `1..=32` bytes of `[a-z0-9_-]`), subject to trial-boot read-only refusal, `heap_ok`, the mandatory `25%` free-space floor, zero symlinks/hardlinks, and `fs.sync()` durability.
   No symlink traversal or `..` escape exists. On normal/release boots without `opt/afrisovera/test-grants`, an unmounted `v1()` MUST return `E_NOENT` (compiled-in fallback fixtures are restricted to `test-grants` boots).
+- **Webmail Loopback Capability Separation (`SC-8c`, Designed 29 Nov 2026):**
+  - When `/webmail` mode is active (`afrihost webmail`, `afrimail host`, `afrisync serve host`), `afri-httpd` receives `Grant::NetMulti` with `classes: 0b01000` (`127.0.0.0/8` loopback ONLY, bit 3; WAN, LAN, link-local, and CGNAT bits MUST remain `0`), `listen_ports: [80, 443, 0, 0]`, `udp_port: 0`, and `egress: EgressPolicy::allowlist(&[CidrRule::new([127, 0, 0, 1], 32, 465, 465, PROTO_MASK_TCP), CidrRule::new([127, 0, 0, 1], 32, 993, 993, PROTO_MASK_TCP)])`.
+  - `proc::dns_a` (`76`) and `proc::dns_mx` (`94`) MUST return `E_PERM` immediately whenever `(classes & !0b01000) == 0` so a loopback-only handle can never initiate outbound DHCP/ARP or DNS UDP queries.
+  - `afri-httpd` NEVER holds `ScopeKind::Mail` or `ScopeKind::MailKeys`; public-only `mail_cert.sha256` (`32`-byte SHA-256 of `/etc/afrihost/mail/cert.der`) is provisioned inside `ScopeKind::TlsKeys` for strict TLS 1.3 leaf pinning on `127.0.0.1:465` and `:993`.
+- **AfriCloud AI Cluster Job Router (`SC-5`, Designed 29 Nov 2026):**
+  - `afri-ai-cluster` runs in ring 3 as a `ZL-1` background workload (`set_bg_workload(pid, true)`) holding ONLY `Grant::NetMulti` (`listen_ports: [51823, 0, 0, 0]`, `EgressPolicy::LanOnly` or peer-IP allowlist), `ScopeKind::AiModels` (`R_READ` ONLY), `ScopeKind::ClusterKeys` (`R_READ` ONLY, `vfs_list` `E_PERM`), `Grant::Random`, and `Grant::Time`.
+  - Every `AI_JOB_REQ` MUST stream and verify the `64`-byte `AFRIW001` `.afriw` header and payload SHA-256 before inference, enforce `max_tokens <= 512` and `timeout_ms` (`100..=10_000`) via `SYS_CLOCK_MONOTONIC` (`79`), and zero scratch buffers via `zeroize`.
 
 **Handle Kinds.**
 - `TcpListener { id: u32, port: u16 }` (`READ | WRITE | WAIT`, created by `tcp_listen`, closed by `tcp_close`).
@@ -923,7 +934,7 @@ HTTP, WebDAV, TLS, or DNS wire bytes.
 | 85 | `vfs_stat` | `scope_h, rel_ptr, rel_len, size_out_ptr` | `0` | `E_BADHANDLE`; `E_PERM` (`scope_h` not `VfsScope` with `READ`); `E_INVAL` (`rel_len == 0 || rel_len > 128`, non-UTF-8, NUL, `\`, control bytes, leading/trailing `/`, `.` or `..` segments); `E_FAULT` (`rel_ptr` not readable or `size_out_ptr[..8]` not writable); `E_NOENT`; `E_NOTFILE`. Writes exact `u64` little-endian file size via `uaccess` |
 | 86 | `vfs_read` | `scope_h, rel_ptr, rel_len, offset, buf_ptr, cap` | `nbytes` | `E_BADHANDLE`; `E_PERM`; `E_INVAL` (bad relative path or `cap == 0 || cap > 4096`); `E_FAULT` (`rel_ptr` not readable or `buf_ptr[..cap]` not writable); `E_NOENT`; `E_NOTFILE`. Streams `<= 4096` bytes via uncached storage read (`Fs::read_at_uncached`) and copies via `uaccess` |
 
-Every pointer passed to `81`, `83`, `84`, `85`, `86`, `87`, `88`, `89`, `90`, `91`, `92`, `93`, `94`, and `95` MUST be validated with `user_range` and `user_pages_ok` and
+Every pointer passed to `81`, `83`, `84`, `85`, `86`, `87`, `88`, `89`, `90`, `91`, `92`, `93`, `94`, `95`, `96`, and `97` MUST be validated with `user_range` and `user_pages_ok` and
 copied through `pc/uaccess.rs` inside SMAP bounds, and MUST be covered in `proc_prog_uptr` and `scripts/pc-userptr-test.sh`.
 
 **Narrow LAN DHCPv4 and Router Advertisement Capability (`Grant::LanDhcpRa`, `SC-11b`, Designed 27 Nov 2026).**
@@ -974,6 +985,87 @@ copied through `pc/uaccess.rs` inside SMAP bounds, and MUST be covered in `proc_
 | # | Name | Arguments | Result | Errors |
 |---|---|---|---|---|
 | 95 | `afrigate_call` | `gate_h, req_ptr, req_len, resp_ptr, resp_cap, timeout_ms` | `resp_len` | `E_BADHANDLE`; `E_PERM` (`gate_h` not `GateSpawn`); `E_INVAL` (`req_len == 0 || req_len > 8192`, `resp_cap == 0 || resp_cap > 16384`, bad serialized header/cell name); `E_FAULT` (`req_ptr[..req_len]` not readable or `resp_ptr[..resp_cap]` not writable user memory); `E_NOENT` (unknown `<cell>` under `/srv/apps/<cell>/`); `E_WOULDBLOCK` (worker pair busy or `timeout_ms.clamp(1, 5000)` deadline exceeded); `E_NOMEM` (slot/frame/VMO exhaustion); `E_IO` |
+
+**AfriCloud SC-2 Node Pairing, Cluster Key Scoping, & Local Network Query (`96`, `W15-1`, Designed 29 Nov 2026).**
+- `AfriWall::MAX_LOCAL_PORTS` is widened from `8` to `16`, `SRV_MAX_LISTENERS` from `8` to `12`, `SRV_MAX_CONNS` from `16` to `20`, and `SRV_MAX_UDP` from `2` to `4` so `userland/afri-pair` binds UDP `:51821` and TCP `:4400` concurrently alongside existing AfriHost services.
+- `ScopeKind::ClusterKeys` (`R_READ` only) and `ScopeKind::ClusterKeysWrite` (`R_READ | R_WRITE`, granted strictly to `afri-pair`) both resolve to `/etc/afrihost/cluster`, both require private-scope protection in `grant_private`, and BOTH are refused with `E_PERM` in `vfs_list` (`91`) alongside `TlsKeys`, `MailKeys`, and `Relay`. Ring-3 writes, deletes, and renames under `ClusterKeysWrite` are limited to single-segment names `peers.db`, `epoch.dat`, and `cluster.conf`, plus create-once `node.sk` (`off == 0`, `32` or `64` bytes when absent); once `node.sk` exists on `v1()`, any subsequent write, delete, or rename targeting `node.sk` MUST return `E_ROFS` (`ScopeErr::RoFs`).
+- UDP `:51821` capability scoping: a `Grant::Net` or `Grant::NetMulti` socket with `udp_port == 51821` and `EgressPolicy::LanOnly` (or `FullWan`, never `Offline`) permits `Zone::Lan` unicast and broadcast (`255.255.255.255` and directed RFC 1918 LAN subnet broadcast) RX and TX through `AfriWall` while strictly dropping `:51821` broadcast on `Zone::Wan`, `Zone::Guest` (`VLAN 20`), and `Zone::IoT` (`VLAN 30`), and refusing `0.0.0.0`.
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 96 | `net_local_ip` | `net_h, out_ptr` | `0` | `E_BADHANDLE`; `E_PERM` (`net_h` not `Kind::Net` with `R_READ`); `E_FAULT` (`out_ptr[..16]` fails `user_range` or `user_pages_ok(..., true)`). Writes `[local_ip: [u8; 4], subnet_mask: [u8; 4], gateway_ip: [u8; 4], flags: u32]` (`flags` bit `0` = LAN link up, bit `1` = WAN link up, bits `2..31` = `0`) via `uaccess::to_user` |
+
+**AfriSync Volume Free-Space Query (`97`, `SC-3`, `W15-2`, Designed 29 Nov 2026).**
+- Call `97` (`vfs_statfs`) requires a `Kind::VfsScope` handle carrying `R_READ` and validates `out_ptr[..16]` via `user_range` + `uaccess::user_pages_ok(out_ptr, 16, true)` + `uaccess::to_user` (`pc-userptr` and `uaccess-audit.sh`). Returns `[area_blocks: u64le, free_blocks: u64le]` (`4 KiB` blocks from `v1().fs_info()`), or `E_NOENT` (`-32`) if `v1()` is unmounted.
+
+| # | Name | Arguments | Result | Errors |
+|---|---|---|---|---|
+| 97 | `vfs_statfs` | `scope_h, out_ptr` | `0` | `E_BADHANDLE`; `E_PERM` (`scope_h` not `VfsScope` with `R_READ`); `E_FAULT` (`out_ptr[..16]` not writable user memory); `E_NOENT` (`v1()` unmounted). Writes `[area_blocks: u64le, free_blocks: u64le]` via `uaccess` |
+
+### 7.10 v0.5: Cell display list and image upload (`W16-B` G0, Designed 30 Nov 2026, not built)
+
+Chief Architect: OK WITH CHANGES on the Wave 16 plan (30 Nov 2026), which approved reserving `98` and `99`. PC only. ARM
+keeps its 64 to 68 cell calls and refuses `98` and `99` with `E_NOSYS`. Every pointer is validated with `user_range` and
+`user_pages_ok` and read with `uaccess::from_user()` (suites `pc-userptr`, `uaccess-audit.sh`). Both calls take the Cell handle
+that `cell_open` gave, checked with `cell_handle()` exactly as for calls 64 to 69: `E_BADHANDLE` (bad slot), `E_PERM` (not a Cell
+handle), `E_PEERCLOSED` (the window is closed or another process holds it). A call never blocks.
+
+**Display list (`98`, `SYS_CELL_DRAW`).** Arguments `(cell_h, ptr, len)`; `len` is 1 to 65,536. The kernel copies the stream
+into a kernel buffer, validates all of it, and only then paints; one bad command rejects the whole stream and paints
+nothing (`E_INVAL`). Result `0`. The stream is a list of commands, little-endian, each starting with `op: u8`, `pad: u8`,
+`n: u16` (the command's total size in bytes, 8 or more and a multiple of 4). Coordinates are `u16` in LOGICAL window content
+pixels (the desk's pixels before the scale S, so 1920 physical at S = 2 is 960) with the origin at the content's top left.
+`SYS_CELL_DRAW(cell_h, 0, 0)` (`len = 0`) paints nothing and returns the content size, `w | (h << 16)`, in logical pixels
+(call 67 `cell_size` still returns text columns and rows only). Every command is clipped to the window content rectangle and to the
+current `CLIP`; nothing a page sends can reach the window chrome or any other window.
+
+| op | Name | Body after the 4-byte head |
+|---|---|---|
+| 1 | CLIP | `x, y, w, h: u16` (an empty clip hides later commands; `0,0,0xFFFF,0xFFFF` resets to the content rectangle) |
+| 2 | FILL | `x, y, w, h: u16`, `rgba: u32` (`0xAARRGGBB`, alpha blends) |
+| 3 | BORDER | `x, y, w, h: u16`, `thick: u8, 0, 0, 0`, `rgba: u32` |
+| 4 | TEXT | `x, y: u16`, `nbytes: u16`, `face: u8` (0 Latin, 1 Arabic, 2 Devanagari; above 2 is `E_INVAL`), `cap: u8` (clamped to the face's 4 to 45), `rgba: u32` (so the 16-byte head keeps `rgba` aligned), then `nbytes` (1 to 1,024) of UTF-8 padded with zero bytes to a multiple of 4 |
+| 5 | IMAGE | `id: u16, 0, 0`, `x, y: u16`, `sx, sy: u16`, `sw, sh: u16` (source rectangle; destination size equals source size, no scaling in v0.5) |
+
+Every pad and reserved byte must be 0. An unknown `op`, a size that does not match the op, text that is not valid UTF-8 (refused, not repaired), a missing
+image id, or a source rectangle outside the image (checked with `u32` arithmetic for `sx + sw` and `sy + sh`) is `E_INVAL`. At most 4,096 commands per call.
+
+**Image upload (`99`, `SYS_CELL_IMAGE`).** Five arguments, so no sixth register is needed:
+`(cell_h, id_row, wh, ptr, len)` where `id_row = id | (row_start << 16)` (`id` 1 to 32, `row_start` a `u16`) and
+`wh = w | (h << 16)` with `w` and `h` each 1 to 1,024.
+- `row_start = 0` with `len > 0` creates the image (zero filled, RGBX, 4 bytes per pixel, `0x00RRGGBB`) and copies the
+  first strip. A later call with the next `row_start` copies the next strip. `len` is a whole number of rows
+  (`len % (4 * w) == 0`), at most 65,536, and `row_start + len / (4 * w) <= h`; otherwise `E_INVAL`. A strip may be sent
+  again to overwrite its rows. Strips exist so one call never holds interrupts masked for long (`tick_gap_max_us`).
+- `len = 0` frees `id` and `wh` may then be 0 (freeing an id that does not exist is `E_NOENT`).
+- A strip with `row_start > 0` for an id not yet created by `row_start = 0` is `E_NOENT`; a strip whose `w` or `h` differs from the
+  created image's is `E_INVAL`.
+- Limits: `4 * w * h` at most 4 MiB per image, 8 MiB live per window, 32 live ids per window; over a limit is
+  `E_NOMEM` and nothing is created. The store is frame-backed pages allocated on first upload (PC only, never static
+  `.bss`), so idle RAM does not change while Dira is closed.
+- All live images of a window are freed on `EV_CLOSED`, when the window closes, and when the owning process exits.
+  A parked process's images stay (they are kernel pages, not its VMOs).
+
+The kernel keeps the validated command stream (64 KiB at most) in a PC-only heap or frame-backed desk buffer, never on the
+16 KiB trap stack, and marks the window's damage; the desk then paints it inside the window's content box in z-order, so a
+window in front is never painted over.
+
+**Events.** New kinds in `cell_abi.rs`, in bits 28 to 30 as before: `EV_POINTER = 5`, `EV_SCROLL = 6`. Payload bits 0 to 27:
+- `EV_POINTER`: bits 0 to 10 `x`, bits 11 to 21 `y` (content pixels, 0 to 2,047, clamped), bits 22 to 23 `button`
+  (0 none, 1 left, 2 right, 3 middle), bits 24 to 26 `action` (0 move, 1 down, 2 up), bit 27 reserved 0. Moves are
+  coalesced to the latest per poll. Sent only to the focused window under the pointer, and only after the app has called
+  `98` or `99` once (so an old text-grid app never sees them).
+- `EV_SCROLL`: bits 0 to 15 a signed 16-bit count of wheel notches (positive is down), bits 16 to 27 reserved 0.
+  `uart.rs` sends a notch to the cell window when the pointer is over it and the app has called `98` or `99` once; otherwise it goes to
+  `desk::term_wheel()` as today.
+
+**Test vectors (to join `pc-userptr` and a new `pc-celldraw` suite).** Each negative case is a kernel address, a
+non-canonical address, a wrap past `u64::MAX`, a pointer into an unmapped page, `len` 0 and 65,537 for `98`, an unknown
+op, a command size that overruns `len`, bad UTF-8, a strip past `h`, a 4 MiB plus 4 byte image, the 33rd id, the 8 MiB
+limit, a free of a missing id, a stale handle after `EV_CLOSED` (`E_PEERCLOSED`), a non-Cell handle (`E_PERM`), a bad slot (`E_BADHANDLE`), `face` 3, a nonzero pad byte,
+a strip before the image exists, a strip with a different `w` or `h`, and a call from a process that has no Cell handle.
+Each needs a planted-fault control (the check removed must fail the suite). A clip test proves a FILL sent at the
+window edge never changes a chrome pixel. `uaccess-audit.sh` lists both new handlers.
 
 ## 8. Security considerations
 

@@ -1,35 +1,64 @@
 #!/usr/bin/env bash
-# Build Dira, the ring-3 web browser for the PC (userland/dira, Dira M3 S4), and write what the PC kernel includes:
+# Build Dira, the ring-3 web browser for the PC (userland/dira, Dira M3 S4 / W16-B+), and write:
 #   kernel/src/pc/dira-x86_64.bin   the raw program, linked at the PC's user code address
 #   kernel/src/pc/dira_bin.rs       its SHA-256, the SHA-256 of the source it was built from, and the toolchain
-# The architect's rule (S4 verdict, Q1): no hand-committed bytes. These two files are only ever written by this script,
-# and suite dira-bin rebuilds them from source with the pinned toolchain and fails if the committed ones differ.
-#   scripts/build-dira.sh            # write into kernel/src/pc
-#   scripts/build-dira.sh DIR        # write into DIR instead (dira-bin compares DIR with the committed files)
-# Needs the pinned toolchain with the x86_64-unknown-none target and llvm-tools (cloud/job.sh installs both).
+# Uses a canonical /tmp/dira-canon directory with flock + CARGO_BUILD_JOBS=1 + --threads=1 so binaries
+# are bit-for-bit reproducible across Ubuntu 24.04 CI runners and local hosts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="${1:-kernel/src/pc}"
 TC="${RUSTUP_TOOLCHAIN:-1.97.1}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 mkdir -p "$OUT"
+case "$OUT" in
+    /*) ;;
+    *) OUT="$PWD/$OUT" ;;
+esac
 rustup target add x86_64-unknown-none --toolchain "$TC" > /dev/null 2>&1 || true
-OC="$(rustc +"$TC" --print sysroot)/lib/rustlib/$(rustc +"$TC" -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
+rustup component add rust-src --toolchain "$TC" > /dev/null 2>&1 || true
+SYSROOT="$(rustc +"$TC" --print sysroot)"
+HOST_TUPLE="$(rustc +"$TC" -vV | sed -n 's/^host: //p')"
+RUST_COMMIT="$(rustc +"$TC" -vV | awk '/^commit-hash:/{print $2}')"
+OC="$SYSROOT/lib/rustlib/$HOST_TUPLE/bin/llvm-objcopy"
 [ -x "$OC" ] || OC="$OC.exe"
-# The same bytes on every machine: paths in panic locations are relative to the crate (it is its own workspace), and
-# anything absolute is mapped away. --apply-dynamic-relocs fills the GOT at link time (it only loads at USER_BASE).
+# The same bytes on every machine: build inside a canonical /tmp path with single-threaded codegen/link so Cargo's
+# -C metadata path hashes and lld's merged .rodata order are identical across hosts. --apply-dynamic-relocs fills
+# the GOT at link time (it only loads at USER_BASE).
 ROOT="$PWD"
+CANON="/tmp/dira-canon"
+if command -v flock > /dev/null 2>&1; then
+    exec 9>/tmp/dira-canon.lock
+    flock 9
+fi
+rm -rf "$CANON"
+mkdir -p "$CANON/.cargo" "$CANON/userland/dira" "$CANON/kernel/src/dira" "$CANON/home"
+trap 'rm -rf "$CANON"' EXIT
+cp "$ROOT/.cargo/config.toml" "$CANON/.cargo/config.toml"
+if [ -d "$ROOT/vendor" ]; then
+    cp -a "$ROOT/vendor" "$CANON/vendor"
+fi
+(cd "$ROOT/userland/dira" && tar --exclude=target -cf - .) | (cd "$CANON/userland/dira" && tar -xf -)
+for f in url.rs http.rs html.rs style.rs layout.rs img.rs; do
+    cp "$ROOT/kernel/src/dira/$f" "$CANON/kernel/src/dira/$f"
+done
+LOCK_FLAG=""
+[ -f "$CANON/userland/dira/Cargo.lock" ] && LOCK_FLAG="--locked"
+SOFT_CFGS="--cfg aes_force_soft --cfg polyval_force_soft --cfg poly1305_force_soft --cfg chacha20_force_soft --cfg curve25519_dalek_backend=\"serial\""
 (
-    cd userland/dira
-    RUSTFLAGS="--cfg aes_force_soft --cfg polyval_force_soft --cfg poly1305_force_soft --cfg chacha20_force_soft --cfg curve25519_dalek_backend=\"serial\" -C link-arg=--apply-dynamic-relocs --remap-path-prefix=$ROOT=. --remap-path-prefix=$HOME=~" \
-        cargo +"$TC" build --target x86_64-unknown-none -q
+    cd "$CANON/userland/dira"
+    HOME="$CANON/home" \
+    CARGO_BUILD_JOBS=1 \
+    CARGO_TARGET_DIR="$CANON/target" \
+    RUSTFLAGS="$SOFT_CFGS -C link-arg=--apply-dynamic-relocs -C link-arg=--threads=1 --remap-path-prefix=$CANON/home=~ --remap-path-prefix=$CANON=. --remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc --remap-path-prefix=/rustc/$RUST_COMMIT=/rustc" \
+        cargo +"$TC" build $LOCK_FLAG --target x86_64-unknown-none -q
 )
-ELF=userland/dira/target/x86_64-unknown-none/debug/dira
+ELF="$CANON/target/x86_64-unknown-none/debug/dira"
 "$OC" -O binary "$ELF" "$OUT/dira-x86_64.bin"
 BYTES="$(wc -c < "$OUT/dira-x86_64.bin" | tr -d ' ')"
 HASH="$(sha256sum "$OUT/dira-x86_64.bin" | cut -d' ' -f1)"
-# the source, as the files themselves (the build may run from an export without .git)
 SRC="$(cat userland/dira/Cargo.toml userland/dira/Cargo.lock userland/dira/build.rs userland/dira/linker-x86_64.ld userland/dira/src/main.rs userland/dira/src/heap.rs userland/dira/src/tls.rs \
-    kernel/src/dira/url.rs kernel/src/dira/http.rs kernel/src/dira/html.rs | sha256sum | cut -d' ' -f1)"
+    kernel/src/dira/url.rs kernel/src/dira/http.rs kernel/src/dira/html.rs kernel/src/dira/style.rs kernel/src/dira/layout.rs kernel/src/dira/img.rs | sha256sum | cut -d' ' -f1)"
 RUSTC="$(rustc +"$TC" -V)"
 {
     echo "// Written by scripts/build-dira.sh: do not edit. Suite dira-bin rebuilds the program and compares."
@@ -39,10 +68,14 @@ RUSTC="$(rustc +"$TC" -V)"
     echo '];'
     echo "/// The program's size in bytes."
     echo "pub const DIRA_BYTES: usize = $BYTES;"
-    echo "/// SHA-256 of the source it was built from (userland/dira and the three parsers in kernel/src/dira)."
+    echo "/// SHA-256 of the source it was built from (userland/dira and the six parsers in kernel/src/dira)."
     echo "pub const DIRA_SOURCE: &str = \"$SRC\";"
     echo "/// The toolchain that built it."
     echo "pub const DIRA_TOOLCHAIN: &str = \"$RUSTC\";"
 } > "$OUT/dira_bin.rs"
 echo "dira: $BYTES bytes, sha256 $HASH, source $SRC, $RUSTC -> $OUT"
-[ "$BYTES" -le $((1024 * 1024)) ] || { echo "dira: the program is past its 1024 KiB code cap"; exit 1; }
+if LC_ALL=C grep -qaE '/home/|/Users/|/tmp/dira-canon' "$OUT/dira-x86_64.bin"; then
+    echo "dira: embedded host path found in $OUT/dira-x86_64.bin"
+    exit 1
+fi
+[ "$BYTES" -lt $((1024 * 1024)) ] || { echo "dira: the program is past its 1 MiB code cap ($BYTES bytes)"; exit 1; }

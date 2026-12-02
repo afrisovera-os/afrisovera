@@ -12,6 +12,9 @@ mod face; // the Sovereign face (afriui.md section 16)
 #[path = "look.rs"]
 pub(super) mod look; // the premium look, step 2: corners, soft shadows, see-through panels (afriui.md section 30)
 
+#[path = "flagship.rs"]
+mod flagship; // Wave 16A flagship desktop visual polish (physical-pixel wallpaper, bevels, chrome)
+
 #[path = "vector.rs"]
 pub(super) mod vector; // smooth text that scales (afriui.md section 26)
 
@@ -144,7 +147,7 @@ fn q() -> i64 {
 /// The scale is 1x: the primitives take the pre-slice path, with no conversion at all (the performance engineer's
 /// bisect, 15 Nov: the conversions cost 12% of a 1x frame in a debug build).
 #[inline(always)]
-fn one() -> bool {
+pub(super) fn one() -> bool {
     crate::canvas::q() == 4
 }
 /// A logical coordinate's physical pixel: ceil(v * Q / 4).
@@ -944,6 +947,76 @@ fn fit(s: &[u8], room: i32, ts: i32) -> (&[u8], bool) {
     (&s[..best], true)
 }
 
+/// Horizontally resample one source coverage row of `src_w` pixels into `dst_w` pixels using
+/// exact area-weighted box filtering so wide glyphs (`'m'`, `'w'`, `'M'`, `'W'`) fit the cell
+/// at the exact same cap height and x-height as every other glyph.
+fn resample_cov_row(src: &[u8], src_w: usize, dst: &mut [u8], dst_w: usize) {
+    for dx in 0..dst_w {
+        let s0 = dx * src_w;
+        let s1 = (dx + 1) * src_w;
+        let sx0 = s0 / dst_w;
+        let sx1 = ((s1 + dst_w - 1) / dst_w).min(src_w);
+        let mut acc = 0usize;
+        for sx in sx0..sx1 {
+            let ov = s1.min((sx + 1) * dst_w) - s0.max(sx * dst_w);
+            acc += src[sx] as usize * ov;
+        }
+        dst[dx] = ((acc + src_w / 2) / src_w).min(255) as u8;
+    }
+}
+
+/// Render one ASCII cell glyph using scaled anti-aliased `vector.rs` outlines when `!one() && vector_on()`,
+/// clipped strictly inside the physical cell `[u(cx), u(cx+6)) x [u(cell_top), u(cell_top+cell_h))`.
+/// Keeps one uniform `cap` across every glyph so x-height and baseline match across a line.
+fn cell_vector_glyph(cx: i32, cell_top: i32, cell_h: i32, cap_top: i32, ch: u8, c: u32) -> bool {
+    if one() || !vector_on() || ch < 33 || ch > 126 {
+        return false;
+    }
+    let px0 = u(cx);
+    let px1 = u(cx + 6);
+    let cell_pw = px1 - px0;
+    let py0 = u(cell_top);
+    let py1 = u(cell_top + cell_h);
+    if cell_pw <= 0 || py1 <= py0 {
+        return false;
+    }
+    let cap = ((sz(face::CAP) * 5 + 3) / 7).clamp(vector::MIN_CAP, vector::MAX_CAP);
+    let Some(g) = vector::lookup_at(ch as u32, cap) else {
+        return false;
+    };
+    let base = u(cap_top) + cap;
+    let gamma = vector::gamma_for(c);
+    vector::glyph(g, cap, 0, &mut |_, t, gw, gh, cov| {
+        if gw == 0 || gh == 0 {
+            return;
+        }
+        let gy = base + t;
+        let iy0 = gy.max(py0);
+        let iy1 = (gy + gh as i32).min(py1);
+        if iy1 <= iy0 {
+            return;
+        }
+        if gw as i32 <= cell_pw {
+            let gx = px0 + (cell_pw - gw as i32) / 2;
+            let ix0 = gx.max(px0);
+            let ix1 = (gx + gw as i32).min(px1);
+            if ix1 > ix0 {
+                let off = ((iy0 - gy) as usize) * gw + (ix0 - gx) as usize;
+                cover_stride(ix0, iy0, (ix1 - ix0) as usize, (iy1 - iy0) as usize, &cov[off..], gw, c, gamma);
+            }
+        } else {
+            let dst_w = (cell_pw as usize).min(64);
+            let mut row_buf = [0u8; 64];
+            for py in iy0..iy1 {
+                let src_row = &cov[((py - gy) as usize) * gw..];
+                resample_cov_row(src_row, gw, &mut row_buf, dst_w);
+                cover_stride(px0, py, dst_w, 1, &row_buf[..dst_w], dst_w, c, gamma);
+            }
+        }
+    });
+    true
+}
+
 /// Monospace text (the Terminal, the file preview), clipped to `cols` cells of 6 px: every
 /// glyph of the face is at most 5 wide, centred in its cell, so the columns stay aligned.
 fn mono(x: i32, y: i32, s: &[u8], c: u32, cols: usize) {
@@ -953,8 +1026,12 @@ fn mono(x: i32, y: i32, s: &[u8], c: u32, cols: usize) {
         return; // a line outside the box being redrawn
     }
     for (i, &b) in s.iter().take(cols).enumerate() {
+        let cx = x + i as i32 * 6;
+        if cell_vector_glyph(cx, y, face::LINE_H, y, b, c) {
+            continue;
+        }
         let (w, rows) = face::glyph(b);
-        glyph_at(x + i as i32 * 6 + (5 - w) / 2, y, rows, w, c, 1);
+        glyph_at(cx + (5 - w) / 2, y, rows, w, c, 1);
     }
 }
 
@@ -1116,6 +1193,11 @@ fn icon(app: Option<App>, x: i32, y: i32, s: i32) {
 }
 
 fn wallpaper() {
+    flagship::wallpaper_layered();
+}
+
+#[allow(dead_code)]
+fn wallpaper_legacy() {
     let sw = spine_w();
     // SAFETY: mainline only.
     let (cx0, cy0, cw, ch) = unsafe { DCLIP };
@@ -1172,6 +1254,7 @@ fn spine() {
     // the Spine stays opaque: it is the desk's edge, the wallpaper is not drawn under it, so a see-through Spine
     // would mix again over itself on every partial frame (found by desk verify on the first build)
     rect(0, 0, body, H(), NIGHT);
+    flagship::spine_edge_polish(body);
     weave_v(body, 0, H(), 2, &KENTE);
     // the Circle button
     let (tx, ty, ts) = dock_tile(0);
@@ -1186,15 +1269,26 @@ fn spine() {
     for i in 1..=NTILES {
         let (tx, ty, ts) = dock_tile(i);
         let a = i - 1;
-        if foc == Some(a) {
+        let w = s.wins[a];
+        let focus = foc == Some(a);
+        if !one() {
+            if focus {
+                flagship::dock_glass_pill(tx - 3, ty - 3, ts + 6, ts + 6, true);
+            } else if w.open {
+                flagship::dock_glass_pill(tx - 2, ty - 2, ts + 4, ts + 4, false);
+            }
+        } else if focus {
             chip(tx - 2, ty - 2, ts + 4, ts + 4, 5, SURFACE2);
         }
         icon(Some(APPS[a]), tx, ty, ts);
-        let w = s.wins[a];
+        flagship::tile_bevel(tx, ty, ts, focus);
         if w.open {
-            let focus = foc == Some(a);
             let bh = if focus { ts - 8 } else if w.min { 4 } else { 10 };
-            chip(0, ty + (ts - bh) / 2, 3, bh, 1, if focus { GOLD } else { GOLD_DEEP });
+            if !one() {
+                flagship::dock_bead_polish(0, ty + (ts - bh) / 2, 3, bh, focus, false);
+            } else {
+                chip(0, ty + (ts - bh) / 2, 3, bh, 1, if focus { GOLD } else { GOLD_DEEP });
+            }
             if w.min {
                 // minimised: a gold dot on the tile's corner says the window is kept here (section 33)
                 chip(tx + ts - 6, ty + ts - 6, 7, 7, 2, NIGHT);
@@ -1405,15 +1499,26 @@ fn bar() {
     for i in 1..=dock_shown() {
         let (tx, ty, ts) = dock_tile(i);
         let a = i - 1;
-        if foc == Some(a) {
+        let w = s.wins[a];
+        let focus = foc == Some(a);
+        if !one() {
+            if focus {
+                flagship::dock_glass_pill(tx - 3, ty - 3, ts + 6, ts + 6, true);
+            } else if w.open {
+                flagship::dock_glass_pill(tx - 2, ty - 2, ts + 4, ts + 4, false);
+            }
+        } else if focus {
             chip(tx - 2, ty - 2, ts + 4, ts + 4, 5, SURFACE2);
         }
         icon(Some(APPS[a]), tx, ty, ts);
-        let w = s.wins[a];
+        flagship::tile_bevel(tx, ty, ts, focus);
         if w.open {
-            let focus = foc == Some(a);
             let bw = if focus { ts - 8 } else if w.min { 4 } else { 10 };
-            chip(tx + (ts - bw) / 2, H() - 4, bw, 3, 1, if focus { GOLD } else { GOLD_DEEP });
+            if !one() {
+                flagship::dock_bead_polish(tx + (ts - bw) / 2, H() - 4, bw, 3, focus, true);
+            } else {
+                chip(tx + (ts - bw) / 2, H() - 4, bw, 3, 1, if focus { GOLD } else { GOLD_DEEP });
+            }
         }
     }
     // the clock at the right end, hours and minutes over UTC (or am/pm)
@@ -1637,6 +1742,10 @@ fn window_whole(a: usize) {
     unsafe { CLIP = None };
     // the outline, then the cloth along the top of the focused window's lintel
     cut_frame(x, y, w, h, k, 0, k, 0, if focus { GOLD_DEEP } else { LINE }); // review S1: gold-dark was too muddy
+    if !one() {
+        flagship::window_chrome_polish(x, y, w, h, th, k, band, focus);
+    }
+    flagship::window_lintel_polish(x, y, w, k, band, focus);
     if focus {
         weave(x, y, w, band / 2, &CLOTH[a], &ins);
     }
@@ -1679,8 +1788,13 @@ pub(super) fn cell_roles_report() {
 }
 
 /// A cell window's body: role 0 behind, then each row's cells (only the rows inside the box being redrawn),
-/// then the cursor in gold.
+/// then the cursor in gold. On PC, if the app submitted a Section 7.10 display list, composite it instead.
 fn cell_app(x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if super::cell_gfx::active() {
+        cell_app_gfx(x, y, w, h);
+        return;
+    }
     rect(x, y, w, h, TERM_BG);
     let (cols, rows) = cell_grid();
     let g = cell_cells();
@@ -1729,6 +1843,246 @@ fn cell_app(x: i32, y: i32, w: i32, h: i32) {
 /// The smallest cap a text cell's cluster is shrunk to (the architect's floor), and room above the cap for marks.
 const CELL_FIT_CAP: i32 = 8;
 
+/// Composite a validated AFR-0001 Section 7.10 display list inside the Cell window interior `(x, y, w, h)`.
+/// `CLIP` is already set by `window_whole()`, and each `OP_CLIP` intersects with `(x, y, w, h)`.
+#[cfg(target_arch = "x86_64")]
+fn gfx_fill_a(x: i32, y: i32, w: i32, h: i32, c: u32, a: u8) {
+    if w <= 0 || h <= 0 || a == 0 {
+        return;
+    }
+    if a == 255 {
+        rect(x, y, w, h, c);
+        return;
+    }
+    let (px0, py0, px1, py1) = if one() {
+        (x, y, x.saturating_add(w), y.saturating_add(h))
+    } else {
+        (u(x), u(y), u(x.saturating_add(w)), u(y.saturating_add(h)))
+    };
+    let (pw_i, ph_i) = (px1 - px0, py1 - py0);
+    if pw_i <= 0 || ph_i <= 0 {
+        return;
+    }
+    let row = [a; 64];
+    let mut cx = px0;
+    while cx < px1 {
+        let n = (px1 - cx).min(64);
+        cover_stride(cx, py0, n as usize, ph_i as usize, &row[..n as usize], 0, c, &look::IDENT);
+        cx += n;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn gfx_vtext_face(x0: i32, y0: i32, s: &[u8], c: u32, cap: i32, face: u8) {
+    if face == 0 || shape::needed(s) {
+        let _ = vtext(x0, y0, s, c, cap);
+        return;
+    }
+    let (px0, py0, pcall) = if q() == 4 {
+        (x0, y0, vector::clamp_cap(cap))
+    } else {
+        (u(x0), u(y0), vector::clamp_cap(sz(cap)))
+    };
+    let base = py0 + pcall;
+    let gamma = vector::gamma_for(c);
+    let mut pen = px0 * 256;
+    let mut i = 0;
+    while i < s.len() {
+        let cp = vector::next_char(s, &mut i);
+        let picked = match face {
+            1 => vector::lookup_arabic(cp).map(|g| (1u8, g)).or_else(|| vector::lookup(cp).map(|g| (0u8, g))),
+            2 => vector::lookup_deva(cp).map(|g| (2u8, g)).or_else(|| vector::lookup(cp).map(|g| (0u8, g))),
+            _ => vector::lookup_at(cp, pcall).map(|g| (0u8, g)),
+        };
+        match picked {
+            Some((uf, g)) => {
+                let px = pen >> 8;
+                vector::glyph_in(uf, g, pcall, (pen >> 6) & 3, &mut |l, t, w, h, cov| {
+                    cover(px + l, base + t, w, h, cov, c, gamma)
+                });
+                pen += vector::advance_in(uf, g, pcall);
+            }
+            None => {
+                let (bw, adv) = vector::box_size(pcall);
+                let bx = (pen >> 8) + (adv - bw) / 2;
+                prect(bx, py0, bw, 1, c);
+                prect(bx, base - 1, bw, 1, c);
+                prect(bx, py0, 1, pcall, c);
+                prect(bx + bw - 1, py0, 1, pcall, c);
+                pen += adv * 256;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cell_app_gfx(x: i32, y: i32, w: i32, h: i32) {
+    use super::cell_gfx as cg;
+    let slen = cg::stream_len();
+    if slen == 0 {
+        rect(x, y, w, h, TERM_BG);
+        return;
+    }
+    // SAFETY: mainline only; restored before return.
+    let saved_clip = unsafe { CLIP };
+    let (ox0, oy0, ox1, oy1, base_k) = match saved_clip {
+        Some((sx, sy, sw, sh, sk)) => (sx, sy, sx + sw, sy + sh, sk),
+        None => (x, y, x + w, y + h, 0),
+    };
+    let mut off = 0usize;
+    let mut cmd = [0u8; 20];
+    let mut txt = [0u8; cg::MAX_TEXT_BYTES];
+    while off + 4 <= slen {
+        if !cg::stream_bytes(off, &mut cmd[..4]) {
+            break;
+        }
+        let op = cmd[0];
+        let n = u16::from_le_bytes([cmd[2], cmd[3]]) as usize;
+        if n < 8 || off + n > slen {
+            break;
+        }
+        match op {
+            cg::OP_CLIP => {
+                if n != 12 || !cg::stream_bytes(off, &mut cmd[..12]) {
+                    break;
+                }
+                let cx = u16::from_le_bytes([cmd[4], cmd[5]]) as i32;
+                let cy = u16::from_le_bytes([cmd[6], cmd[7]]) as i32;
+                let cw = u16::from_le_bytes([cmd[8], cmd[9]]) as i32;
+                let ch = u16::from_le_bytes([cmd[10], cmd[11]]) as i32;
+                let x0 = x.saturating_add(cx).max(ox0).min(ox1);
+                let y0 = y.saturating_add(cy).max(oy0).min(oy1);
+                let x1 = x.saturating_add(cx.saturating_add(cw)).max(x0).min(ox1);
+                let y1 = y.saturating_add(cy.saturating_add(ch)).max(y0).min(oy1);
+                let dx_br = ox1 - x1;
+                let dy_br = oy1 - y1;
+                let nk = (base_k - dx_br - dy_br).max(0).min(x1 - x0).min(y1 - y0);
+                // SAFETY: mainline only.
+                unsafe { CLIP = Some((x0, y0, x1 - x0, y1 - y0, nk)) };
+            }
+            cg::OP_FILL => {
+                if n != 16 || !cg::stream_bytes(off, &mut cmd[..16]) {
+                    break;
+                }
+                let rx = u16::from_le_bytes([cmd[4], cmd[5]]) as i32;
+                let ry = u16::from_le_bytes([cmd[6], cmd[7]]) as i32;
+                let rw = u16::from_le_bytes([cmd[8], cmd[9]]) as i32;
+                let rh = u16::from_le_bytes([cmd[10], cmd[11]]) as i32;
+                let rgba = u32::from_le_bytes([cmd[12], cmd[13], cmd[14], cmd[15]]);
+                let a = (rgba >> 24) as u8;
+                if a != 0 {
+                    gfx_fill_a(x + rx, y + ry, rw, rh, rgba & 0x00FF_FFFF, a);
+                }
+            }
+            cg::OP_BORDER => {
+                if n != 20 || !cg::stream_bytes(off, &mut cmd[..20]) {
+                    break;
+                }
+                let rx = u16::from_le_bytes([cmd[4], cmd[5]]) as i32;
+                let ry = u16::from_le_bytes([cmd[6], cmd[7]]) as i32;
+                let rw = u16::from_le_bytes([cmd[8], cmd[9]]) as i32;
+                let rh = u16::from_le_bytes([cmd[10], cmd[11]]) as i32;
+                let th = (cmd[12] as i32).max(1);
+                let rgba = u32::from_le_bytes([cmd[16], cmd[17], cmd[18], cmd[19]]);
+                let a = (rgba >> 24) as u8;
+                if a != 0 && rw > 0 && rh > 0 {
+                    let c = rgba & 0x00FF_FFFF;
+                    let tx = th.min(rw);
+                    let ty = th.min(rh);
+                    gfx_fill_a(x + rx, y + ry, rw, ty, c, a);
+                    let bot_h = if rh > ty { ty.min(rh - ty) } else { 0 };
+                    if bot_h > 0 {
+                        gfx_fill_a(x + rx, y + ry + rh - bot_h, rw, bot_h, c, a);
+                    }
+                    let mid_h = rh.saturating_sub(ty + bot_h);
+                    if mid_h > 0 {
+                        gfx_fill_a(x + rx, y + ry + ty, tx, mid_h, c, a);
+                        if rw > tx {
+                            let rw_side = tx.min(rw - tx);
+                            gfx_fill_a(x + rx + rw - rw_side, y + ry + ty, rw_side, mid_h, c, a);
+                        }
+                    }
+                }
+            }
+            cg::OP_TEXT => {
+                if n < 20 || !cg::stream_bytes(off, &mut cmd[..16]) {
+                    break;
+                }
+                let tx = u16::from_le_bytes([cmd[4], cmd[5]]) as i32;
+                let ty = u16::from_le_bytes([cmd[6], cmd[7]]) as i32;
+                let nbytes = u16::from_le_bytes([cmd[8], cmd[9]]) as usize;
+                let face = cmd[10];
+                let cap = (cmd[11] as i32).clamp(4, 45);
+                let rgba = u32::from_le_bytes([cmd[12], cmd[13], cmd[14], cmd[15]]);
+                let a = (rgba >> 24) as u8;
+                if a != 0 && nbytes > 0 && nbytes <= cg::MAX_TEXT_BYTES && off + 16 + nbytes <= slen {
+                    if cg::stream_bytes(off + 16, &mut txt[..nbytes]) {
+                        gfx_vtext_face(x + tx, y + ty, &txt[..nbytes], rgba & 0x00FF_FFFF, cap, face);
+                    }
+                }
+            }
+            cg::OP_IMAGE => {
+                if n != 20 || !cg::stream_bytes(off, &mut cmd[..20]) {
+                    break;
+                }
+                let id = u16::from_le_bytes([cmd[4], cmd[5]]);
+                let dx = u16::from_le_bytes([cmd[8], cmd[9]]) as i32;
+                let dy = u16::from_le_bytes([cmd[10], cmd[11]]) as i32;
+                let sx = u16::from_le_bytes([cmd[12], cmd[13]]) as usize;
+                let sy = u16::from_le_bytes([cmd[14], cmd[15]]) as usize;
+                let sw = u16::from_le_bytes([cmd[16], cmd[17]]) as usize;
+                let sh = u16::from_le_bytes([cmd[18], cmd[19]]) as usize;
+                if let Some(slot) = cg::image(id) {
+                    let iw = slot.w as usize;
+                    let ih = slot.h as usize;
+                    if sx < iw && sy < ih {
+                        let draw_w = sw.min(iw - sx);
+                        let draw_h = sh.min(ih - sy);
+                        let (cx0, cy0, cw0, ch0) = match unsafe { CLIP } {
+                            Some((cx, cy, cw, ch, _)) => (cx, cy, cw, ch),
+                            None => (x, y, w, h),
+                        };
+                        let r_start = (cy0 - (y + dy)).max(0) as usize;
+                        let r_end = ((cy0 + ch0) - (y + dy)).max(0).min(draw_h as i32) as usize;
+                        let c_start = (cx0 - (x + dx)).max(0) as usize;
+                        let c_end = ((cx0 + cw0) - (x + dx)).max(0).min(draw_w as i32) as usize;
+                        for r in r_start..r_end {
+                            let mut c = c_start;
+                            while c < c_end {
+                                let seg = slot.row_segment(sy + r, sx + c, c_end - c);
+                                if seg.is_empty() {
+                                    break;
+                                }
+                                let mut s_off = 0usize;
+                                while s_off < seg.len() {
+                                    let col = seg[s_off];
+                                    let run0 = s_off;
+                                    s_off += 1;
+                                    while s_off < seg.len() && seg[s_off] == col {
+                                        s_off += 1;
+                                    }
+                                    rect(
+                                        x + dx + (c + run0) as i32,
+                                        y + dy + r as i32,
+                                        (s_off - run0) as i32,
+                                        1,
+                                        col,
+                                    );
+                                }
+                                c += seg.len();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+        off += n;
+    }
+    // SAFETY: restore outer window clip.
+    unsafe { CLIP = saved_clip };
+}
+
 /// A text cell's grapheme cluster (call 69): shaped through the face chain inside `vtext` (shape::layout's lookup, so
 /// a mark stays in its base's face), at the desk's cap with the capitals' top one row down as `cell_glyph` draws, so
 /// Latin in a text cell matches the bitmap cells beside it. Wider than its cell (or two), it shrinks down to cap 8,
@@ -1766,8 +2120,10 @@ fn cell_glyph(cx: i32, y: i32, ch: u8, c: u32) {
     match ch {
         b' ' => {}
         33..=126 => {
-            let (w, rows) = face::glyph(ch);
-            glyph_at(cx + (5 - w) / 2, y, rows, w, c, 1);
+            if !cell_vector_glyph(cx, y - 1, CELL_H, y, ch, c) {
+                let (w, rows) = face::glyph(ch);
+                glyph_at(cx + (5 - w) / 2, y, rows, w, c, 1);
+            }
         }
         _ => {
             rect(cx, y, 5, 1, c);
@@ -1781,11 +2137,14 @@ fn cell_glyph(cx: i32, y: i32, ch: u8, c: u32) {
 fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
     let s = st();
     let split = files_split(a);
+    let foot = y + files_foot_y(a); // the status line's row
     rect(x, y, split, 20, SURFACE2);
+    if !one() {
+        flagship::files_header_polish(x, y, split, foot);
+    }
     text(x + 10, y + 6, lang::t(lang::Msg::FilesName), DIM, 1);
     let sz = lang::t(lang::Msg::FilesSize);
     text(x + split - 10 - text_w(sz, 1).max(34), y + 6, sz, DIM, 1);
-    let foot = y + files_foot_y(a); // the status line's row
     rect(x + split, y, 1, foot - y, LINE);
     let mut row = 0;
     for i in 0..crate::vfs::MAX_FILES {
@@ -1800,18 +2159,26 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
         }
         let sel = s.files_sel == Some(i);
         if sel {
-            rect(x + 2, ry, split - 4, rh - 1, 0x2C_25_14);
-            rect(x + 2, ry, 2, rh - 1, GOLD);
+            if !one() {
+                flagship::files_row_pill(x, ry, split, rh);
+            } else {
+                rect(x + 2, ry, split - 4, rh - 1, 0x2C_25_14);
+                rect(x + 2, ry, 2, rh - 1, GOLD);
+            }
         }
         let name = crate::vfs::name_of(i).as_bytes();
         let wasm = name.ends_with(b".wasm");
-        // a small page icon, ochre for data, gold for programs
+        // a small page icon, ochre for data, gold for programs (semantic HiDPI badges at !one())
         let cy = ry + (rh - 16) / 2; // the row's content, centred in a touch row
         if st().touch && !sel && row > 0 {
             rect(x + 10, ry, split - 20, 1, LINE); // touch rows are separated, as on a phone list
         }
-        rect(x + 10, cy + 3, 7, 9, if left { LINE } else if wasm { GOLD_DEEP } else { OCHRE });
-        rect(x + 14, cy + 3, 3, 3, if sel { 0x2C_25_14 } else { SURFACE });
+        if !one() {
+            flagship::file_badge(x + 9, cy + 2, name, sel, left);
+        } else {
+            rect(x + 10, cy + 3, 7, 9, if left { LINE } else if wasm { GOLD_DEEP } else { OCHRE });
+            rect(x + 14, cy + 3, 3, 3, if sel { 0x2C_25_14 } else { SURFACE });
+        }
         text(x + 23, cy + 4, name, if sel { GOLD } else if left { DIM } else { TEXT }, 1);
         let mut t = [0u8; 20];
         let n = if left { lang::t(lang::Msg::FilesLeftOver) } else { num(crate::vfs::size_of(i) as u64, &mut t) };
@@ -2068,27 +2435,33 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
         let (bk_fit, _) = fit(bk, 64, 1);
         text(x + w - 86 + (72 - text_w(bk_fit, 1)) / 2, y + 13, bk_fit, TEXT, 1);
 
-        label(y + 41, lang::t(lang::Msg::CloudEnable));
-        switch(x + w - 50, y + 38, s.cloud_enabled);
+        // Wave 16C: 4 compact portrait-safe selectable tabs (Overview, Pair, Web, Net & AI)
+        let tab_msgs = [
+            lang::Msg::CloudTabOverview,
+            lang::Msg::CloudTabPairSync,
+            lang::Msg::CloudTabWebMail,
+            lang::Msg::CloudTabNetAi,
+        ];
+        let tab_rects = super::cloud_tab_rects(w);
+        for (ti, (&(tx, ty, tw_t, th_t), &tm)) in tab_rects.iter().zip(tab_msgs.iter()).enumerate() {
+            let active = s.cloud_tab == ti as u8;
+            let (bg, bd, tc) = if active { (GOLD_DARK, GOLD, GOLD_PALE) } else { (SURFACE2, LINE, DIM) };
+            chip(x + tx, y + ty, tw_t, th_t, 3, bg);
+            cut_frame(x + tx, y + ty, tw_t, th_t, 3, 3, 3, 3, bd);
+            let lbl = lang::t(tm);
+            let (lf, _) = fit(lbl, (tw_t - 6).max(20), 1);
+            text(x + tx + (tw_t - text_w(lf, 1)) / 2, y + ty + 5, lf, tc, 1);
+        }
 
-        let mut pl = Line::new();
-        pl.f(lang::Msg::CloudPeers, &[lang::Arg::G(s.cloud_peers as u64)]);
-        text(x + 14, y + 69, pl.get(), DIM, 1);
-
-        head(y + 94, lang::t(lang::Msg::CloudServices));
+        let peers_n = (s.cloud_peers as u64).max(super::cloud_paired_peers() as u64);
         let host_up = super::cloud_host_active();
         let wall_up = super::cloud_wall_active();
         let link_up = super::cloud_link_active();
-        for (idx, (svc_msg, active)) in [
-            (lang::Msg::CloudSvcHost, host_up),
-            (lang::Msg::CloudSvcWall, wall_up),
-            (lang::Msg::CloudSvcLink, link_up),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let ry = y + 114 + idx as i32 * 22;
-            let (dot_col, st_msg, st_col) = if *active {
+        let sync_up = super::cloud_sync_active();
+        let spot_up = super::cloud_spot_active();
+        let ai_live = super::cloud_ai_worker_active();
+        let draw_svc_row = |ry: i32, svc_msg: lang::Msg, active: bool| {
+            let (dot_col, st_msg, st_col) = if active {
                 (GREEN, lang::Msg::CloudOn, GREEN)
             } else if s.cloud_enabled {
                 (GOLD_DEEP, lang::Msg::CloudStandby, GOLD_PALE)
@@ -2096,25 +2469,95 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
                 (DIM, lang::Msg::CloudOff, DIM)
             };
             rect(x + 14, ry + 3, 5, 5, dot_col);
-            text(x + 26, ry, lang::t(*svc_msg), TEXT, 1);
+            text(x + 26, ry, lang::t(svc_msg), TEXT, 1);
             let st_txt = lang::t(st_msg);
             text(x + w - 14 - text_w(st_txt, 1), ry, st_txt, st_col, 1);
+        };
+        let draw_action_btn = |by_off: i32, bg: u32, bd: u32, tc: u32, msg: lang::Msg| {
+            let sw = (w - 28).max(96);
+            chip(x + 14, y + by_off, sw, 22, 4, bg);
+            cut_frame(x + 14, y + by_off, sw, 22, 4, 4, 4, 4, bd);
+            let lbl = lang::t(msg);
+            let (lf, _) = fit(lbl, sw - 12, 1);
+            text(x + 14 + (sw - text_w(lf, 1)) / 2, y + by_off + 7, lf, tc, 1);
+        };
+
+        match s.cloud_tab {
+            0 => {
+                label(y + 64, lang::t(lang::Msg::CloudEnable));
+                switch(x + w - 50, y + 61, s.cloud_enabled);
+
+                let mut pl = Line::new();
+                pl.f(lang::Msg::CloudPeers, &[lang::Arg::G(peers_n)]);
+                let p_end = text(x + 14, y + 84, pl.get(), DIM, 1);
+                let mut jl = Line::new();
+                jl.f(lang::Msg::CloudAiJobs, &[lang::Arg::G(super::cloud_ai_jobs() as u64)]);
+                let j_w = text_w(jl.get(), 1);
+                if p_end + 8 + j_w <= x + w - 14 {
+                    text(x + w - 14 - j_w, y + 84, jl.get(), DIM, 1);
+                }
+
+                head(y + 104, lang::t(lang::Msg::CloudServices));
+                draw_svc_row(y + 122, lang::Msg::CloudSvcHost, host_up);
+                draw_svc_row(y + 139, lang::Msg::CloudSvcWall, wall_up);
+                draw_svc_row(y + 156, lang::Msg::CloudSvcLink, link_up);
+                draw_svc_row(y + 173, lang::Msg::CloudSvcSync, sync_up);
+                draw_action_btn(212, GOLD_DARK, GOLD, GOLD_PALE, lang::Msg::CloudSetup);
+            }
+            1 => {
+                head(y + 64, lang::t(lang::Msg::CloudTabPairSync));
+                let mut pl = Line::new();
+                pl.f(lang::Msg::CloudPeers, &[lang::Arg::G(peers_n)]);
+                text(x + 14, y + 86, pl.get(), TEXT, 1);
+                draw_svc_row(y + 106, lang::Msg::CloudSvcLink, link_up);
+                draw_svc_row(y + 124, lang::Msg::CloudSvcSync, sync_up);
+                draw_action_btn(152, GOLD_DARK, GOLD, GOLD_PALE, lang::Msg::CloudPairNow);
+                draw_action_btn(182, SURFACE2, GOLD_DEEP, TEXT, lang::Msg::CloudSyncNow);
+                if let Some(nm) = s.cloud_notice {
+                    let (nf, _) = fit(lang::t(nm), (w - 28).max(80), 1);
+                    text(x + 14, y + 214, nf, GOLD_PALE, 1);
+                }
+            }
+            2 => {
+                head(y + 62, lang::t(lang::Msg::CloudTabWebMail));
+                draw_svc_row(y + 82, lang::Msg::CloudSvcHost, host_up);
+                draw_svc_row(y + 102, lang::Msg::CloudSvcLink, link_up);
+                let draw_web_btn = |by_off: i32, bg: u32, bd: u32, tc: u32, msg: lang::Msg| {
+                    let sw = (w - 28).max(96);
+                    chip(x + 14, y + by_off, sw, 20, 4, bg);
+                    cut_frame(x + 14, y + by_off, sw, 20, 4, 4, 4, 4, bd);
+                    let lbl = lang::t(msg);
+                    let (lf, _) = fit(lbl, sw - 12, 1);
+                    text(x + 14 + (sw - text_w(lf, 1)) / 2, y + by_off + 6, lf, tc, 1);
+                };
+                draw_web_btn(128, GOLD_DARK, GOLD, GOLD_PALE, lang::Msg::CloudSetup);
+                draw_web_btn(154, SURFACE2, GOLD_DEEP, TEXT, lang::Msg::CloudOpenMail);
+                draw_web_btn(180, SURFACE2, GOLD_DEEP, TEXT, lang::Msg::CloudMailStatus);
+                if let Some(nm) = s.cloud_notice {
+                    let (nf, _) = fit(lang::t(nm), (w - 28).max(80), 1);
+                    text(x + 14, y + 208, nf, GOLD_PALE, 1);
+                }
+            }
+            _ => {
+                head(y + 62, lang::t(lang::Msg::CloudTabNetAi));
+                draw_svc_row(y + 84, lang::Msg::CloudSvcWall, wall_up);
+                draw_svc_row(y + 106, lang::Msg::CloudSvcSpot, spot_up);
+                let mut jl = Line::new();
+                jl.f(lang::Msg::CloudAiJobs, &[lang::Arg::G(super::cloud_ai_jobs() as u64)]);
+                text(x + 14, y + 130, jl.get(), DIM, 1);
+                label(y + 157, lang::t(lang::Msg::CloudAiWorker));
+                switch(x + w - 50, y + 154, s.cloud_ai_worker || ai_live);
+                draw_action_btn(182, SURFACE2, GOLD_DEEP, TEXT, lang::Msg::CloudAiStatus);
+                if let Some(nm) = s.cloud_notice {
+                    let (nf, _) = fit(lang::t(nm), (w - 28).max(80), 1);
+                    text(x + 14, y + 214, nf, GOLD_PALE, 1);
+                }
+            }
         }
-
-        label(y + 189, lang::t(lang::Msg::CloudAiWorker));
-        switch(x + w - 50, y + 186, s.cloud_ai_worker);
-
-        let sw = (w - 28).max(96);
-        chip(x + 14, y + 214, sw, 22, 4, GOLD_DARK);
-        cut_frame(x + 14, y + 214, sw, 22, 4, 4, 4, 4, GOLD);
-        let setup_lbl = lang::t(lang::Msg::CloudSetup);
-        let (setup_fit, _) = fit(setup_lbl, sw - 12, 1);
-        text(x + 14 + (sw - text_w(setup_fit, 1)) / 2, y + 221, setup_fit, GOLD_PALE, 1);
-
         let mut l = Line::new();
         l.f(lang::Msg::SetBooted, &[lang::Arg::G(crate::config::boots() as u64), lang::Arg::G(now_ticks() / 100)]);
-        text(x + 14, y + 245, l.get(), DIM, 1);
-        note_uptime(a, y + 245);
+        text(x + 14, y + 243, l.get(), DIM, 1);
+        note_uptime(a, y + 243);
         return;
     }
     if s.wifi_open && super::wifi_present() {
@@ -2283,11 +2726,30 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
         note_uptime(a, y + (pw_y + 72).max(250));
         return;
     }
-    head(y + 10, lang::t(lang::Msg::SetDisplay));
+    head(y + 6, lang::t(lang::Msg::SetDisplay));
     let rows = settings_rows();
     let mut l = Line::new();
     l.f(lang::Msg::SetPixels, &[lang::Arg::N(W() as u64), lang::Arg::N(H() as u64)]);
-    text(x + 14, y + 24, l.get(), DIM, 1);
+    text(x + 14, y + 17, l.get(), DIM, 1);
+    label(y + 31, lang::t(lang::Msg::SetScale));
+    let cur_scale = super::screen_ui_choice();
+    let scale_rects = super::scale_pill_rects(w);
+    let scale_choices: [(u8, Option<&[u8]>); 5] = [
+        (0, None),
+        (1, Some(b"1x")),
+        (2, Some(b"1.25x")),
+        (3, Some(b"1.5x")),
+        (5, Some(b"2x")),
+    ];
+    for (&(sx_p, sy_p, sw_p, sh_p), &(cid, tag)) in scale_rects.iter().zip(scale_choices.iter()) {
+        let active = cur_scale == cid;
+        let (bg, bd, tc) = if active { (GOLD_DARK, GOLD, GOLD_PALE) } else { (SURFACE2, LINE, DIM) };
+        chip(x + sx_p, y + sy_p, sw_p, sh_p, 3, bg);
+        cut_frame(x + sx_p, y + sy_p, sw_p, sh_p, 3, 3, 3, 3, bd);
+        let lbl = tag.unwrap_or_else(|| lang::t(lang::Msg::SetScaleAuto));
+        let (lf, _) = fit(lbl, (sw_p - 4).max(16), 1);
+        text(x + sx_p + (sw_p - text_w(lf, 1)) / 2, y + sy_p + 4, lf, tc, 1);
+    }
     // input profile: a two-part switch
     // the language: its own name on a chip (a click moves to the next), and an ochre "draft" mark while any of its
     // strings is a machine draft not yet checked by a fluent speaker (LANGUAGES_PLAN.md)
@@ -2324,33 +2786,48 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
     text(sx + 64 + 14, y + rows[0] + 6, lang::t(lang::Msg::SetTouch), if s.touch { GOLD_PALE } else { DIM }, 1);
 
     head(y + 90, lang::t(lang::Msg::SetDesktop));
-    label(y + rows[1] + 3, lang::t(lang::Msg::SetWallpaper));
+    label(y + 103, lang::t(lang::Msg::SetLook));
+    let look_rects = super::look_pill_rects(w);
+    let look_items = [
+        (lang::Msg::SetLookCut, look::corners() == look::Corners::Cut),
+        (lang::Msg::SetLookRound, look::corners() == look::Corners::Round),
+        (lang::Msg::SetLookGlass, look::glass_switch()),
+    ];
+    for (&(lx_p, ly_p, lw_p, lh_p), &(msg, active)) in look_rects.iter().zip(look_items.iter()) {
+        let (bg, bd, tc) = if active { (GOLD_DARK, GOLD, GOLD_PALE) } else { (SURFACE2, LINE, DIM) };
+        chip(x + lx_p, y + ly_p, lw_p, lh_p, 3, bg);
+        cut_frame(x + lx_p, y + ly_p, lw_p, lh_p, 3, 3, 3, 3, bd);
+        let lbl = lang::t(msg);
+        let (lf, _) = fit(lbl, (lw_p - 4).max(16), 1);
+        text(x + lx_p + (lw_p - text_w(lf, 1)) / 2, y + ly_p + 4, lf, tc, 1);
+    }
+    label(y + rows[1] + 2, lang::t(lang::Msg::SetWallpaper));
     switch(x + w - 50, y + rows[1], s.wallpaper);
-    label(y + rows[2] + 3, lang::t(lang::Msg::SetClock24));
+    label(y + rows[2] + 2, lang::t(lang::Msg::SetClock24));
     switch(x + w - 50, y + rows[2], s.clock24);
-    label(y + rows[3] + 3, lang::t(lang::Msg::SetMotion));
+    label(y + rows[3] + 2, lang::t(lang::Msg::SetMotion));
     switch(x + w - 50, y + rows[3], s.motion);
 
     let ip = crate::virtio::dhcp_ip();
     if super::wifi_present() {
         let nw_lbl = lang::t(lang::Msg::SetNetwork);
-        text(x + 14, y + 182, nw_lbl, GOLD_DEEP, 1);
+        text(x + 14, y + 179, nw_lbl, GOLD_DEEP, 1);
         let nw_w = text_w(nw_lbl, 1);
         let line_w = (w - 156 - nw_w).max(0);
         if line_w > 0 {
-            rect(x + 14 + nw_w + 6, y + 186, line_w, 1, LINE);
+            rect(x + 14 + nw_w + 6, y + 183, line_w, 1, LINE);
         }
-        chip(x + w - 144, y + 178, 62, 18, 4, GOLD_DARK);
-        cut_frame(x + w - 144, y + 178, 62, 18, 4, 4, 4, 4, GOLD);
+        chip(x + w - 144, y + 175, 62, 18, 4, GOLD_DARK);
+        cut_frame(x + w - 144, y + 175, 62, 18, 4, 4, 4, 4, GOLD);
         let scan_lbl = b"Scan";
-        text(x + w - 144 + (62 - text_w(scan_lbl, 1)) / 2, y + 183, scan_lbl, GOLD_PALE, 1);
-        chip(x + w - 76, y + 178, 64, 18, 4, SURFACE2);
-        cut_frame(x + w - 76, y + 178, 64, 18, 4, 4, 4, 4, GOLD_DEEP);
+        text(x + w - 144 + (62 - text_w(scan_lbl, 1)) / 2, y + 180, scan_lbl, GOLD_PALE, 1);
+        chip(x + w - 76, y + 175, 64, 18, 4, SURFACE2);
+        cut_frame(x + w - 76, y + 175, 64, 18, 4, 4, 4, 4, GOLD_DEEP);
         let wifi_lbl = b"Wi-Fi";
-        text(x + w - 76 + (64 - text_w(wifi_lbl, 1)) / 2, y + 183, wifi_lbl, GOLD_PALE, 1);
+        text(x + w - 76 + (64 - text_w(wifi_lbl, 1)) / 2, y + 180, wifi_lbl, GOLD_PALE, 1);
         if crate::virtio::net_present() && ip != [0u8; 4] {
             let mut l = Line::new();
-            rect(x + 14, y + 201, 5, 5, GREEN);
+            rect(x + 14, y + 198, 5, 5, GREEN);
             let mut dotted = Line::new();
             for (k, o) in ip.iter().enumerate() {
                 if k > 0 {
@@ -2359,24 +2836,24 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
                 dotted.u(*o as u64);
             }
             l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
-            label(y + 198, l.get());
+            label(y + 195, l.get());
         } else if super::wifi_ready() {
-            label(y + 198, b"Wi-Fi ready (click Scan to join a network)");
+            label(y + 195, b"Wi-Fi ready (click Scan to join a network)");
         } else {
             let mut l = Line::new();
             l.s(b"Wi-Fi: ").s(super::wifi_last_step().as_bytes());
             let (shown, _) = fit(l.get(), w - 28, 1);
-            label(y + 198, shown);
+            label(y + 195, shown);
         }
     } else {
-        head(y + 182, lang::t(lang::Msg::SetNetwork));
+        head(y + 179, lang::t(lang::Msg::SetNetwork));
         let mut l = Line::new();
         if !crate::virtio::net_present() {
             l.s(lang::t(lang::Msg::SetNoDevice));
         } else if ip == [0u8; 4] {
             l.s(lang::t(lang::Msg::SetNoAddress));
         } else {
-            rect(x + 14, y + 201, 5, 5, GREEN);
+            rect(x + 14, y + 198, 5, 5, GREEN);
             let mut dotted = Line::new();
             for (k, o) in ip.iter().enumerate() {
                 if k > 0 {
@@ -2386,53 +2863,55 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
             }
             l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
         }
-        label(y + 198, l.get());
+        label(y + 195, l.get());
     }
 
     let has_app = super::running_app_name().is_some();
     let (cx, cy, cw, ch) = super::cloud_trigger_rect(w, has_app);
+    let sys_row_end: i32;
+    let sys_lbl = lang::t(lang::Msg::SetSystem);
+    text(x + 14, y + 216, sys_lbl, GOLD_DEEP, 1);
+    let sys_w = text_w(sys_lbl, 1);
+    let sline_w = (cx - 22 - sys_w).max(0);
+    if sline_w > 0 {
+        rect(x + 14 + sys_w + 6, y + 220, sline_w, 1, LINE);
+    }
+    chip(x + cx, y + cy, cw, ch, 4, SURFACE2);
+    cut_frame(x + cx, y + cy, cw, ch, 4, 4, 4, 4, GOLD_DEEP);
+    let cl_lbl = lang::t(lang::Msg::SetCloud);
+    let (cl_fit, _) = fit(cl_lbl, cw - 8, 1);
+    text(x + cx + (cw - text_w(cl_fit, 1)) / 2, y + cy + 5, cl_fit, GOLD_PALE, 1);
     if let Some(app_name) = super::running_app_name() {
-        let sys_lbl = lang::t(lang::Msg::SetSystem);
-        text(x + 14, y + 220, sys_lbl, GOLD_DEEP, 1);
-        let sys_w = text_w(sys_lbl, 1);
-        let sline_w = (cx - 22 - sys_w).max(0);
-        if sline_w > 0 {
-            rect(x + 14 + sys_w + 6, y + 224, sline_w, 1, LINE);
-        }
-        chip(x + cx, y + cy, cw, ch, 4, SURFACE2);
-        cut_frame(x + cx, y + cy, cw, ch, 4, 4, 4, 4, GOLD_DEEP);
-        let cl_lbl = lang::t(lang::Msg::SetCloud);
-        let (cl_fit, _) = fit(cl_lbl, cw - 8, 1);
-        text(x + cx + (cw - text_w(cl_fit, 1)) / 2, y + cy + 5, cl_fit, GOLD_PALE, 1);
-        chip(x + w - 84, y + 216, 72, 18, 4, SURFACE2);
-        cut_frame(x + w - 84, y + 216, 72, 18, 4, 4, 4, 4, RED);
+        chip(x + w - 84, y + 212, 72, 18, 4, SURFACE2);
+        cut_frame(x + w - 84, y + 212, 72, 18, 4, 4, 4, 4, RED);
         let end_lbl = b"End Task";
-        text(x + w - 84 + (72 - text_w(end_lbl, 1)) / 2, y + 221, end_lbl, GOLD_PALE, 1);
+        text(x + w - 84 + (72 - text_w(end_lbl, 1)) / 2, y + 217, end_lbl, GOLD_PALE, 1);
         let mut rl = Line::new();
         rl.s(b"Running: ").s(app_name.as_bytes());
         let (shown, _) = fit(rl.get(), w - 28, 1);
-        label(y + 235, shown);
+        label(y + 231, shown);
+        sys_row_end = x + 14 + text_w(shown, 1);
     } else {
-        let sys_lbl = lang::t(lang::Msg::SetSystem);
-        text(x + 14, y + 220, sys_lbl, GOLD_DEEP, 1);
-        let sys_w = text_w(sys_lbl, 1);
-        let sline_w = (cx - 22 - sys_w).max(0);
-        if sline_w > 0 {
-            rect(x + 14 + sys_w + 6, y + 224, sline_w, 1, LINE);
-        }
-        chip(x + cx, y + cy, cw, ch, 4, SURFACE2);
-        cut_frame(x + cx, y + cy, cw, ch, 4, 4, 4, 4, GOLD_DEEP);
-        let cl_lbl = lang::t(lang::Msg::SetCloud);
-        let (cl_fit, _) = fit(cl_lbl, cw - 8, 1);
-        text(x + cx + (cw - text_w(cl_fit, 1)) / 2, y + cy + 5, cl_fit, GOLD_PALE, 1);
         let mut l = Line::new();
         l.f(lang::Msg::SetCores, &[lang::Arg::G(crate::cores_found() as u64), lang::Arg::Mem(crate::ram_mib())]);
-        label(y + 235, l.get());
+        let cores_w = text_w(l.get(), 1);
+        label(y + 231, l.get());
+        sys_row_end = x + 14 + cores_w;
     }
     let mut l = Line::new();
     l.f(lang::Msg::SetBooted, &[lang::Arg::G(crate::config::boots() as u64), lang::Arg::G(now_ticks() / 100)]);
-    text(x + 14, y + 245, l.get(), DIM, 1);
-    note_uptime(a, y + 245);
+    let boot_end = text(x + 14, y + 243, l.get(), DIM, 1);
+    note_uptime(a, y + 243);
+    if !one() {
+        let (ram_pct, peak_mode, zl_pct) = super::scheduler_health();
+        let meter_w = 96;
+        if sys_row_end + 10 + meter_w <= x + w - 14 {
+            flagship::system_ram_meter(x + w - 14 - meter_w, y + 232, meter_w, ram_pct);
+        }
+        if boot_end + 10 + meter_w <= x + w - 14 {
+            flagship::system_zl_meter(x + w - 14 - meter_w, y + 244, meter_w, peak_mode, zl_pct);
+        }
+    }
     label(y + rows[5] + 3, lang::t(lang::Msg::SetSpeedMode));
     let cw = 166;
     let peak = s.perf_mode == super::PERF_PEAK;
@@ -2502,6 +2981,10 @@ fn about_app(x: i32, y: i32, w: i32, h: i32) {
             note_uptime(App::About as usize, yy); // the uptime is on this row
         }
         yy += 14;
+    }
+    if !one() && yy + 22 <= y + h - 4 {
+        let (ram_pct, peak_mode, zl_pct) = super::scheduler_health();
+        flagship::about_system_strip(x + 24, yy + 3, w - 48, ram_pct, peak_mode, zl_pct);
     }
 }
 
@@ -2644,16 +3127,53 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
         check(name(m), w_of(m), cw_narrow - 78);
     }
     check(name(lang::Msg::CloudPeers), filled(lang::Msg::CloudPeers, &[lang::Arg::G(255)]), cw_narrow - 28);
+    check(name(lang::Msg::CloudAiJobs), filled(lang::Msg::CloudAiJobs, &[lang::Arg::G(999)]), cw_narrow - 28);
     check(name(lang::Msg::CloudServices), w_of(lang::Msg::CloudServices), cw_narrow - 60);
     let max_st = [lang::Msg::CloudOn, lang::Msg::CloudOff, lang::Msg::CloudStandby]
         .iter()
         .map(|&m| w_of(m))
         .max()
         .unwrap_or(0);
-    for m in [lang::Msg::CloudSvcHost, lang::Msg::CloudSvcWall, lang::Msg::CloudSvcLink] {
+    for m in [
+        lang::Msg::CloudSvcHost,
+        lang::Msg::CloudSvcWall,
+        lang::Msg::CloudSvcLink,
+        lang::Msg::CloudSvcSync,
+        lang::Msg::CloudSvcSpot,
+    ] {
         check(name(m), w_of(m), cw_narrow - 48 - max_st);
     }
-    check(name(lang::Msg::CloudSetup), w_of(lang::Msg::CloudSetup), cw_narrow - 40);
+    check(name(lang::Msg::CloudAiJobs), w_of(lang::Msg::CloudAiJobs), cw_narrow - 40);
+    let sr = super::scale_pill_rects(cw_narrow);
+    check(name(lang::Msg::SetScale), w_of(lang::Msg::SetScale), sr[0].0 - 20);
+    check(name(lang::Msg::SetScaleAuto), w_of(lang::Msg::SetScaleAuto), sr[0].2 - 4);
+    let lr = super::look_pill_rects(cw_narrow);
+    check(name(lang::Msg::SetLook), w_of(lang::Msg::SetLook), lr[0].0 - 20);
+    for m in [lang::Msg::SetLookCut, lang::Msg::SetLookRound, lang::Msg::SetLookGlass] {
+        check(name(m), w_of(m), lr[0].2 - 4);
+    }
+    let ctabs = super::cloud_tab_rects(cw_narrow);
+    for (ti, &m) in [
+        lang::Msg::CloudTabOverview,
+        lang::Msg::CloudTabPairSync,
+        lang::Msg::CloudTabWebMail,
+        lang::Msg::CloudTabNetAi,
+    ]
+    .iter()
+    .enumerate()
+    {
+        check(name(m), w_of(m), ctabs[ti].2 - 6);
+    }
+    for m in [
+        lang::Msg::CloudSetup,
+        lang::Msg::CloudPairNow,
+        lang::Msg::CloudSyncNow,
+        lang::Msg::CloudOpenMail,
+        lang::Msg::CloudMailStatus,
+        lang::Msg::CloudAiStatus,
+    ] {
+        check(name(m), w_of(m), cw_narrow - 40);
+    }
     check(name(lang::Msg::CloudSetupTitle), w_of(lang::Msg::CloudSetupTitle), cw_narrow - 110);
     for m in [lang::Msg::CloudConfirm, lang::Msg::CloudCancel, lang::Msg::CloudRollback] {
         check(name(m), w_of(m), 90);
@@ -2663,6 +3183,8 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
         lang::Msg::CloudSetupApplied,
         lang::Msg::CloudSetupRolledBack,
         lang::Msg::CloudSetupRefused,
+        lang::Msg::CloudQueued,
+        lang::Msg::CloudBusy,
     ] {
         check(name(m), w_of(m), cw_narrow - 28);
     }

@@ -6,6 +6,12 @@ pub mod url;
 pub mod http;
 #[path = "../../kernel/src/dira/html.rs"]
 pub mod html;
+#[path = "../../kernel/src/dira/style.rs"]
+pub mod style;
+#[path = "../../kernel/src/dira/layout.rs"]
+pub mod layout;
+#[path = "../../kernel/src/dira/img.rs"]
+pub mod img;
 /// Dira's heap (M2): userland/dira/src/heap.rs, unchanged; tests/heap.rs runs it against a model.
 #[path = "../../userland/dira/src/heap.rs"]
 pub mod heap;

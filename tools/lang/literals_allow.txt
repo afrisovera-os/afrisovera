@@ -43,3 +43,7 @@ kernel/src/afriui/paint.rs	Save Diag USB	Settings Wi-Fi USB report save button l
 kernel/src/afriui/paint.rs	Send Diag IP	Settings Wi-Fi LAN report push button label
 kernel/src/afriui/paint.rs	DNS 	Settings Wi-Fi live leased DNS diagnostic prefix
 kernel/src/afriui/paint.rs	 RX 	Settings Wi-Fi live raw RX count diagnostic label
+kernel/src/afriui/paint.rs	1x	Settings 1x display scale pill label
+kernel/src/afriui/paint.rs	1.25x	Settings 1.25x display scale pill label
+kernel/src/afriui/paint.rs	1.5x	Settings 1.5x display scale pill label
+kernel/src/afriui/paint.rs	2x	Settings 2x display scale pill label

@@ -423,7 +423,15 @@ spec = importlib.util.spec_from_file_location("shell_demo", os.path.join("script
 sd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sd)
 
-q = socket.create_connection(("127.0.0.1", 6365), timeout=30)
+deadline = time.time() + 30
+while True:
+    try:
+        q = socket.create_connection(("127.0.0.1", 6365), timeout=30)
+        break
+    except (ConnectionRefusedError, OSError):
+        if time.time() >= deadline:
+            raise
+        time.sleep(0.1)
 q.settimeout(5)
 q.recv(4096)
 q.sendall(b'{"execute":"qmp_capabilities"}\n')

@@ -26,9 +26,9 @@ G="http://10.0.2.2:$PORT"
 
 echo "== dira: the web browser, M1 (HTTP/1.1 and HTML to text in a desk window), on both kernels =="
 HOST="$(rustc -vV | sed -n 's/^host: //p')"
-HT="$(cargo test --manifest-path dira-host/Cargo.toml --target "$HOST" 2>&1)"
+HT="$(cargo test --release --manifest-path dira-host/Cargo.toml --target "$HOST" 2>&1)"
 echo "$HT" | grep -E "^test |test result" | sed 's/^/  host | /'
-grep -q "test result: ok. 14 passed; 0 failed" <<< "$HT" || { echo "DIRA TEST FAILED (host tests)"; exit 1; }
+grep -q "test result: ok. 14 passed; 0 failed" <<< "$HT" || { echo "$HT" | tail -30; echo "DIRA TEST FAILED (host tests)"; exit 1; }
 
 W="$(mktemp -d "$T/dira.XXXXXX")"
 $PY scripts/lib/dira-server.py "$PORT" "$PG" 2> "$W/server.log" &
@@ -59,7 +59,7 @@ STEPS=(
     "dira text https://10.0.2.2/"
     "dira text http://10.0.2.2:1/"
     "dira text $G/slow"
-    "&dira text $G/slow?ctrlc" "~2" ":03" "="
+    "&dira text $G/slow?ctrlc" "~3" ":03" "="
     "dira text $G/tometa"
     "dira text $G/links.html"
     "dira text $G/badchunk"
@@ -191,6 +191,7 @@ grade() { # grade <serial log> <kernel> <shot dir>
     has "$R" "[desk] cell window closed: the app ended" "the window closed"
     has "$(run "mem" "$S")" "heap:" "the shell answers"
     for n in page about plain; do [ -s "$3/$n.png" ] || _f "screenshot $n.png missing" "$K"; done
+    if [ "$K" = pc ]; then [ -s "$3/start.png" ] || _f "screenshot start.png missing" "$K"; fi
     return $fail
 }
 
@@ -203,7 +204,17 @@ BIN="target/aarch64-unknown-none/debug/mansa-kernel"
 cargo build -p mansa-kernel 2>&1 | tail -1
 [ -r "$BIN" ] || { echo "DIRA TEST FAILED (harness: $BIN was not built)"; exit 1; }
 mkdir -p "$W/arm"
-qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 256M \
+ARM_PATH=""
+IFS=: read -ra _p <<< "$PATH"
+for _d in "${_p[@]}"; do
+    case "${_d%/}" in
+        */scripts/lib/pc-arch|scripts/lib/pc-arch|*/qemu-shim) ;;
+        *) ARM_PATH="${ARM_PATH:+$ARM_PATH:}$_d" ;;
+    esac
+done
+ARM_NAME=()
+[ -n "${AFRISH_WALK_ID:-}" ] && ARM_NAME=(-name "afrish-walk-$AFRISH_WALK_ID")
+PATH="$ARM_PATH" qemu-system-aarch64 "${ARM_NAME[@]}" -M virt -cpu cortex-a72 -smp 1 -m 256M \
     -global virtio-mmio.force-legacy=false -device ramfb -display none \
     -drive "file=$W/disk.img,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
     -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
@@ -229,7 +240,13 @@ PATH="$PWD/scripts/lib/pc-arch:$PATH" qemu-system-aarch64 -M virt -m 256M -displ
     -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
     -serial "tcp:127.0.0.1:5994,server,nowait" -qmp "tcp:127.0.0.1:5995,server,nowait" &
 QPID=$!
-$PY scripts/lib/cell-keys.py 5994 5995 "$(winpath "$W/pc")" "${STEPS[@]}" > "$W/pc.log" 2>&1
+gui_idx=-1
+for _i in "${!STEPS[@]}"; do
+    if [ "${STEPS[$_i]}" = "desk mode pointer" ]; then gui_idx=$((_i + 1)); break; fi
+done
+[ "$gui_idx" -gt 0 ] || { echo "DIRA TEST FAILED (harness: desk mode pointer missing)"; exit 1; }
+PC_STEPS=("${STEPS[@]:0:$gui_idx}" "&dira file home.html" "@[dira] window" "~2" "!start" ":71" "=" "${STEPS[@]:$gui_idx}")
+$PY scripts/lib/cell-keys.py 5994 5995 "$(winpath "$W/pc")" "${PC_STEPS[@]}" > "$W/pc.log" 2>&1
 kill "$QPID" 2> /dev/null
 wait "$QPID" 2> /dev/null
 show "$W/pc.log" "pc "
@@ -240,7 +257,7 @@ echo "  server: $(grep -c 'dira-server: GET' "$W/server.log") requests"
 mkdir -p build/dira-shots
 for k in arm pc; do
     cp "$W/$k.log" "build/dira-shots/$k.log" 2> /dev/null
-    for n in page about plain; do cp "$W/$k/$n.png" "build/dira-shots/$k-$n.png" 2> /dev/null; done
+    for n in start page about plain; do cp "$W/$k/$n.png" "build/dira-shots/$k-$n.png" 2> /dev/null || true; done
 done
 if [ "$fails" -eq 0 ]; then
     echo "  screenshots: $W/arm/page.png $W/arm/about.png $W/arm/plain.png $W/pc/page.png $W/pc/about.png $W/pc/plain.png"

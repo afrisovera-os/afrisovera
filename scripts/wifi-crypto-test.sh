@@ -42,7 +42,7 @@ selftest() {
     local d bad=0
     python3 -I scripts/wifi-kat-parse.py --selftest || bad=1
     d="$(mktemp -d)"
-    mkdir -p "$d/kernel/src/wlan" "$d/kernel/src/pc" "$d/userland/dira/src" "$d/userland/afri-httpd/src" "$d/userland/afri-mail/src" "$d/userland/afri-mail-proto/src" "$d/userland/other" "$d/tools"
+    mkdir -p "$d/kernel/src/wlan" "$d/kernel/src/pc" "$d/userland/dira/src" "$d/userland/afri-httpd/src" "$d/userland/afri-httpd-proto/src" "$d/userland/afri-mail/src" "$d/userland/afri-mail-proto/src" "$d/userland/afri-pair/src" "$d/userland/afri-pair-proto/src" "$d/userland/afri-ai-cluster/src" "$d/userland/afri-ai-cluster-proto/src" "$d/userland/other" "$d/tools"
     echo 'pub fn f() { wlan_crypto::hmac_sha1(b"", &[]); }' > "$d/kernel/src/wlan/crypto.rs"
     echo 'use ::hmac::Mac;' > "$d/userland/dira/src/tls.rs"
     echo 'use ::hmac::Mac;' > "$d/userland/afri-httpd/src/tls_srv.rs"
@@ -53,9 +53,27 @@ selftest() {
     echo 'use ::hmac::Mac;' > "$d/userland/afri-mail-proto/src/lib.rs"
     if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-mail-proto not flagged"; bad=1; else echo "  ok   confinement: a planted afri-mail-proto hmac use is flagged"; fi
     rm "$d/userland/afri-mail-proto/src/lib.rs"
+    echo 'use ::hmac::Mac;' > "$d/userland/afri-pair/src/main.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-pair not flagged"; bad=1; else echo "  ok   confinement: a planted afri-pair hmac use is flagged"; fi
+    rm "$d/userland/afri-pair/src/main.rs"
+    echo 'use ::hmac::Mac;' > "$d/userland/afri-pair-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-pair-proto not flagged"; bad=1; else echo "  ok   confinement: a planted afri-pair-proto hmac use is flagged"; fi
+    rm "$d/userland/afri-pair-proto/src/lib.rs"
     echo 'use ::hmac::Mac;' > "$d/userland/afri-mail/src/main.rs"
     if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-mail/src/main.rs not flagged"; bad=1; else echo "  ok   confinement: a planted afri-mail non-tls_srv/auth hmac use is flagged"; fi
     rm "$d/userland/afri-mail/src/main.rs"
+    echo 'use ::hmac::Mac;' > "$d/userland/afri-httpd/src/main.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-httpd/src/main.rs not flagged"; bad=1; else echo "  ok   confinement: a planted afri-httpd non-tls_srv hmac use is flagged"; fi
+    rm "$d/userland/afri-httpd/src/main.rs"
+    echo 'use ::hmac::Mac;' > "$d/userland/afri-httpd-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-httpd-proto not flagged"; bad=1; else echo "  ok   confinement: a planted afri-httpd-proto hmac use is flagged"; fi
+    rm "$d/userland/afri-httpd-proto/src/lib.rs"
+    echo 'use ::hmac::Mac;' > "$d/userland/afri-ai-cluster-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-ai-cluster-proto not flagged"; bad=1; else echo "  ok   confinement: a planted afri-ai-cluster-proto hmac use is flagged"; fi
+    rm "$d/userland/afri-ai-cluster-proto/src/lib.rs"
+    echo 'use ::hmac::Mac;' > "$d/userland/afri-ai-cluster/src/main.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in afri-ai-cluster not flagged"; bad=1; else echo "  ok   confinement: a planted afri-ai-cluster hmac use is flagged"; fi
+    rm "$d/userland/afri-ai-cluster/src/main.rs"
     echo 'use ::hmac::Mac;' > "$d/userland/other/sneak.rs"
     if confined "$d" > /dev/null; then echo "  FAIL confinement: hmac used in userland/other/sneak.rs not flagged"; else echo "  ok   confinement: a planted userland hmac use is flagged"; fi
     rm "$d/userland/other/sneak.rs"

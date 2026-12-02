@@ -8,23 +8,26 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::cipher::{
     make_tls13_aad, AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter,
     MessageEncrypter, Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
     Tls13AeadAlgorithm, UnsupportedOperationError,
 };
 use rustls::crypto::{
-    hash, hmac, tls13::HkdfUsingHmac, ActiveKeyExchange, CryptoProvider, GetRandomFailed,
-    KeyProvider, SecureRandom, SharedSecret, SupportedKxGroup, WebPkiSupportedAlgorithms,
+    hash, hmac, tls13::HkdfUsingHmac, verify_tls13_signature, ActiveKeyExchange, CryptoProvider,
+    GetRandomFailed, KeyProvider, SecureRandom, SharedSecret, SupportedKxGroup,
+    WebPkiSupportedAlgorithms,
 };
 use rustls::pki_types::{
-    alg_id, AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer,
+    alg_id, AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer, ServerName,
     SubjectPublicKeyInfoDer, UnixTime,
 };
 use rustls::sign::{Signer, SigningKey};
 use rustls::{
-    CipherSuite, CipherSuiteCommon, ConnectionTrafficSecrets, ContentType, NamedGroup,
-    ProtocolVersion, SignatureAlgorithm, SignatureScheme, SupportedCipherSuite, Tls13CipherSuite,
+    CipherSuite, CipherSuiteCommon, ConnectionTrafficSecrets, ContentType, DigitallySignedStruct,
+    NamedGroup, ProtocolVersion, SignatureAlgorithm, SignatureScheme, SupportedCipherSuite,
+    Tls13CipherSuite,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -648,4 +651,142 @@ pub fn build_server_config(cert_der: &[u8], key_der: &[u8]) -> Result<Arc<rustls
         .map_err(|_| ())?;
     cfg.max_fragment_size = Some(FRAGMENT + 5);
     Ok(Arc::new(cfg))
+}
+
+/// Constant-time byte slice equality.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
+#[derive(Debug)]
+struct PinnedMailVerifier {
+    pinned_sha256: [u8; 32],
+}
+
+impl ServerCertVerifier for PinnedMailVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        use sha2::Digest;
+        if end_entity.is_empty() {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        let digest: [u8; 32] = sha2::Sha256::digest(end_entity.as_ref()).into();
+        if !ct_eq(&digest, &self.pinned_sha256) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &ALGS)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ALGS.supported_schemes()
+    }
+}
+
+/// Build strict TLS 1.3 loopback client config pinning exact leaf SHA-256 of `/etc/afrihost/mail/cert.der`.
+pub fn build_mail_client_config(pinned_sha256: [u8; 32]) -> Result<Arc<rustls::ClientConfig>, ()> {
+    if pinned_sha256 == [0u8; 32] {
+        return Err(());
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_details(Arc::new(provider()), Arc::new(Clock78))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| ())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedMailVerifier { pinned_sha256 }))
+        .with_no_client_auth();
+    cfg.max_fragment_size = Some(FRAGMENT + 5);
+    Ok(Arc::new(cfg))
+}
+
+/// Domain-separated HMAC-SHA256 for Webmail session cookies and CSRF tokens.
+pub fn webmail_hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    use ::hmac::Mac;
+    let mut mac = <::hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("32B");
+    for p in parts {
+        mac.update(p);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// Seal a 128-byte session credential block using `ChaCha20-Poly1305` (`128` B + `16` B tag).
+pub fn webmail_aead_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    pt: &[u8; 128],
+    out: &mut [u8; 144],
+) -> Result<(), ()> {
+    use aead::{AeadInPlace, KeyInit};
+    out[..128].copy_from_slice(pt);
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key).map_err(|_| ())?;
+    let tag = cipher
+        .encrypt_in_place_detached(aead::Nonce::<chacha20poly1305::ChaCha20Poly1305>::from_slice(nonce), aad, &mut out[..128])
+        .map_err(|_| ())?;
+    out[128..144].copy_from_slice(tag.as_slice());
+    Ok(())
+}
+
+/// Unseal a 128-byte session credential block using `ChaCha20-Poly1305`; wipes `pt_out` on error.
+pub fn webmail_aead_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct_tag: &[u8; 144],
+    pt_out: &mut [u8; 128],
+) -> Result<(), ()> {
+    use aead::{AeadInPlace, KeyInit};
+    pt_out.copy_from_slice(&ct_tag[..128]);
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key).map_err(|_| {
+        pt_out.zeroize();
+    })?;
+    let tag = chacha20poly1305::Tag::from_slice(&ct_tag[128..144]);
+    if cipher
+        .decrypt_in_place_detached(
+            aead::Nonce::<chacha20poly1305::ChaCha20Poly1305>::from_slice(nonce),
+            aad,
+            pt_out,
+            tag,
+        )
+        .is_err()
+    {
+        pt_out.zeroize();
+        return Err(());
+    }
+    Ok(())
 }

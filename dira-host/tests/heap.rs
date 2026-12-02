@@ -86,7 +86,7 @@ fn run(seed: u64, arena: usize, steps: usize) {
 #[test]
 fn heap_against_a_model() {
     for seed in 1..=40u64 {
-        run(seed * 0x9E37_79B9_7F4A_7C15, 512 * 1024, 5_000);
+        run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 512 * 1024, 5_000);
     }
     run(7, 4096, 20_000); // a small arena: full often, the out-of-memory path taken
 }

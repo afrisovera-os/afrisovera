@@ -25,7 +25,7 @@ pub const MAX_DNAT_RULES: usize = 16;
 /// Maximum explicit CIDR allowlist rules in `EgressPolicy::AllowlistCidrs`.
 pub const MAX_CIDR_RULES: usize = 16;
 /// Maximum capability-registered local service listener ports tracked for WAN ingress.
-pub const MAX_LOCAL_PORTS: usize = 8;
+pub const MAX_LOCAL_PORTS: usize = 16;
 
 /// Ephemeral NAT source-port range (RFC 6056 / IANA dynamic ports).
 pub const EPHEMERAL_MIN: u16 = 32768;
@@ -1269,6 +1269,13 @@ impl AfriWall {
         (0..4).all(|i| (ip[i] & self.lan_mask[i]) == (self.lan_net[i] & self.lan_mask[i]))
     }
 
+    fn is_lan_directed_broadcast(&self, ip: [u8; 4]) -> bool {
+        if self.lan_mask == [0; 4] || self.lan_mask == [255, 255, 255, 255] || !self.in_lan_subnet(ip) {
+            return false;
+        }
+        (0..4).all(|i| (ip[i] & !self.lan_mask[i]) == (!self.lan_mask[i]))
+    }
+
     fn is_wan_martian(&self, pkt: &ParsedFrame) -> bool {
         let s = pkt.src_ip;
         // Allow DHCP client/server bootstrap 0.0.0.0 -> 255.255.255.255 UDP 67/68 while WAN DHCP is active.
@@ -1437,6 +1444,18 @@ impl AfriWall {
     fn eval_wan_ingress(&mut self, pkt: &ParsedFrame, now_ms: u64, now_s: u32) -> AfriWallVerdict {
         if self.is_wan_martian(pkt) {
             return self.record_drop(DropReason::Bcp38Spoof);
+        }
+
+        // Reject UDP :51821 cluster discovery broadcasts or 0.0.0.0 arriving on WAN.
+        if pkt.proto == PROTO_UDP
+            && pkt.dport == 51821
+            && (pkt.dst_ip == [255, 255, 255, 255]
+                || pkt.dst_ip == [0; 4]
+                || pkt.dst_ip[0] >= 224
+                || self.is_lan_directed_broadcast(pkt.dst_ip)
+                || (matches!(EgressPolicy::ip_class(pkt.dst_ip), Some(1)) && pkt.dst_ip[3] == 255))
+        {
+            return self.record_drop(DropReason::DefaultDenyWan);
         }
 
         // 1. Check reverse conntrack entry (reply to an outbound SNAT or LAN->WAN flow).
@@ -1696,6 +1715,23 @@ impl AfriWall {
         {
             self.stats.packets_pass_local += 1;
             return AfriWallVerdict::PassLocal;
+        }
+        // 0a. UDP :51821 AfriCloud cluster discovery/beacon: strictly Zone::Lan only (drop Guest/IoT/0.0.0.0).
+        if pkt.proto == PROTO_UDP && pkt.dport == 51821 {
+            if !matches!(in_zone, Zone::Lan) || pkt.dst_ip == [0; 4] {
+                return self.record_drop(DropReason::EgressPolicyDenied);
+            }
+            if self.is_local_listener(PROTO_UDP, 51821)
+                && (pkt.dst_ip == [255, 255, 255, 255]
+                    || self.is_lan_directed_broadcast(pkt.dst_ip)
+                    || (zone_gw != [0; 4] && pkt.dst_ip == zone_gw)
+                    || (self.lan_mask == [0; 4]
+                        && matches!(EgressPolicy::ip_class(pkt.dst_ip), Some(1))
+                        && pkt.dst_ip[3] == 255))
+            {
+                self.stats.packets_pass_local += 1;
+                return AfriWallVerdict::PassLocal;
+            }
         }
         // 0b. BCP 38 source-subnet anti-spoofing on Guest (VLAN 20) and IoT (VLAN 30).
         if !Self::is_valid_vlan_host_src(in_zone, pkt.src_ip) {

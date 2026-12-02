@@ -1,0 +1,44 @@
+# userland/afri-sync: unprivileged ring-3 AFR-0014 AfriSync replication daemon (SC-3).
+# Reuses only crates already vendored in vendor/ under ADR 0007 (0 new vendor/ crates, SYS_RANDOM_FILL only).
+[package]
+name = "afri-sync"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+afri-sync-proto = { path = "../afri-sync-proto" }
+mesh-crypto = { path = "../../mesh-crypto" }
+mesh-noise = { path = "../../mesh-noise" }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+sha2 = { version = "=0.10.9", default-features = false }
+zeroize = { version = "=1.9.1", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(aes_force_soft)',
+    'cfg(polyval_force_soft)',
+    'cfg(poly1305_force_soft)',
+    'cfg(chacha20_force_soft)',
+    'cfg(curve25519_dalek_backend, values("serial"))',
+] }
+
+[profile.dev]
+panic = "abort"
+opt-level = "s"
+debug = false
+debug-assertions = true
+overflow-checks = true
+codegen-units = 1
+incremental = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+debug = false
+debug-assertions = true
+overflow-checks = true
+codegen-units = 1
+incremental = false
+
+[workspace]

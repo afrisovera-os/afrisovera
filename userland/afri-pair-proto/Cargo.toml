@@ -1,0 +1,10 @@
+# userland/afri-pair-proto: #![no_std] #![forbid(unsafe_code)] AFR-0013 rotating LAN beacon,
+# Crockford Base32 pairing code normalization, SAS confirmation binding, Noise frame codec,
+# and cluster storage parsers (0 external crates, SC-2 / AFR-0001 7.9).
+[package]
+name = "afri-pair-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]

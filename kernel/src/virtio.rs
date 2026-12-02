@@ -1268,6 +1268,13 @@ pub fn net_arp_probe() -> bool {
                     GW_MAC = mac;
                     GW_KNOWN = true;
                     crate::kprintln!("[virtio-net] -> ARP reply received (TX + RX round-trip OK)");
+                } else {
+                    #[cfg(feature = "pc")]
+                    if !GW_KNOWN && DHCP_GW != [0; 4] && DHCP_SERVER_MAC != [0; 6] {
+                        GW_MAC = DHCP_SERVER_MAC;
+                        GW_KNOWN = true;
+                        arp_cache_put(DHCP_GW, DHCP_SERVER_MAC);
+                    }
                 }
                 return true;
             }
@@ -1276,6 +1283,13 @@ pub fn net_arp_probe() -> bool {
             }
             if wait.over() {
                 crate::kprintln!("[virtio-net] no reply within timeout (no ARP answer in {} s)", ARP_WAIT_MS / 1000);
+                #[cfg(feature = "pc")]
+                if !GW_KNOWN && DHCP_GW != [0; 4] && DHCP_SERVER_MAC != [0; 6] {
+                    GW_MAC = DHCP_SERVER_MAC;
+                    GW_KNOWN = true;
+                    arp_cache_put(DHCP_GW, DHCP_SERVER_MAC);
+                    return true;
+                }
                 return false;
             }
         }
@@ -1963,8 +1977,8 @@ unsafe fn dhcp_exchange(base: u64, stoppable: bool) -> bool {
         );
         #[cfg(feature = "pc")]
         {
-            if DHCP_GW != [0; 4] {
-                GW_KNOWN = false;
+            GW_KNOWN = false;
+            if stoppable && DHCP_GW != [0; 4] {
                 if let Some(mac) = arp_resolve(&DHCP_GW, &DHCP_IP) {
                     GW_MAC = mac;
                     GW_KNOWN = true;
@@ -2817,7 +2831,7 @@ unsafe fn tcp_accept(base: u64, port: u16, iss: u32, wait_ms: u64, mut cur: u16)
         }
         // Nobody has dialed and the window is over. Reported as the wait it was,
         // not as a failure of the listener: no SYN is a statement about the peer.
-        if !syn_seen && ((listen_until != 0 && crate::timer::cycles() >= listen_until) || quiet_over(&mut quiet)) {
+        if !syn_seen && ((listen_until != 0 && crate::timer::cycles() >= listen_until) || (listen_until == 0 && quiet_over(&mut quiet))) {
             crate::kprintln!(
                 "[net] TCP listen: no SYN arrived on port {} within the window, state LISTEN",
                 port
@@ -3996,6 +4010,9 @@ pub fn net_tcp_dial_with(dst_ip: [u8; 4], dst_port: u16, first: &[u8], wait_ms: 
                         let input = fr[s.doff..s.doff + s.dlen].to_vec();
                         our_ack = s.seq.wrapping_add(s.dlen as u32);
                         segs_in += 1;
+                        // F6: acknowledge the bytes BEFORE the handler runs so a slow
+                        // handshake step does not trip the peer's 300 ms RTO.
+                        send_tcp_segment(base, dst_ip, src_port, dst_port, our_seq, our_ack, 0x10, &[]);
                         let mut out = alloc::vec::Vec::new();
                         let more = handler(&input, &mut out);
                         if out.len() > TCP_MAX_PAYLOAD {
@@ -4006,9 +4023,7 @@ pub fn net_tcp_dial_with(dst_ip: [u8; 4], dst_port: u16, first: &[u8], wait_ms: 
                             out.clear();
                             done = true;
                         }
-                        if out.is_empty() {
-                            send_tcp_segment(base, dst_ip, src_port, dst_port, our_seq, our_ack, 0x10, &[]);
-                        } else {
+                        if !out.is_empty() {
                             pending = out;
                             pending_seq = our_seq;
                             if send_tcp_segment(base, dst_ip, src_port, dst_port, our_seq, our_ack, 0x18, &pending) == 0 {
@@ -5964,13 +5979,13 @@ pub fn dns_a_checked(name: &str) -> Result<[u8; 4], DnsErr> {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "pc")]
-pub const SRV_MAX_LISTENERS: usize = 8;
+pub const SRV_MAX_LISTENERS: usize = 12;
 #[cfg(feature = "pc")]
-const SRV_MAX_CONNS: usize = 16;
+const SRV_MAX_CONNS: usize = 20;
 #[cfg(feature = "pc")]
 const SRV_CONN_RX_CAP: usize = 9216;
 #[cfg(feature = "pc")]
-const SRV_MAX_UDP: usize = 2;
+const SRV_MAX_UDP: usize = 4;
 #[cfg(feature = "pc")]
 const SRV_UDP_Q: usize = 4;
 
@@ -6525,10 +6540,10 @@ pub fn srv_close_listener(id: u32) {
 
 #[cfg(feature = "pc")]
 pub fn srv_try_accept(listener_id: u32) -> Result<Option<(u32, [u8; 4], u16)>, i32> {
-    if !net_present() && crate::nic::count() == 0 {
-        return Err(-11); // E_NOROUTE
+    let has_nic = net_present() || crate::nic::count() > 0;
+    if has_nic {
+        srv_pump();
     }
-    srv_pump();
     // SAFETY: single-core trap context.
     unsafe {
         let eng = &mut *addr_of_mut!(SRV_ENG);
@@ -6590,11 +6605,13 @@ fn srv_conn_send_seg(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
         let Some(idx) = eng.conns.iter().position(|c| c.state == SrvTcpState::Established && c.id == id) else {
             return Err(ConnErr::NotOpen);
         };
-        if eng.conns[idx].loopback_s3_id != 0 {
+        if eng.conns[idx].loopback_s3_id != 0 || eng.conns[idx].peer_ip == [127, 0, 0, 1] {
             let s3_id = eng.conns[idx].loopback_s3_id;
-            if eng.conns[idx].peer_rst {
-                eng.conns[idx].clear();
-                srv_sync_active(eng);
+            if s3_id == 0 || eng.conns[idx].peer_rst || eng.conns[idx].peer_fin {
+                if eng.conns[idx].peer_rst {
+                    eng.conns[idx].clear();
+                    srv_sync_active(eng);
+                }
                 return Err(ConnErr::PeerReset);
             }
             let Some(s3_eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
@@ -6694,7 +6711,9 @@ pub fn srv_conn_try_recv(id: u32, out: &mut [u8]) -> Result<Option<usize>, ConnE
     // SAFETY: single-core trap context.
     unsafe {
         let eng = &mut *addr_of_mut!(SRV_ENG);
-        let is_lb = eng.conns.iter().any(|c| c.state == SrvTcpState::Established && c.id == id && c.loopback_s3_id != 0);
+        let is_lb = eng.conns.iter().any(|c| {
+            c.state == SrvTcpState::Established && c.id == id && (c.loopback_s3_id != 0 || c.peer_ip == [127, 0, 0, 1])
+        });
         if !is_lb && !net_present() && crate::nic::count() == 0 {
             return Err(ConnErr::NoRoute);
         }
@@ -6733,16 +6752,18 @@ pub fn srv_close_conn(id: u32, reset: bool) {
         let Some(idx) = eng.conns.iter().position(|c| c.state != SrvTcpState::Free && c.id == id) else {
             return;
         };
-        if eng.conns[idx].loopback_s3_id != 0 {
+        if eng.conns[idx].loopback_s3_id != 0 || eng.conns[idx].peer_ip == [127, 0, 0, 1] {
             let s3_id = eng.conns[idx].loopback_s3_id;
-            if let Some(s3_eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() {
-                if let Some(s3c) = s3_eng.find_mut(s3_id) {
-                    if reset {
-                        s3c.peer_rst = true;
-                    } else {
-                        s3c.peer_fin = true;
+            if s3_id != 0 {
+                if let Some(s3_eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() {
+                    if let Some(s3c) = s3_eng.find_mut(s3_id) {
+                        if reset {
+                            s3c.peer_rst = true;
+                        } else {
+                            s3c.peer_fin = true;
+                        }
+                        s3c.loopback_srv_id = 0;
                     }
-                    s3c.loopback_srv_id = 0;
                 }
             }
             eng.conns[idx].clear();
@@ -6793,6 +6814,83 @@ pub fn srv_udp_bind_with_role(port: u16, inbound_responder: bool) -> Result<u32,
 #[cfg(feature = "pc")]
 pub fn srv_udp_bind_lan(port: u16) -> Result<u32, i32> {
     srv_udp_bind_opts(port, false, true)
+}
+
+#[cfg(feature = "pc")]
+pub fn srv_udp_bind_cluster(port: u16, lan_only: bool) -> Result<u32, i32> {
+    srv_udp_bind_opts(port, true, lan_only)
+}
+
+#[cfg(feature = "pc")]
+fn lan_out_if_for(dst_ip: [u8; 4]) -> Option<(usize, [u8; 4], [u8; 4])> {
+    for i in 0..crate::nic::count() {
+        let Some(sl) = crate::nic::slot(i) else { continue };
+        if sl.zone != crate::nic::NicZone::Lan || sl.ip == [0; 4] || sl.mask == [0; 4] {
+            continue;
+        }
+        if (0..4).all(|k| (dst_ip[k] & sl.mask[k]) == (sl.ip[k] & sl.mask[k])) {
+            return Some((i, sl.ip, sl.mask));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "pc")]
+pub fn is_lan_directed_broadcast(ip: [u8; 4]) -> bool {
+    if ip_class(ip) != Some(1) {
+        return false;
+    }
+    for i in 0..crate::nic::count() {
+        let Some(sl) = crate::nic::slot(i) else { continue };
+        if sl.zone != crate::nic::NicZone::Lan || sl.ip == [0; 4] || sl.mask == [0; 4] || sl.mask == [255; 4] {
+            continue;
+        }
+        if (0..4).all(|k| (ip[k] & sl.mask[k]) == (sl.ip[k] & sl.mask[k]) && (ip[k] & !sl.mask[k]) == !sl.mask[k]) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "pc")]
+pub fn net_local_ip_info() -> ([u8; 4], [u8; 4], [u8; 4], u32) {
+    // SAFETY: single-core trap/kernel context.
+    unsafe {
+        let mut wan_up = net_present() && (DHCP_HAVE || afrilink_enabled());
+        for i in 0..crate::nic::count() {
+            if let Some(sl) = crate::nic::slot(i) {
+                if sl.zone == crate::nic::NicZone::Wan && sl.ip != [0; 4] {
+                    wan_up = true;
+                }
+            }
+        }
+        let mut lan_idx = None;
+        for i in 0..crate::nic::count() {
+            if let Some(sl) = crate::nic::slot(i) {
+                if sl.zone == crate::nic::NicZone::Lan && sl.ip != [0; 4] {
+                    lan_idx = Some((sl.ip, sl.mask));
+                    break;
+                }
+            }
+        }
+        if let Some((ip, mask)) = lan_idx {
+            let flags = 1u32 | if wan_up { 2 } else { 0 };
+            let gw = if DHCP_GW != [0; 4] { DHCP_GW } else { ip };
+            return (ip, mask, gw, flags);
+        }
+        let ip = srv_our_ip();
+        let mask = if DHCP_MASK != [0; 4] {
+            DHCP_MASK
+        } else if let Some(s) = crate::nic::slot(0) {
+            s.mask
+        } else {
+            [255, 255, 255, 0]
+        };
+        let gw = DHCP_GW;
+        let lan_link = u32::from(crate::nic::find_by_zone(crate::nic::NicZone::Lan).is_some() || ip != [0; 4]);
+        let flags = lan_link | if wan_up { 2 } else { 0 };
+        (ip, mask, gw, flags)
+    }
 }
 
 #[cfg(feature = "pc")]
@@ -6951,13 +7049,39 @@ pub fn srv_udp_send_to(id: u32, dst_ip: [u8; 4], dst_port: u16, data: &[u8]) -> 
     }
     // SAFETY: single-core trap context.
     unsafe {
-        let lport = {
+        let (lport, lan_only) = {
             let eng = &*addr_of!(SRV_ENG);
             let Some(u) = eng.udps.iter().find(|u| u.used && u.id == id) else {
                 return Err(-2); // E_BADHANDLE
             };
-            u.port
+            (u.port, u.lan_only)
         };
+        let is_bcast = dst_ip == [255, 255, 255, 255] || is_lan_directed_broadcast(dst_ip);
+        if lport == 51821 && dst_port == 51821 && is_bcast {
+            let mut sent_any = false;
+            for if_idx in 0..crate::nic::count() {
+                let Some(sl) = crate::nic::slot(if_idx) else { continue };
+                if sl.zone != crate::nic::NicZone::Lan {
+                    continue;
+                }
+                if dst_ip != [255, 255, 255, 255] && sl.mask != [0; 4] && sl.ip != [0; 4] {
+                    if !(0..4).all(|k| (dst_ip[k] & sl.mask[k]) == (sl.ip[k] & sl.mask[k])) {
+                        continue;
+                    }
+                }
+                let our_ip = if sl.ip != [0; 4] {
+                    sl.ip
+                } else if DHCP_HAVE && DHCP_IP != [0; 4] {
+                    DHCP_IP
+                } else {
+                    [192, 168, 50, 1]
+                };
+                if srv_send_udp_frame_vlan(if_idx, 0, &our_ip, &[0xFF; 6], &dst_ip, lport, dst_port, data) {
+                    sent_any = true;
+                }
+            }
+            return if sent_any { Ok(data.len()) } else { Err(-11) };
+        }
         let arp_hit = if afrispot_enabled() && dst_ip[0] == 192 && dst_ip[1] == 168 && dst_ip[2] == 60 {
             lan_arp_get_full_vlan(&dst_ip, 20)
         } else if afrispot_enabled() && dst_ip[0] == 192 && dst_ip[1] == 168 && dst_ip[2] == 70 {
@@ -6987,6 +7111,20 @@ pub fn srv_udp_send_to(id: u32, dst_ip: [u8; 4], dst_port: u16, data: &[u8]) -> 
                     Err(-5)
                 };
             }
+        }
+        if let Some((lif, our_ip, _)) = lan_out_if_for(dst_ip) {
+            let Some(lmac) = s3_arp_resolve_on(lif, &dst_ip, &our_ip) else {
+                return Err(if net_abort() { -10 } else { -11 });
+            };
+            lan_arp_put_vlan(dst_ip, lmac, lif as u8, 0);
+            return if srv_send_udp_frame_vlan(lif, 0, &our_ip, &lmac, &dst_ip, lport, dst_port, data) {
+                Ok(data.len())
+            } else {
+                Err(-5)
+            };
+        }
+        if lan_only {
+            return Err(-1); // E_PERM (LanOnly refused non-LAN target)
         }
         let out_if = afrilink_out_if_for(dst_ip);
         let (our_ip, mask, gw) = afrilink_route_cfg(out_if).unwrap_or_else(|| (srv_our_ip(), DHCP_MASK, DHCP_GW));
@@ -8526,7 +8664,7 @@ unsafe fn s3_send_tcp_frame(
     data: &[u8],
 ) {
     tx_settle();
-    let out_if = afrilink_out_if_for(*dst_ip);
+    let out_if = lan_out_if_for(*dst_ip).map_or_else(|| afrilink_out_if_for(*dst_ip), |(i, _, _)| i);
     let smac = if_mac_of(out_if);
     let buf = &mut *addr_of_mut!(TX_PKT_SCRATCH);
     let _win = WindowGuard::set(win);
@@ -8927,7 +9065,7 @@ unsafe fn rx_demux_eval_wall(
         return true;
     }
     let wan_if = fw.wan_if as usize;
-    if in_if == wan_if {
+    if in_if == wan_if || in_zone == crate::nic::NicZone::Lan {
         afriwall_sync_services(fw, eng, our_wan_ip);
     }
     let now_ns = crate::timer::monotonic_ns();
@@ -9042,8 +9180,26 @@ unsafe fn rx_demux_deliver_local(
     // Local UDP sockets (`SRV_ENG`).
     if let Some(u) = crate::netparse::udp(work_fr) {
         if let Some(ip) = crate::netparse::ipv4(work_fr) {
+            let dst_ip = if work_fr.len() >= 34 {
+                [work_fr[30], work_fr[31], work_fr[32], work_fr[33]]
+            } else {
+                [0; 4]
+            };
             if let Some(sock) = eng.udps.iter_mut().find(|s| s.used && s.port == u.dport) {
-                if sock.lan_only && in_zone == crate::nic::NicZone::Wan {
+                if u.dport == 51821 {
+                    if ip.src == [0; 4] || dst_ip == [0; 4] || rx_vlan == 20 || rx_vlan == 30 {
+                        return;
+                    }
+                    if in_zone == crate::nic::NicZone::Wan
+                        && (dst_ip == [255, 255, 255, 255]
+                            || dst_ip[0] >= 224
+                            || dst_ip[3] == 255
+                            || is_lan_directed_broadcast(dst_ip))
+                    {
+                        return;
+                    }
+                }
+                if sock.lan_only && in_zone != crate::nic::NicZone::Lan {
                     return;
                 }
                 RX_COUNT += 1;
@@ -9185,7 +9341,8 @@ unsafe fn s3_arp_resolve_on(out_if: usize, target: &[u8; 4], our_ip: &[u8; 4]) -
     if afrilink_is_pppoe(out_if) {
         return None;
     }
-    if out_if == 0 {
+    let use_lan_arp = out_if != 0 || crate::nic::slot(out_if).is_some_and(|s| s.zone == crate::nic::NicZone::Lan);
+    if !use_lan_arp {
         if let Some(mac) = arp_cache_get(target) {
             return Some(mac);
         }
@@ -9206,7 +9363,7 @@ unsafe fn s3_arp_resolve_on(out_if: usize, target: &[u8; 4], our_ip: &[u8; 4]) -
             if let Some(mac) = afrilink_resolve_mac(out_if, *target) {
                 return Some(mac);
             }
-            if out_if == 0 {
+            if !use_lan_arp {
                 if let Some(mac) = arp_cache_get(target) {
                     return Some(mac);
                 }
@@ -9223,7 +9380,7 @@ unsafe fn s3_arp_resolve_on(out_if: usize, target: &[u8; 4], our_ip: &[u8; 4]) -
             core::hint::spin_loop();
         }
     }
-    if out_if == 0 && (*target == DHCP_GW || *target == DHCP_SRV) && DHCP_SERVER_MAC != [0; 6] {
+    if out_if == 0 && !use_lan_arp && (*target == DHCP_GW || *target == DHCP_SRV) && DHCP_SERVER_MAC != [0; 6] {
         arp_cache_put(*target, DHCP_SERVER_MAC);
         return Some(DHCP_SERVER_MAC);
     }
@@ -9234,6 +9391,33 @@ unsafe fn s3_arp_resolve_on(out_if: usize, target: &[u8; 4], our_ip: &[u8; 4]) -
 unsafe fn s3_resolve_peer(ip: [u8; 4], log_route: bool) -> Result<([u8; 4], [u8; 6]), ConnErr> {
     if !net_present() && crate::nic::count() == 0 {
         return Err(ConnErr::NoRoute);
+    }
+    if let Some((lif, our_ip, _)) = lan_out_if_for(ip) {
+        let mac = if let Some((m, _, _)) = lan_arp_get_full_vlan(&ip, 0) {
+            m
+        } else {
+            let Some(m) = s3_arp_resolve_on(lif, &ip, &our_ip) else {
+                if net_abort() {
+                    return Err(ConnErr::Stopped);
+                }
+                crate::kprintln!(
+                    "[net] conn: no route to {}.{}.{}.{} (LAN peer did not answer ARP)",
+                    ip[0], ip[1], ip[2], ip[3]
+                );
+                return Err(ConnErr::NoRoute);
+            };
+            lan_arp_put_vlan(ip, m, lif as u8, 0);
+            m
+        };
+        if log_route {
+            crate::kprintln!(
+                "[net] from {}.{}.{}.{}, lan peer {}.{}.{}.{} is at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                our_ip[0], our_ip[1], our_ip[2], our_ip[3],
+                ip[0], ip[1], ip[2], ip[3],
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+        }
+        return Ok((our_ip, mac));
     }
     if !DHCP_HAVE && !afrilink_enabled() {
         rx_reclaim();
@@ -9420,7 +9604,13 @@ pub fn s3_dial_start(ip: [u8; 4], port: u16, log_route: bool) -> Result<u32, Con
 pub fn s3_dial_poll(id: u32) -> Option<Result<(), ConnErr>> {
     // SAFETY: single-core kernel context.
     unsafe {
-        rx_demux_pump();
+        let is_lb = (*addr_of!(S3_ENG))
+            .as_ref()
+            .and_then(|e| e.conns.iter().find(|c| c.state != S3TcpState::Free && c.id == id))
+            .is_some_and(|c| c.loopback_srv_id != 0 || c.ip == [127, 0, 0, 1]);
+        if !is_lb {
+            rx_demux_pump();
+        }
         let Some(eng) = (*addr_of_mut!(S3_ENG)).as_deref_mut() else {
             return Some(Err(ConnErr::NotOpen));
         };
@@ -9527,11 +9717,13 @@ fn s3_send_seg(id: u32, data: &[u8]) -> Result<usize, ConnErr> {
         if c.state != S3TcpState::Established {
             return Err(ConnErr::NotOpen);
         }
-        if c.loopback_srv_id != 0 {
+        if c.loopback_srv_id != 0 || c.ip == [127, 0, 0, 1] {
             let srv_id = c.loopback_srv_id;
-            if c.peer_rst {
-                c.release();
-                s3_shrink_if_idle();
+            if srv_id == 0 || c.peer_rst || c.peer_fin {
+                if c.peer_rst {
+                    c.release();
+                    s3_shrink_if_idle();
+                }
                 return Err(ConnErr::PeerReset);
             }
             let srv_eng = &mut *addr_of_mut!(SRV_ENG);
@@ -9603,7 +9795,7 @@ pub fn s3_try_recv(id: u32, out: &mut [u8]) -> Result<Option<usize>, ConnErr> {
         let is_lb = (*addr_of!(S3_ENG))
             .as_ref()
             .and_then(|e| e.conns.iter().find(|c| c.state != S3TcpState::Free && c.id == id))
-            .is_some_and(|c| c.loopback_srv_id != 0);
+            .is_some_and(|c| c.loopback_srv_id != 0 || c.ip == [127, 0, 0, 1]);
         if !is_lb {
             rx_demux_pump();
         }
@@ -9625,7 +9817,7 @@ pub fn s3_try_recv(id: u32, out: &mut [u8]) -> Result<Option<usize>, ConnErr> {
             if c.stash_len == 0 && c.nooo == 0 {
                 c.stash_at = 0;
             }
-            if c.loopback_srv_id == 0 && c.adv_win < 2 * 1460 && CONN_BUF - c.stash_len >= 2 * 1460 && !c.peer_fin {
+            if c.loopback_srv_id == 0 && c.ip != [127, 0, 0, 1] && c.adv_win < 2 * 1460 && CONN_BUF - c.stash_len >= 2 * 1460 && !c.peer_fin {
                 c.adv_win = CONN_BUF.saturating_sub(c.stash_len);
                 s3_send_tcp_frame(&c.our_ip, &c.mac, &c.ip, c.sport, c.dport, c.seq, c.ack, 0x10, c.adv_win, &[]);
             }
@@ -9670,12 +9862,14 @@ pub fn s3_reset(id: u32, why: &str) {
         let Some(c) = eng.find_mut(id) else {
             return;
         };
-        if c.loopback_srv_id != 0 {
+        if c.loopback_srv_id != 0 || c.ip == [127, 0, 0, 1] {
             let srv_id = c.loopback_srv_id;
-            let srv_eng = &mut *addr_of_mut!(SRV_ENG);
-            if let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state != SrvTcpState::Free && sc.id == srv_id) {
-                sc.peer_rst = true;
-                sc.loopback_s3_id = 0;
+            if srv_id != 0 {
+                let srv_eng = &mut *addr_of_mut!(SRV_ENG);
+                if let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state != SrvTcpState::Free && sc.id == srv_id) {
+                    sc.peer_rst = true;
+                    sc.loopback_s3_id = 0;
+                }
             }
             c.release();
             if eng.legacy_id == id {
@@ -9705,12 +9899,14 @@ pub fn s3_close(id: u32) {
         let Some(c) = eng.find_mut(id) else {
             return;
         };
-        if c.loopback_srv_id != 0 {
+        if c.loopback_srv_id != 0 || c.ip == [127, 0, 0, 1] {
             let srv_id = c.loopback_srv_id;
-            let srv_eng = &mut *addr_of_mut!(SRV_ENG);
-            if let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state != SrvTcpState::Free && sc.id == srv_id) {
-                sc.peer_fin = true;
-                sc.loopback_s3_id = 0;
+            if srv_id != 0 {
+                let srv_eng = &mut *addr_of_mut!(SRV_ENG);
+                if let Some(sc) = srv_eng.conns.iter_mut().find(|sc| sc.state != SrvTcpState::Free && sc.id == srv_id) {
+                    sc.peer_fin = true;
+                    sc.loopback_s3_id = 0;
+                }
             }
             c.release();
             if eng.legacy_id == id {
@@ -10213,6 +10409,18 @@ pub fn afrinet_set_zone(args: &str) {
                 }
                 if let Some(l_if) = crate::nic::find_by_zone(crate::nic::NicZone::Lan) {
                     fw.lan_if = l_if as u8;
+                    if let Some(sl) = crate::nic::slot(l_if) {
+                        if sl.ip != [0; 4] && sl.mask != [0; 4] {
+                            fw.lan_gw_ip = sl.ip;
+                            fw.lan_mask = sl.mask;
+                            fw.lan_net = [
+                                sl.ip[0] & sl.mask[0],
+                                sl.ip[1] & sl.mask[1],
+                                sl.ip[2] & sl.mask[2],
+                                sl.ip[3] & sl.mask[3],
+                            ];
+                        }
+                    }
                 }
             }
         }

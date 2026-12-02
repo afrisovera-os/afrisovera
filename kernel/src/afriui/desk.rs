@@ -24,6 +24,9 @@ mod locale; // numbers, plural forms and the clock per language, from Unicode CL
 mod paint; // the theme and every drawing function (afriui.md section 14)
 #[path = "cell_abi.rs"]
 pub mod cell_abi; // the cell window ABI, one copy for nia.rs and the desk (afriui.md section 25)
+#[cfg(target_arch = "x86_64")]
+#[path = "cell_gfx.rs"]
+pub mod cell_gfx; // AFR-0001 7.10 PC-only display-list and strip image store (Wave 16B G0)
 
 // ---------------------------------------------------------------------------------------
 // Damage (afriui.md section 15): a change repaints only what it touches.
@@ -98,6 +101,24 @@ fn win_box(a: usize) -> Rect {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct CloudSnap {
+    open: bool,
+    enabled: bool,
+    ai_worker: bool,
+    peers: u8,
+    paired_peers: u8,
+    gen: u64,
+    host_active: bool,
+    wall_active: bool,
+    link_active: bool,
+    setup_open: bool,
+    setup_state: u8,
+    sync_active: bool,
+    ai_worker_active: bool,
+    ai_jobs: u32,
+}
+
 /// What the desktop shows, as far as the frame is concerned (compared before and after a
 /// batch of input, to find the boxes that changed).
 #[derive(Clone, Copy, PartialEq)]
@@ -121,7 +142,11 @@ struct Snap {
     ghost: Option<Rect>,
     wifi: (u64, bool, bool, bool),
     adviser: (bool, u8, u8, u16),
-    cloud: (bool, bool, bool, u8, u64, bool, bool, bool, bool, u8),
+    cloud: CloudSnap,
+    health: (u8, bool, u8),
+    cloud_ui: (u8, Option<u8>, bool),
+    look: (u8, bool),
+    ui_scale: (u8, u8),
 }
 
 fn snap() -> Snap {
@@ -150,24 +175,39 @@ fn snap() -> Snap {
         ghost: ghost(),
         wifi: (s.wifi_gen, wifi_present(), wifi_ready(), running_app_name().is_some()),
         adviser: (s.adviser_open, s.adviser_btn, s.adviser_shown_ram, s.adviser_shown_ms),
-        cloud: (
-            s.cloud_open,
-            s.cloud_enabled,
-            s.cloud_ai_worker,
-            s.cloud_peers,
-            s.cloud_gen,
-            cloud_host_active(),
-            cloud_wall_active(),
-            cloud_link_active(),
-            s.cloud_setup_open,
-            s.cloud_setup_state,
-        ),
+        cloud: CloudSnap {
+            open: s.cloud_open,
+            enabled: s.cloud_enabled,
+            ai_worker: s.cloud_ai_worker,
+            peers: s.cloud_peers,
+            paired_peers: cloud_paired_peers(),
+            gen: s.cloud_gen,
+            host_active: cloud_host_active(),
+            wall_active: cloud_wall_active(),
+            link_active: cloud_link_active(),
+            setup_open: s.cloud_setup_open,
+            setup_state: s.cloud_setup_state,
+            sync_active: cloud_sync_active(),
+            ai_worker_active: cloud_ai_worker_active(),
+            ai_jobs: cloud_ai_jobs(),
+        },
+        health: if !paint::one()
+            && ((s.wins[App::Settings as usize].open && !s.wins[App::Settings as usize].min)
+                || (s.wins[App::About as usize].open && !s.wins[App::About as usize].min))
+        {
+            scheduler_health()
+        } else {
+            (0, false, 0)
+        },
+        cloud_ui: (s.cloud_tab, s.cloud_notice.map(|m| m as u8), cloud_spot_active()),
+        look: (paint::look::corners() as u8, paint::look::glass_switch()),
+        ui_scale: screen_scale_info(),
     }
 }
 
 /// The boxes that changed between two snapshots; false when the change has no box (redraw all).
 fn diff(a: &Snap, b: &Snap) -> bool {
-    if a.touch != b.touch || a.wall != b.wall || a.size != b.size || a.lang != b.lang {
+    if a.touch != b.touch || a.wall != b.wall || a.size != b.size || a.lang != b.lang || a.look != b.look || a.ui_scale != b.ui_scale {
         return false;
     }
     let spine = dock_box();
@@ -213,7 +253,7 @@ fn diff(a: &Snap, b: &Snap) -> bool {
     if a.files_sel != b.files_sel && b.wins[App::Files as usize].0 {
         damage(b.wins[App::Files as usize].1);
     }
-    if (a.wifi != b.wifi || a.cloud != b.cloud) && b.wins[App::Settings as usize].0 {
+    if (a.wifi != b.wifi || a.cloud != b.cloud || a.cloud_ui != b.cloud_ui) && b.wins[App::Settings as usize].0 {
         damage(b.wins[App::Settings as usize].1);
     }
     if a.clock24 != b.clock24 {
@@ -227,6 +267,14 @@ fn diff(a: &Snap, b: &Snap) -> bool {
     }
     if a.adviser != b.adviser {
         damage(paint::panel_box(adviser_rect_geom()));
+    }
+    if a.health != b.health {
+        if b.wins[App::Settings as usize].0 {
+            damage(b.wins[App::Settings as usize].1);
+        }
+        if b.wins[App::About as usize].0 {
+            damage(b.wins[App::About as usize].1);
+        }
     }
     true
 }
@@ -405,6 +453,11 @@ pub fn launch_take() -> Option<&'static str> {
         0 => None,
         DIRA_LAUNCH => Some("dira file home.html"),
         DIRA_LIVE_LAUNCH => Some("dira file home.html"),
+        200 => Some("africloud status"),
+        201 => Some("afrisync status"),
+        202 => Some("dira http://127.0.0.1/webmail"),
+        203 => Some("afriai status"),
+        204 => Some("afrimail status"),
         WASM_LAUNCH => {
             // SAFETY: mainline only; written before `WASM_LAUNCH` is stored.
             let (buf, len) = unsafe { &*core::ptr::addr_of!(WASM_CMD) };
@@ -656,6 +709,8 @@ struct State {
     cloud_gen: u64,
     cloud_setup_open: bool,
     cloud_setup_state: u8, // 0=idle, 1=preview, 2=applied, 3=rolled_back, 4=refused
+    cloud_tab: u8, // 0=Overview, 1=Pair&Sync, 2=Web&Mail, 3=Net&AI
+    cloud_notice: Option<lang::Msg>,
 }
 
 static mut S: State = State {
@@ -736,6 +791,8 @@ static mut S: State = State {
     cloud_gen: 0,
     cloud_setup_open: false,
     cloud_setup_state: 0,
+    cloud_tab: 0,
+    cloud_notice: None,
 };
 
 static LAST_FRAME_US: AtomicU32 = AtomicU32::new(0);
@@ -849,9 +906,135 @@ pub(super) fn cloud_link_active() -> bool {
     }
 }
 
+pub(super) fn cloud_sync_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::proc::afrisync_active()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn cloud_spot_active() -> bool {
+    #[cfg(feature = "pc")]
+    {
+        crate::virtio::afrispot_enabled()
+    }
+    #[cfg(not(feature = "pc"))]
+    {
+        false
+    }
+}
+
+pub(super) fn cloud_ai_worker_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::proc::afriai_worker_active()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(super) fn cloud_ai_jobs() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::proc::afriai_completed_jobs()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+pub(super) fn cloud_paired_peers() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::vfs::africloud_peer_count().min(255) as u8
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+#[cfg(feature = "pc")]
+pub(super) fn screen_set_ui(arg: &str) -> bool {
+    crate::screen::set_ui(arg)
+}
+
+#[cfg(not(feature = "pc"))]
+pub(super) fn screen_set_ui(_arg: &str) -> bool {
+    false
+}
+
+#[cfg(feature = "pc")]
+pub(super) fn screen_ui_choice() -> u8 {
+    crate::screen::ui_choice()
+}
+
+#[cfg(not(feature = "pc"))]
+pub(super) fn screen_ui_choice() -> u8 {
+    1
+}
+
+#[cfg(feature = "pc")]
+fn screen_scale_info() -> (u8, u8) {
+    (crate::canvas::q() as u8, crate::canvas::scale() as u8)
+}
+
+#[cfg(not(feature = "pc"))]
+fn screen_scale_info() -> (u8, u8) {
+    (4, 1)
+}
+
+pub(super) fn scale_pill_rects(bw: i32) -> [Rect; 5] {
+    let widths = [64, 24, 38, 34, 24];
+    let gap = 3;
+    let total: i32 = widths.iter().sum::<i32>() + gap * 4;
+    let mut px = bw - 12 - total;
+    let mut out = [(0, 0, 0, 0); 5];
+    for (i, &pw) in widths.iter().enumerate() {
+        out[i] = (px, 27, pw, 16);
+        px += pw + gap;
+    }
+    out
+}
+
+pub(super) fn look_pill_rects(bw: i32) -> [Rect; 3] {
+    let pw = 68;
+    let gap = 4;
+    let total = pw * 3 + gap * 2;
+    let x0 = bw - 12 - total;
+    [
+        (x0, 99, pw, 16),
+        (x0 + pw + gap, 99, pw, 16),
+        (x0 + (pw + gap) * 2, 99, pw, 16),
+    ]
+}
+
+fn log_look() {
+    use paint::look::{self, Corners};
+    let c = match look::corners() {
+        Corners::Hard => "hard",
+        Corners::Cut => "cut (smooth)",
+        Corners::Round => "round",
+    };
+    crate::kprintln!(
+        "[desk] look: corners {}, shadows {}, see-through {}, run cache {}",
+        c,
+        if look::soft() { "soft" } else { "hard" },
+        if look::glass_switch() { "on" } else { "off" },
+        if paint::RUN_ON.load(Ordering::Relaxed) { "on" } else { "off" }
+    );
+}
+
 pub(super) fn cloud_trigger_rect(bw: i32, has_app: bool) -> Rect {
     let cx = if has_app { bw - 182 } else { bw - 106 };
-    (cx, 216, 92, 18)
+    (cx, 212, 92, 18)
 }
 
 #[allow(dead_code)]
@@ -864,8 +1047,37 @@ pub fn cloud_ai_worker() -> bool {
     st().cloud_ai_worker
 }
 
+fn cloud_queue_launch(s: &mut State, code: usize) {
+    if circle_busy() {
+        s.cloud_notice = Some(lang::Msg::CloudBusy);
+    } else {
+        LAUNCH.store(code, Ordering::Relaxed);
+        s.cloud_notice = Some(lang::Msg::CloudQueued);
+    }
+}
+
+pub(super) fn cloud_tab_rects(bw: i32) -> [Rect; 4] {
+    let total = (bw - 28).max(200);
+    let gap = 4;
+    let avail = total - gap * 3;
+    let base = [98i32, 66, 54, 100];
+    let sum: i32 = base.iter().sum();
+    let mut px = 14;
+    let mut out = [(0, 0, 0, 0); 4];
+    for i in 0..4 {
+        let w = (base[i] * avail / sum).max(32);
+        let tw = if i == 3 { 14 + total - px } else { w };
+        out[i] = (px, 32, tw.max(32), 18);
+        px += tw + gap;
+    }
+    out
+}
+
 fn cloud_sync_peers(s: &mut State) {
-    s.cloud_peers = if s.cloud_enabled && (crate::virtio::net_present() || cloud_host_active()) {
+    let persisted = cloud_paired_peers();
+    s.cloud_peers = if persisted > 0 {
+        persisted
+    } else if s.cloud_enabled && (crate::virtio::net_present() || cloud_host_active()) {
         1
     } else {
         0
@@ -1369,6 +1581,15 @@ pub fn term_page(up: bool) {
 /// Wheel or touchpad notches with the desk showing (negative: rolled away, back through the text), three lines a
 /// notch, for the Terminal when the pointer is over it. Safe from an interrupt.
 pub fn term_wheel(notches: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if cell_gfx::active() && cell_live() {
+        let s = st();
+        let over = (0..s.nz).rev().map(|k| s.z[k]).find(|&a| inside(s.px, s.py, win_rect(a)));
+        if over == Some(App::Cell as usize) || (over.is_none() && focused() == Some(App::Cell as usize)) {
+            cq_post(abi::EV_SCROLL, abi::scroll_payload(notches.clamp(-64, 64) as i16));
+            return;
+        }
+    }
     TWHEEL.fetch_add(-notches.clamp(-64, 64) * 3, Ordering::Relaxed);
     TERM_DIRTY.store(true, Ordering::Relaxed);
 }
@@ -1951,6 +2172,12 @@ fn open(a: usize) {
         }
         if a == App::Cell as usize {
             cell_clear();
+            #[cfg(target_arch = "x86_64")]
+            {
+                cell_gfx::clear();
+                // SAFETY: mainline only.
+                unsafe { CELL_PTR_DOWN = None };
+            }
         }
     }
     s.wins[a].min = false;
@@ -1967,6 +2194,12 @@ fn close(a: usize) {
     z_remove(a);
     if a == App::Cell as usize {
         CELL_PARKED.store(false, Ordering::Relaxed);
+        #[cfg(target_arch = "x86_64")]
+        {
+            cell_gfx::clear();
+            // SAFETY: mainline only.
+            unsafe { CELL_PTR_DOWN = None };
+        }
     }
 }
 
@@ -2516,13 +2749,25 @@ static mut CELL_TICK_AT: u64 = 0;
 /// When "Close anyway" was chosen (ms), for the line that says how soon the app stopped.
 static mut CELL_FORCED_AT: u64 = 0;
 
+#[cfg(target_arch = "x86_64")]
+static mut CELL_PTR_DOWN: Option<(u16, u16)> = None;
+
 fn ms_now() -> u64 {
     (crate::timer::cycles() as u128 * 1000 / crate::timer::hz().max(1) as u128) as u64
 }
 
 fn cq_post(kind: u32, payload: u32) {
+    let h = CQ_HEAD.load(Ordering::Acquire);
     let t = CQ_TAIL.load(Ordering::Relaxed);
-    if t.wrapping_sub(CQ_HEAD.load(Ordering::Acquire)) >= abi::QUEUE {
+    if kind == abi::EV_POINTER && ((payload >> 24) & 7) == 0 && t != h {
+        let prev = t.wrapping_sub(1);
+        let pv = CQ[prev % abi::QUEUE].load(Ordering::Relaxed);
+        if (pv >> 28) == abi::EV_POINTER && ((pv >> 24) & 7) == 0 {
+            CQ[prev % abi::QUEUE].store(abi::event(kind, payload) as u32, Ordering::Release);
+            return;
+        }
+    }
+    if t.wrapping_sub(h) >= abi::QUEUE {
         CQ_DROPS.fetch_add(1, Ordering::Relaxed); // the newest is dropped, never the oldest overwritten
         return;
     }
@@ -2673,6 +2918,8 @@ fn cell_force_now(from: &str) -> bool {
     let c = App::Cell as usize;
     damage(win_box(c));
     close(c);
+    #[cfg(target_arch = "x86_64")]
+    cell_gfx::clear();
     // SAFETY: mainline only.
     unsafe { CELL_FORCED_AT = ms_now() };
     CELL_FORCED.store(true, Ordering::Relaxed);
@@ -2839,6 +3086,8 @@ pub fn app_cell_open(name: &[u8], signed: bool, min_cols: i32, min_rows: i32) ->
     }
     open(c);
     cell_clear();
+    #[cfg(target_arch = "x86_64")]
+    cell_gfx::clear();
     let th = title_h();
     let w = &mut st().wins[c];
     w.w = w.w.max(mc.min(CELL_COLS) as i32 * CELL_W + 18).min((W() - SPINE_P - 8).max(40));
@@ -3011,6 +3260,48 @@ pub fn app_cell_size(win: i32) -> i32 {
     }
     let (cols, rows) = cell_grid();
     abi::grid(cols, rows) as i32
+}
+
+/// Clear all PC graphical cell buffers (display list + uploaded images) on close or exit.
+#[cfg(target_arch = "x86_64")]
+pub fn app_cell_gfx_clear() {
+    cell_gfx::clear();
+}
+
+/// AFR-0001 7.10 `SYS_CELL_DRAW` (98): empty `data` queries logical content `(w | h << 16)`;
+/// non-empty validates and swaps the active display list and marks window damage.
+#[cfg(target_arch = "x86_64")]
+pub fn app_cell_draw(win: i32, data: &[u8]) -> i64 {
+    if let Err(e) = check_win(win) {
+        return e as i64;
+    }
+    let a = App::Cell as usize;
+    if data.is_empty() {
+        let (_, _, w, h) = win_rect(a);
+        let bw = (w - 2).max(0).min(2047) as u64;
+        let bh = (h - title_h() - 2).max(0).min(2047) as u64;
+        return (bw | (bh << 16)) as i64;
+    }
+    let r = cell_gfx::submit_stream(data);
+    if r == 0 {
+        damage(win_box(a));
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    r as i64
+}
+
+/// AFR-0001 7.10 `SYS_CELL_IMAGE` (99): strip upload (<= 64 KiB) or free (`data.is_empty()`).
+#[cfg(target_arch = "x86_64")]
+pub fn app_cell_image(win: i32, id: u16, row_start: u16, w: u16, h: u16, data: &[u8]) -> i32 {
+    if let Err(e) = check_win(win) {
+        return e;
+    }
+    let r = cell_gfx::upload_strip(id, row_start, w, h, data);
+    if r == 0 {
+        damage(win_box(App::Cell as usize));
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    r
 }
 
 #[inline(never)]
@@ -3608,9 +3899,40 @@ fn pointer_move(px: i32, py: i32) {
         s.lang_hover = lh;
         DIRTY.store(true, Ordering::Relaxed);
     }
+    #[cfg(target_arch = "x86_64")]
+    if cell_gfx::active() && cell_live() && s.drag.is_none() && s.resize.is_none() {
+        let a = App::Cell as usize;
+        let r = win_rect(a);
+        let th = title_h();
+        let body = (r.0 + 1, r.1 + th + 1, (r.2 - 2).max(0), (r.3 - th - 2).max(0));
+        // SAFETY: mainline only.
+        let down_held = unsafe { CELL_PTR_DOWN.is_some() };
+        let over = (0..s.nz).rev().map(|k| s.z[k]).find(|&w| inside(px, py, win_rect(w)));
+        if (down_held && body.2 > 0 && body.3 > 0) || (over == Some(a) && focused() == Some(a) && inside(px, py, body)) {
+            let cx = (px - body.0).clamp(0, (body.2 - 1).max(0).min(2047)) as u16;
+            let cy = (py - body.1).clamp(0, (body.3 - 1).max(0).min(2047)) as u16;
+            let btn = if down_held { 1 } else { 0 };
+            cq_post(abi::EV_POINTER, abi::pointer_payload(cx, cy, btn, 0));
+        }
+    }
 }
 
 fn up() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: mainline only.
+    if let Some((lx, ly)) = unsafe { CELL_PTR_DOWN.take() } {
+        if cell_gfx::active() && cell_live() {
+            let s_up = st();
+            let r = win_rect(App::Cell as usize);
+            let th = title_h();
+            let bw = (r.2 - 3).max(0).min(2047);
+            let bh = (r.3 - th - 3).max(0).min(2047);
+            let cx = (s_up.px - r.0 - 1).clamp(0, bw) as u16;
+            let cy = (s_up.py - r.1 - th - 1).clamp(0, bh) as u16;
+            let _ = (lx, ly);
+            cq_post(abi::EV_POINTER, abi::pointer_payload(cx, cy, 1, 2));
+        }
+    }
     let s = st();
     if let Some((a, w0, h0)) = s.resize.take().map(|r| (r.0, r.4, r.5)) {
         let (w, h) = s.resize_to;
@@ -3952,23 +4274,90 @@ fn body_click(a: usize, bx: i32, by: i32) {
                     }
                 } else if in_rect((bw - 86, 8, 72, 18)) {
                     s.cloud_open = false;
-                } else if in_rect((bw - 50, 36, 36, 20)) {
-                    s.cloud_enabled = !s.cloud_enabled;
-                    cloud_sync_peers(s);
-                    crate::kprintln!("[desk] cloud: mode {}", if s.cloud_enabled { "on" } else { "off" });
-                } else if in_rect((bw - 50, 184, 36, 20)) {
-                    s.cloud_ai_worker = !s.cloud_ai_worker;
-                    crate::kprintln!("[desk] cloud: ai worker {}", if s.cloud_ai_worker { "on" } else { "off" });
-                } else if in_rect((14, 214, (bw - 28).max(96), 22)) {
-                    cloud_setup_open(s);
-                    crate::kprintln!("[desk] cloud: setup open state={}", s.cloud_setup_state);
+                } else {
+                    let tabs = cloud_tab_rects(bw);
+                    let mut hit_tab = false;
+                    for (ti, &tr) in tabs.iter().enumerate() {
+                        if in_rect(tr) {
+                            s.cloud_tab = ti as u8;
+                            s.cloud_notice = None;
+                            hit_tab = true;
+                            break;
+                        }
+                    }
+                    if !hit_tab {
+                        let full_btn = (14, 152, (bw - 28).max(96), 22);
+                        let full_btn2 = (14, 182, (bw - 28).max(96), 22);
+                        match s.cloud_tab {
+                            0 => {
+                                if in_rect((bw - 50, 62, 36, 20)) {
+                                    s.cloud_enabled = !s.cloud_enabled;
+                                    cloud_sync_peers(s);
+                                    crate::kprintln!("[desk] cloud: mode {}", if s.cloud_enabled { "on" } else { "off" });
+                                } else if in_rect((14, 214, (bw - 28).max(96), 22)) {
+                                    cloud_setup_open(s);
+                                    crate::kprintln!("[desk] cloud: setup open state={}", s.cloud_setup_state);
+                                }
+                            }
+                            1 => {
+                                if in_rect(full_btn) {
+                                    cloud_queue_launch(s, 200);
+                                } else if in_rect(full_btn2) {
+                                    cloud_queue_launch(s, 201);
+                                }
+                            }
+                            2 => {
+                                let wbtn1 = (14, 128, (bw - 28).max(96), 20);
+                                let wbtn2 = (14, 154, (bw - 28).max(96), 20);
+                                let wbtn3 = (14, 180, (bw - 28).max(96), 20);
+                                if in_rect(wbtn1) {
+                                    cloud_setup_open(s);
+                                    crate::kprintln!("[desk] cloud: setup open state={}", s.cloud_setup_state);
+                                } else if in_rect(wbtn2) {
+                                    cloud_queue_launch(s, 202);
+                                } else if in_rect(wbtn3) {
+                                    cloud_queue_launch(s, 204);
+                                }
+                            }
+                            _ => {
+                                if in_rect((bw - 50, 154, 36, 20)) {
+                                    s.cloud_ai_worker = !s.cloud_ai_worker;
+                                    crate::kprintln!("[desk] cloud: ai worker {}", if s.cloud_ai_worker { "on" } else { "off" });
+                                } else if in_rect(full_btn2) {
+                                    cloud_queue_launch(s, 203);
+                                }
+                            }
+                        }
+                    }
                 }
                 touch_cloud(s);
                 damage(win_box(a));
                 DIRTY.store(true, Ordering::Relaxed);
                 return;
             }
-            if by >= 214 && by < 236 && bx >= bw - 84 && bx < bw - 12 && running_app_name().is_some() {
+            for (si, &sr) in scale_pill_rects(bw).iter().enumerate() {
+                if inside(bx, by, sr) {
+                    let choices = ["auto", "1", "1.25", "1.5", "2"];
+                    let _ = screen_set_ui(choices[si]);
+                    return;
+                }
+            }
+            for (li, &lr) in look_pill_rects(bw).iter().enumerate() {
+                if inside(bx, by, lr) {
+                    use paint::look::{self, Corners};
+                    match li {
+                        0 => look::set_corners(Corners::Cut),
+                        1 => look::set_corners(Corners::Round),
+                        _ => look::set_glass(!look::glass_switch()),
+                    }
+                    log_look();
+                    damage(win_box(a));
+                    FULL.store(true, Ordering::Relaxed);
+                    DIRTY.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            if by >= 210 && by < 232 && bx >= bw - 84 && bx < bw - 12 && running_app_name().is_some() {
                 if end_running_app() {
                     notify("Ended running app");
                     touch_wifi(s);
@@ -3986,7 +4375,7 @@ fn body_click(a: usize, bx: i32, by: i32) {
                 DIRTY.store(true, Ordering::Relaxed);
                 return;
             }
-            if by >= 176 && by < 200 && wifi_present() {
+            if by >= 174 && by < 196 && wifi_present() {
                 if bx >= bw - 144 && bx < bw - 82 {
                     s.wifi_open = true;
                     s.wifi_page = 0;
@@ -4013,7 +4402,8 @@ fn body_click(a: usize, bx: i32, by: i32) {
                 }
             }
             for (k, &r) in settings_rows().iter().enumerate() {
-                if by >= r && by < r + 20 {
+                let rh = if k == 1 { 18 } else { 20 };
+                if by >= r && by < r + rh {
                     match k {
                         0 => set_touch(bx >= settings_seg_x(a) + 64),
                         1 => s.wallpaper = !s.wallpaper,
@@ -4049,6 +4439,18 @@ fn body_click(a: usize, bx: i32, by: i32) {
             }
         }
         App::Cell => {
+            #[cfg(target_arch = "x86_64")]
+            if cell_gfx::active() && cell_live() {
+                let r = win_rect(a);
+                let bw = (r.2 - 3).max(0).min(2047);
+                let bh = (r.3 - title_h() - 3).max(0).min(2047);
+                let cx = (bx - 1).clamp(0, bw) as u16;
+                let cy = (by - 1).clamp(0, bh) as u16;
+                // SAFETY: mainline only.
+                unsafe { CELL_PTR_DOWN = Some((cx, cy)) };
+                cq_post(abi::EV_POINTER, abi::pointer_payload(cx, cy, 1, 1));
+                return;
+            }
             if cell_live() && cell_owner().is_some_and(|(n, _)| n.starts_with(b"Dira")) {
                 let (_, wy, _, _) = win_rect(a);
                 let (_, top0, _, _) = cell_box(0, 0);
@@ -4564,7 +4966,7 @@ fn files_split(a: usize) -> i32 {
 /// The language row is drawn first (top of Display) and speed mode sits at the foot of System so older rows keep
 /// their exact y coordinates.
 pub(super) fn settings_rows() -> [i32; 6] {
-    [62, 112, 134, 156, 40, 255]
+    [68, 117, 136, 156, 46, 255]
 }
 fn settings_seg_x(a: usize) -> i32 {
     let (_, _, w, _) = win_rect(a);
@@ -4575,13 +4977,29 @@ fn pct(used: usize, total: usize) -> u8 {
     if total == 0 { 0 } else { ((used.min(total) * 100) / total) as u8 }
 }
 
-fn live_ram_pct() -> u8 {
+pub(super) fn live_ram_pct() -> u8 {
     #[cfg(target_arch = "x86_64")]
     let vmo = crate::proc::vmo_reserved_pages();
     #[cfg(not(target_arch = "x86_64"))]
     let vmo = crate::process::vmo_reserved_pages();
     pct(crate::frame::used_frames().saturating_add(vmo), crate::frame::total_frames())
         .max(pct(crate::heap::used(), crate::heap::arena()))
+}
+
+/// Deterministic `(ram_pct, peak_mode, zero_lag_health_pct)` snapshot for HiDPI System Monitor gauges.
+pub(super) fn scheduler_health() -> (u8, bool, u8) {
+    let s = st();
+    let ram = live_ram_pct().max(s.adviser_sim_ram);
+    let peak = s.perf_mode == PERF_PEAK;
+    let zl = if s.adviser_slow_latched || SLOW_FRAME_STREAK.load(Ordering::Relaxed) >= 3 {
+        let ms = if s.adviser_sim_ms > 16 { s.adviser_sim_ms as u32 } else { 24 };
+        ((16 * 100) / ms).clamp(25, 85) as u8
+    } else if s.adviser_parked {
+        88
+    } else {
+        100
+    };
+    (ram, peak, zl)
 }
 
 #[inline(always)]
@@ -5671,18 +6089,7 @@ pub fn command(rest: &str) {
                     return;
                 }
             }
-            let c = match look::corners() {
-                Corners::Hard => "hard",
-                Corners::Cut => "cut (smooth)",
-                Corners::Round => "round",
-            };
-            crate::kprintln!(
-                "[desk] look: corners {}, shadows {}, see-through {}, run cache {}",
-                c,
-                if look::soft() { "soft" } else { "hard" },
-                if look::glass_switch() { "on" } else { "off" },
-                if paint::RUN_ON.load(Ordering::Relaxed) { "on" } else { "off" }
-            );
+            log_look();
             if arg.is_empty() {
                 return;
             }
@@ -5820,8 +6227,8 @@ pub fn command(rest: &str) {
                         if s.cloud_open { "open" } else { "closed" },
                         bx + tr.0, by + tr.1, tr.2, tr.3,
                         bx + bw - 86, by + 8, 72, 18,
-                        bx + bw - 50, by + 38, 36, 16,
-                        bx + bw - 50, by + 186, 36, 16,
+                        bx + bw - 50, by + 63, 36, 16,
+                        bx + bw - 50, by + 154, 36, 16,
                         lang_chip_box().0, lang_chip_box().1, lw, lh
                     );
                 }
@@ -5836,6 +6243,13 @@ pub fn command(rest: &str) {
                         if cloud_host_active() { "on" } else { "off" },
                         if cloud_wall_active() { "on" } else { "off" },
                         if cloud_link_active() { "on" } else { "off" }
+                    );
+                    crate::kprintln!(
+                        "[desk] cloud cluster: sync {}; ai_active {}; ai_jobs {}; paired_peers {}",
+                        if cloud_sync_active() { "on" } else { "off" },
+                        if cloud_ai_worker_active() { "on" } else { "off" },
+                        cloud_ai_jobs(),
+                        cloud_paired_peers()
                     );
                 }
                 _ => crate::kprintln!("desk: cloud [open|close|on|off|ai on|ai off|probe|status]"),

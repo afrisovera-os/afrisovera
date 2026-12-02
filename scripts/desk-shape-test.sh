@@ -241,7 +241,17 @@ BIN="target/aarch64-unknown-none/$PROF/mansa-kernel"
 CF=(); [ "$PROF" = release ] && CF=(--release)
 cargo build "${CF[@]}" -p mansa-kernel 2>&1 | tail -1
 [ -r "$BIN" ] || { echo "DESK SHAPE TEST FAILED (harness: $BIN was not built)"; exit 1; }
-qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 256M \
+ARM_PATH=""
+IFS=: read -ra _p <<< "$PATH"
+for _d in "${_p[@]}"; do
+    case "${_d%/}" in
+        */scripts/lib/pc-arch|scripts/lib/pc-arch|*/qemu-shim) ;;
+        *) ARM_PATH="${ARM_PATH:+$ARM_PATH:}$_d" ;;
+    esac
+done
+ARM_NAME=()
+[ -n "${AFRISH_WALK_ID:-}" ] && ARM_NAME=(-name "afrish-walk-$AFRISH_WALK_ID")
+PATH="$ARM_PATH" qemu-system-aarch64 "${ARM_NAME[@]}" -M virt -cpu cortex-a72 -smp 1 -m 256M \
     -global virtio-mmio.force-legacy=false -device ramfb -display none \
     -serial tcp:127.0.0.1:5996,server,nowait \
     -qmp tcp:127.0.0.1:5997,server,nowait -kernel "$BIN" &
@@ -260,7 +270,7 @@ command -v qemu-system-x86_64 > /dev/null || for d in "/c/Program Files/qemu" /u
 done
 command -v qemu-system-x86_64 > /dev/null || { echo "DESK SHAPE TEST FAILED (harness: qemu-system-x86_64 not on PATH)"; exit 1; }
 cargo build "${CF[@]}" -p mansa-kernel --bin mansa-pc --features pc --target x86_64-unknown-uefi 2>&1 | tail -1
-export PC_EFI="${PC_EFI:-$PWD/target/x86_64-unknown-uefi/$PROF/mansa-pc.efi}"
+export PC_EFI="$PWD/target/x86_64-unknown-uefi/$PROF/mansa-pc.efi"
 [ -r "$PC_EFI" ] || { echo "DESK SHAPE TEST FAILED (harness: $PC_EFI was not built)"; exit 1; }
 export AFRISH_BOOT_QUIET="${AFRISH_BOOT_QUIET:-40}"
 chmod +x scripts/lib/pc-arch/qemu-system-aarch64 2> /dev/null || true
@@ -287,3 +297,4 @@ if [ "$fails" -eq 0 ]; then
 fi
 echo "  logs kept in $W"
 echo "DESK SHAPE TEST FAILED"
+exit 1

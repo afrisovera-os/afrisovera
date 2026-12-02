@@ -46,7 +46,7 @@ case " $* " in
 esac
 case " $* " in *" --results "*) ;; *) args+=(--results .rat-pc-results.tsv) ;; esac
 case " $* " in *" --logdir "*) ;; *) args+=(--logdir .rat-pc-logs) ;; esac
-scripts/run-all-tests.sh "${args[@]}"
+bash scripts/run-all-tests.sh "${args[@]}"
 rc=$?
 # A full PC walk leaves the ARM-hardware suites out on purpose, and the roll-up (rightly)
 # counts them "not run" and exits 1. When every suite that WAS run passed and the only

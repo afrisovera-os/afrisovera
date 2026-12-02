@@ -137,7 +137,17 @@ impl Resp {
     /// Read more of the answer. Body bytes of a page worth showing go to `body`, with the answer's headers read
     /// (its kind and charset) so the reader can start on the first bytes. Returns false when Dira wants no
     /// more (done, an error, a redirect, a body that is not a page, or the size cap).
+    /// Read more of a web page or plain text response (refusing `Kind::Other`).
     pub fn feed(&mut self, input: &[u8], body: &mut dyn FnMut(&Resp, &[u8])) -> bool {
+        self.feed_inner(input, false, body)
+    }
+
+    /// Read more of a subresource response (`text/css`, `image/png`, `image/jpeg`, etc.).
+    pub fn feed_raw(&mut self, input: &[u8], body: &mut dyn FnMut(&Resp, &[u8])) -> bool {
+        self.feed_inner(input, true, body)
+    }
+
+    fn feed_inner(&mut self, input: &[u8], allow_other: bool, body: &mut dyn FnMut(&Resp, &[u8])) -> bool {
         let mut i = 0;
         while i < input.len() && self.error.is_none() && self.state != State::Done {
             if self.raw_bytes >= RAW_MAX {
@@ -192,7 +202,12 @@ impl Resp {
                             continue;
                         }
                         self.finish_headers();
-                        if !self.wanted() {
+                        let ok = if allow_other {
+                            self.error.is_none() && !self.redirect() && self.state != State::Done
+                        } else {
+                            self.wanted()
+                        };
+                        if !ok {
                             return false;
                         }
                         continue;
@@ -416,6 +431,11 @@ fn trim_quotes(s: &[u8]) -> &[u8] {
 
 /// `GET <path> HTTP/1.1` with the few headers Dira sends. None when it does not fit in `out`.
 pub fn request(u: &Url, out: &mut [u8]) -> Option<usize> {
+    request_accept(u, b"text/html, text/plain;q=0.9", out)
+}
+
+/// `GET <path> HTTP/1.1` with a custom `Accept` header for stylesheets or images.
+pub fn request_accept(u: &Url, accept: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut b: Buf<1024> = Buf::new();
     let mut port = [0u8; 6];
     let mut pn = 0;
@@ -440,7 +460,9 @@ pub fn request(u: &Url, out: &mut [u8]) -> Option<usize> {
         && b.push(b" HTTP/1.1\r\nHost: ")
         && b.push(u.host.get())
         && b.push(&port[..pn])
-        && b.push(b"\r\nUser-Agent: Dira/0.1 (AfriSovera)\r\nAccept: text/html, text/plain;q=0.9\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+        && b.push(b"\r\nUser-Agent: Dira/2.0 (AfriSovera)\r\nAccept: ")
+        && b.push(accept)
+        && b.push(b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
     if !ok || b.len() > out.len() {
         return None;
     }

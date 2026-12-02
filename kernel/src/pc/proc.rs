@@ -90,6 +90,10 @@ pub const SYS_VFS_MKDIR: u64 = 92; // (scope h, rel_ptr, rel_len) -> 0
 pub const SYS_VFS_RENAME: u64 = 93; // (scope h, old_ptr, old_len, new_ptr, new_len) -> 0
 pub const SYS_DNS_MX: u64 = 94; // (net h, name_ptr, name_len, out_ptr, out_cap, timeout_ms) -> bytes
 pub const SYS_AFRIGATE_CALL: u64 = 95; // (gate h, req_ptr, req_len, resp_ptr, resp_cap, timeout_ms) -> resp_len
+pub const SYS_NET_LOCAL_IP: u64 = 96; // (net h, out_ptr) -> 0: [ip4, mask4, gw4, flags_u32]
+pub const SYS_VFS_STATFS: u64 = 97; // (scope h, out_ptr) -> 0: [area_blocks: u64le, free_blocks: u64le]
+pub const SYS_CELL_DRAW: u64 = 98; // (cell h, ptr, len) -> 0 or (len==0) logical content w|(h<<16)
+pub const SYS_CELL_IMAGE: u64 = 99; // (cell h, id|(row<<16), w|(h<<16), ptr, len) -> 0 (len==0 frees id)
 
 /// v1's errors (AFR-0001 7.2), returned by the v0.5 calls only; the v0 calls keep EPERM.
 pub(crate) const E_PERM: i64 = -1;
@@ -182,8 +186,7 @@ const CODE_VA: u64 = mmu::USER_BASE;
 /// Ring-3 layout: code from USER_BASE (up to CODE_PAGES pages), the data page at DATA_VA,
 /// and STACK_PAGES of stack ending at STACK_TOP.
 const CODE_PAGES: usize = 16; // 64 KiB: the Nia interpreter is ~20 KiB
-/// A program spawned with grants (Dira) may have 128 KiB of code, up to the data page; the cap belongs to the grant,
-/// not to every program (architect's S4 verdict, Q1: up to 256 KiB allowed; 128 fits below DATA_VA).
+/// A program spawned with grants (Dira) may have up to 1024 KiB (256 pages) of code, below DATA_VA at +0x10_0000.
 const CODE_PAGES_GRANTED: usize = 256;
 /// Where `spawn_dira` maps a store file read-only for `dira file` (between the data page and the stack).
 const FILE_VA: u64 = mmu::USER_BASE + 0x10_4000;
@@ -269,9 +272,12 @@ fn grant_private(g: &Grant<'_>) -> bool {
             scope,
             crate::vfs::ScopeKind::TlsKeys
                 | crate::vfs::ScopeKind::Drive
+                | crate::vfs::ScopeKind::DriveSync
                 | crate::vfs::ScopeKind::Relay
                 | crate::vfs::ScopeKind::Mail
                 | crate::vfs::ScopeKind::MailKeys
+                | crate::vfs::ScopeKind::ClusterKeys
+                | crate::vfs::ScopeKind::ClusterKeysWrite
                 | crate::vfs::ScopeKind::AppWork { .. }
         ),
         Grant::GateSpawn => false,
@@ -739,9 +745,11 @@ fn spawn_full(
                     p.line_putc = true;
                     let rights = match scope {
                         crate::vfs::ScopeKind::Drive
+                        | crate::vfs::ScopeKind::DriveSync
                         | crate::vfs::ScopeKind::AcmeWrite
                         | crate::vfs::ScopeKind::Relay
                         | crate::vfs::ScopeKind::Mail
+                        | crate::vfs::ScopeKind::ClusterKeysWrite
                         | crate::vfs::ScopeKind::AppWork { .. } => R_READ | R_WRITE,
                         _ => R_READ,
                     };
@@ -1520,6 +1528,74 @@ fn cell_put_text(pid: usize, h: u64, col: u64, row: u64, ptr: u64, len: u64) -> 
     desk_result(on_desk(|| crate::desk::app_cell_put_text(crate::desk::cell_abi::WIN, col as i32, row as i32, text)))
 }
 
+/// Call 98 (`SYS_CELL_DRAW`, AFR-0001 7.10): `len == 0` queries logical content `(w | h << 16)`;
+/// otherwise copies `1..=65536` bytes through `uaccess::from_user` into a heap buffer (off the
+/// 16 KiB trap stack), validates all commands, and marks window damage for desk compositing.
+fn cell_draw(pid: usize, h: u64, ptr: u64, len: u64) -> u64 {
+    if let Err(e) = cell_handle(pid, h, true) {
+        return err(e);
+    }
+    if len == 0 {
+        let r = on_desk(|| crate::desk::app_cell_draw(crate::desk::cell_abi::WIN, &[]));
+        return if r >= 0 { r as u64 } else { desk_result(r as i32) };
+    }
+    if len > 65_536 || (len & 3) != 0 {
+        return err(E_INVAL);
+    }
+    if !user_range(ptr, len) {
+        return err(E_FAULT);
+    }
+    let mut buf = alloc::vec![0u8; len as usize];
+    if let Err(e) = crate::uaccess::from_user(ptr, &mut buf) {
+        return err(e);
+    }
+    let r = on_desk(|| crate::desk::app_cell_draw(crate::desk::cell_abi::WIN, &buf));
+    match r {
+        0 => 0,
+        -1 => err(E_INVAL),
+        -2 => err(E_NOENT),
+        -3 => err(E_NOMEM),
+        v => desk_result(v as i32),
+    }
+}
+
+/// Call 99 (`SYS_CELL_IMAGE`, AFR-0001 7.10): 5-arg strip upload (<= 64 KiB) or free (`len == 0`).
+fn cell_image(pid: usize, h: u64, id_row: u64, wh: u64, ptr: u64, len: u64) -> u64 {
+    if let Err(e) = cell_handle(pid, h, true) {
+        return err(e);
+    }
+    let id = (id_row & 0xFFFF) as u16;
+    let row_start = ((id_row >> 16) & 0xFFFF) as u16;
+    let w = (wh & 0xFFFF) as u16;
+    let h_px = ((wh >> 16) & 0xFFFF) as u16;
+    if len == 0 {
+        let r = on_desk(|| crate::desk::app_cell_image(crate::desk::cell_abi::WIN, id, row_start, w, h_px, &[]));
+        return match r {
+            0 => 0,
+            -2 => err(E_NOENT),
+            -3 => err(E_NOMEM),
+            _ => err(E_INVAL),
+        };
+    }
+    if len > 65_536 {
+        return err(E_INVAL);
+    }
+    if !user_range(ptr, len) {
+        return err(E_FAULT);
+    }
+    let mut buf = alloc::vec![0u8; len as usize];
+    if let Err(e) = crate::uaccess::from_user(ptr, &mut buf) {
+        return err(e);
+    }
+    let r = on_desk(|| crate::desk::app_cell_image(crate::desk::cell_abi::WIN, id, row_start, w, h_px, &buf));
+    match r {
+        0 => 0,
+        -2 => err(E_NOENT),
+        -3 => err(E_NOMEM),
+        _ => err(E_INVAL),
+    }
+}
+
 fn cell_vault_park() {
     // SAFETY: single core, called from quiescent `cell_event` on the desk stack.
     if let Some(pid) = unsafe { CELL_PID } {
@@ -1574,6 +1650,7 @@ fn cell_ended(pid: usize) {
     unsafe {
         if CELL_PID == Some(pid) {
             CELL_PID = None;
+            on_desk(crate::desk::app_cell_gfx_clear);
             on_desk(crate::desk::cell_app_ended);
         }
     }
@@ -2255,7 +2332,7 @@ fn dns_a(pid: usize, h: u64, ptr: u64, len: u64, timeout_ms: i64) -> u64 {
         Ok(c) => c,
         Err(e) => return err(e),
     };
-    if classes == 0 || matches!(egress, crate::afriwall::EgressPolicy::Offline) {
+    if (classes & !0b01000) == 0 || matches!(egress, crate::afriwall::EgressPolicy::Offline) {
         return err(E_PERM);
     }
     if len == 0 || len > 253 {
@@ -2309,7 +2386,7 @@ fn dns_mx(
         Ok(c) => c,
         Err(e) => return err(e),
     };
-    if classes == 0 || matches!(egress, crate::afriwall::EgressPolicy::Offline) {
+    if (classes & !0b01000) == 0 || matches!(egress, crate::afriwall::EgressPolicy::Offline) {
         return err(E_PERM);
     }
     if name_len == 0 || name_len > 253 || out_cap == 0 {
@@ -2464,12 +2541,20 @@ fn udp_bind(pid: usize, h: u64, port: u64) -> u64 {
     if udp_port == 0 || p16 != udp_port {
         return err(E_PERM);
     }
+    if p16 == 51821 && (classes == 0 || matches!(egress, crate::afriwall::EgressPolicy::Offline)) {
+        return err(E_PERM);
+    }
     let Some(slot) = procs()[pid].caps.iter().position(|c| !c.valid) else {
         return err(E_NOMEM);
     };
     let bind_res = on_net(|| {
         if lan_dhcp_ra {
             crate::virtio::srv_udp_bind_lan(p16)
+        } else if p16 == 51821 {
+            crate::virtio::srv_udp_bind_cluster(
+                p16,
+                matches!(egress, crate::afriwall::EgressPolicy::LanOnly),
+            )
         } else {
             crate::virtio::srv_udp_bind_with_role(p16, classes == 0 && udp_port != 0)
         }
@@ -2562,7 +2647,7 @@ fn udp_send_to(pid: usize, h: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> u64
     let Some(c) = procs()[pid].caps.get(h as usize).copied().filter(|c| c.valid) else {
         return err(E_BADHANDLE);
     };
-    let Kind::UdpSock { id, classes, egress, lan_dhcp_ra, .. } = c.kind else {
+    let Kind::UdpSock { id, port: sock_port, classes, egress, lan_dhcp_ra } = c.kind else {
         return err(E_PERM);
     };
     if len == 0 || len > 512 {
@@ -2590,6 +2675,21 @@ fn udp_send_to(pid: usize, h: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> u64
         }
         if vlan_id > 4094 {
             return err(E_INVAL);
+        }
+    } else if sock_port == 51821 {
+        if classes == 0
+            || matches!(egress, crate::afriwall::EgressPolicy::Offline)
+            || dst_ip == [0; 4]
+        {
+            return err(E_PERM);
+        }
+        let is_bcast = dst_port == 51821
+            && (dst_ip == [255, 255, 255, 255] || crate::virtio::is_lan_directed_broadcast(dst_ip));
+        if !is_bcast
+            && (ip_class(dst_ip).is_none()
+                || !net_egress_allowed(classes, egress, dst_ip, dst_port, crate::afriwall::PROTO_UDP))
+        {
+            return err(E_PERM);
         }
     } else {
         if ip_class(dst_ip).is_none() {
@@ -2839,7 +2939,11 @@ fn vfs_list(pid: usize, h: u64, rel_ptr: u64, rel_len: u64, out_ptr: u64, cap: u
     };
     if matches!(
         scope,
-        crate::vfs::ScopeKind::TlsKeys | crate::vfs::ScopeKind::MailKeys | crate::vfs::ScopeKind::Relay
+        crate::vfs::ScopeKind::TlsKeys
+            | crate::vfs::ScopeKind::MailKeys
+            | crate::vfs::ScopeKind::Relay
+            | crate::vfs::ScopeKind::ClusterKeys
+            | crate::vfs::ScopeKind::ClusterKeysWrite
     ) {
         return err(E_PERM);
     }
@@ -2879,6 +2983,29 @@ fn vfs_list(pid: usize, h: u64, rel_ptr: u64, rel_len: u64, out_ptr: u64, cap: u
             }
         }
         Err(e) => err(map_scope_err(e)),
+    }
+}
+
+fn net_local_ip(pid: usize, h: u64, out_ptr: u64) -> u64 {
+    let c = match procs()[pid].caps.get(h as usize).copied().filter(|c| c.valid) {
+        Some(v) => v,
+        None => return err(E_BADHANDLE),
+    };
+    if !matches!(c.kind, Kind::Net { .. }) || (c.rights & R_READ) == 0 {
+        return err(E_PERM);
+    }
+    if !user_range(out_ptr, 16) || !crate::uaccess::user_pages_ok(out_ptr, 16, true) {
+        return err(E_FAULT);
+    }
+    let (ip, mask, gw, flags) = crate::virtio::net_local_ip_info();
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&ip);
+    out[4..8].copy_from_slice(&mask);
+    out[8..12].copy_from_slice(&gw);
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
+    match crate::uaccess::to_user(out_ptr, &out) {
+        Ok(()) => 0,
+        Err(e) => err(e),
     }
 }
 
@@ -2931,6 +3058,28 @@ fn vfs_rename(pid: usize, h: u64, old_ptr: u64, old_len: u64, new_ptr: u64, new_
     };
     match on_vfs(|| crate::vfs::scope_rename(scope, old_rel, new_rel)) {
         Ok(()) => 0,
+        Err(e) => err(map_scope_err(e)),
+    }
+}
+
+fn vfs_statfs(pid: usize, h: u64, out_ptr: u64) -> u64 {
+    let scope = match vfs_scope_handle(pid, h) {
+        Ok(s) => s,
+        Err(e) => return err(e),
+    };
+    if !user_range(out_ptr, 16) || !crate::uaccess::user_pages_ok(out_ptr, 16, true) {
+        return err(E_FAULT);
+    }
+    match on_vfs(|| crate::vfs::scope_statfs(scope)) {
+        Ok((area_blocks, free_blocks)) => {
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&area_blocks.to_le_bytes());
+            out[8..16].copy_from_slice(&free_blocks.to_le_bytes());
+            match crate::uaccess::to_user(out_ptr, &out) {
+                Ok(()) => 0,
+                Err(e) => err(e),
+            }
+        }
         Err(e) => err(map_scope_err(e)),
     }
 }
@@ -3536,6 +3685,9 @@ fn putc_flush(pid: usize) {
     let n = (p.putc_len as usize).min(p.putc_buf.len());
     if n > 0 {
         if let Ok(s) = core::str::from_utf8(&p.putc_buf[..n]) {
+            if s.starts_with("[afri-ai] job_ok ") {
+                AFRI_AI_JOBS.fetch_add(1, Ordering::Relaxed);
+            }
             if p.private {
                 crate::uart::print_private("a private program", format_args!("{}\n", s));
             } else {
@@ -4601,6 +4753,9 @@ pub fn afrinet_concurrent_host_test(args: &str) {
 }
 
 static AFRIHOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AFRISYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AFRI_AI_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AFRI_AI_JOBS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// True while ring-3 `afri-httpd` and `afri-dns` (`afrihost`) are active.
 #[allow(dead_code)]
@@ -4608,14 +4763,50 @@ pub fn afrihost_active() -> bool {
     AFRIHOST_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Start ring-3 `afri-httpd` (:80) and `afri-dns` (udp:53) with inbound-only `Grant::Net` (`classes == 0`)
-/// and confined read-only `Grant::VfsScope` handles. Stops cleanly on Ctrl+C (`E_CANCELED`).
-pub fn afrihost_run() {
+/// True while ring-3 `afri-sync` is active.
+#[allow(dead_code)]
+pub fn afrisync_active() -> bool {
+    AFRISYNC_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// True while ring-3 `afri-ai-cluster` background worker is active.
+#[allow(dead_code)]
+pub fn afriai_worker_active() -> bool {
+    AFRI_AI_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Total completed cluster AI jobs recorded by the kernel runtime.
+#[allow(dead_code)]
+pub fn afriai_completed_jobs() -> u32 {
+    AFRI_AI_JOBS.load(Ordering::Relaxed)
+}
+
+fn webmail_http_net_grant() -> Grant<'static> {
+    Grant::NetMulti {
+        classes: 0b01000,
+        listen_ports: [80, 443, 0, 0],
+        udp_port: 0,
+        egress: crate::afriwall::EgressPolicy::allowlist(&[
+            crate::afriwall::CidrRule::new([127, 0, 0, 1], 32, 465, 465, crate::afriwall::PROTO_MASK_TCP),
+            crate::afriwall::CidrRule::new([127, 0, 0, 1], 32, 993, 993, crate::afriwall::PROTO_MASK_TCP),
+        ]),
+    }
+}
+
+/// Start ring-3 `afri-httpd` (:80/:443) and `afri-dns` (udp:53). When `arg == "webmail"`, grants
+/// least-privilege loopback-only `Grant::NetMulti` (`classes = 0b01000`, `127.0.0.1:{465,993}`).
+pub fn afrihost_run(arg: &str) {
     // SAFETY: single-core shell context before spawning daemons.
     unsafe { SRV_STOP = false };
+    let webmail = arg.trim() == "webmail";
     let frames0 = frame::used_frames();
+    let http_net = if webmail {
+        webmail_http_net_grant()
+    } else {
+        Grant::Net { classes: 0, listen_ports: [80, 443, 0, 0], udp_port: 0 }
+    };
     let http_grants = [
-        Grant::Net { classes: 0, listen_ports: [80, 443, 0, 0], udp_port: 0 },
+        http_net,
         Grant::VfsScope { scope: crate::vfs::ScopeKind::Www },
         Grant::VfsScope { scope: crate::vfs::ScopeKind::AcmeChallenge },
         Grant::VfsScope { scope: crate::vfs::ScopeKind::TlsKeys },
@@ -4641,8 +4832,9 @@ pub fn afrihost_run() {
     AFRIHOST_ACTIVE.store(false, Ordering::Release);
     let gap_us = crate::cpu::tick_gap_max_us();
     let (l, c, u) = crate::virtio::srv_stats();
+    let s3_open = crate::virtio::s3_open_count();
     let frames1 = frame::used_frames();
-    let ok = frames0 == frames1 && l == 0 && c == 0 && u == 0;
+    let ok = frames0 == frames1 && l == 0 && c == 0 && u == 0 && (!webmail || s3_open == 0);
     crate::kprintln!(
         "[afrihost] {} ended; sockets open {}/{}/{}; frames in use {} before and {} after ({})",
         ended, l, c, u, frames0, frames1, if ok { "ok" } else { "WRONG" }
@@ -4782,7 +4974,7 @@ pub fn afrimail_run(arg: &str) {
 
     if with_host {
         let http_grants = [
-            Grant::Net { classes: 0, listen_ports: [80, 443, 0, 0], udp_port: 0 },
+            webmail_http_net_grant(),
             Grant::VfsScope { scope: crate::vfs::ScopeKind::Www },
             Grant::VfsScope { scope: crate::vfs::ScopeKind::AcmeChallenge },
             Grant::VfsScope { scope: crate::vfs::ScopeKind::TlsKeys },
@@ -4850,6 +5042,281 @@ pub fn afrimail_run(arg: &str) {
         if ok { "ok" } else { "WRONG" }
     );
     crate::kprintln!("[afrimail] max tick gap: {} us", gap_us);
+}
+
+/// Test-rig command (`fw_cfg opt/afrisovera/test-grants` only): seed `/etc/afrihost/cluster`
+/// and `/srv/drive/backup` (`data`, `mutate1`, `mutate2`, `fill75`) on `v1()`.
+pub fn afrisync_seed(arg: &str) {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        crate::kprintln!("[afrisync] seed refused: requires fw_cfg opt/afrisovera/test-grants");
+        return;
+    }
+    let trimmed = arg.trim();
+    if crate::vfs::afrisync_seed_v1(trimmed) {
+        crate::kprintln!(
+            "[afrisync] seeded {}",
+            if trimmed.is_empty() { "cluster v1" } else { trimmed }
+        );
+    } else {
+        crate::kprintln!("[afrisync] seed skipped (no mounted v1 disk or fw_cfg)");
+    }
+}
+
+/// Start ring-3 `userland/afri-sync` (`serve [seal|host]`, `push [seal]`, `seed`, `selftest`, `status`).
+pub fn afrisync_run(arg: &str) {
+    let trimmed = arg.trim();
+    if trimmed == "status" {
+        crate::kprintln!(
+            "[afrisync] status: port 51822; max_listeners={}; active={}",
+            crate::virtio::SRV_MAX_LISTENERS,
+            AFRIHOST_ACTIVE.load(Ordering::Relaxed)
+        );
+        return;
+    }
+    if let Some(rest) = trimmed.strip_prefix("seed") {
+        afrisync_seed(rest.trim());
+        return;
+    }
+
+    let (mode, flags, with_host) = match trimmed {
+        "" | "serve" => (1u64, 0u64, false),
+        "serve seal" => (1u64, 1u64, false),
+        "serve host" => (1u64, 0u64, true),
+        "push" => (2u64, 0u64, false),
+        "push seal" => (2u64, 1u64, false),
+        "selftest" => (3u64, 0u64, false),
+        "verify" => (4u64, 1u64, false),
+        _ => {
+            crate::kprintln!(
+                "afrisync: usage: afrisync serve [seal|host]|push [seal]|seed [data|mutate1|mutate2|fill75]|selftest|verify|status"
+            );
+            return;
+        }
+    };
+
+    // SAFETY: single-core shell context before spawning daemons.
+    unsafe { SRV_STOP = false };
+    let frames0 = frame::used_frames();
+    let mut want_end = 1u64;
+
+    if with_host {
+        let http_grants = [
+            webmail_http_net_grant(),
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::Www },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::AcmeChallenge },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::TlsKeys },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::Drive },
+            Grant::Random,
+            Grant::Time,
+            Grant::GateSpawn,
+        ];
+        let dns_grants = [
+            Grant::Net { classes: 0, listen_ports: [0, 0, 0, 0], udp_port: 53 },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::Zones },
+        ];
+        let mail_grants = [
+            Grant::Net { classes: 0, listen_ports: [25, 465, 993, 0], udp_port: 0 },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::Mail },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::MailKeys },
+            Grant::Random,
+            Grant::Time,
+        ];
+        let h = spawn_with(code(Prog::AfriHttpd), &[], &http_grants, true);
+        let d = spawn_with(code(Prog::AfriDns), &[], &dns_grants, true);
+        let m = spawn_with(code(Prog::AfriMail), &[], &mail_grants, true);
+        if let Some(mslot) = m {
+            procs()[mslot].frame.rdi = 1;
+        }
+        if h.is_none() || d.is_none() || m.is_none() {
+            crate::kprintln!("[afrisync] could not spawn afrihost co-hosted daemons");
+            let _ = run_all();
+            return;
+        }
+        want_end = 4;
+    }
+
+    let sync_grants = [
+        Grant::NetMulti {
+            classes: 0b00110,
+            listen_ports: [51822, 0, 0, 0],
+            udp_port: 0,
+            egress: crate::afriwall::EgressPolicy::LanOnly,
+        },
+        Grant::VfsScope { scope: crate::vfs::ScopeKind::DriveSync },
+        Grant::VfsScope { scope: crate::vfs::ScopeKind::ClusterKeys },
+        Grant::Random,
+        Grant::Time,
+    ];
+    let Some(sslot) = spawn_with(code(Prog::AfriSync), &[], &sync_grants, true) else {
+        crate::kprintln!("[afrisync] could not spawn daemon");
+        let _ = run_all();
+        return;
+    };
+    procs()[sslot].frame.rdi = mode;
+    procs()[sslot].frame.rsi = flags;
+
+    AFRIHOST_ACTIVE.store(true, Ordering::Release);
+    AFRISYNC_ACTIVE.store(true, Ordering::Release);
+    crate::cpu::tick_gap_reset();
+    let ended = run_all();
+    AFRISYNC_ACTIVE.store(false, Ordering::Release);
+    AFRIHOST_ACTIVE.store(false, Ordering::Release);
+    let gap_us = crate::cpu::tick_gap_max_us();
+    let (l, c, u) = crate::virtio::srv_stats();
+    let s3_open = crate::virtio::s3_open_count();
+    let frames1 = frame::used_frames();
+    let ok = ended == want_end && frames0 == frames1 && l == 0 && c == 0 && u == 0 && s3_open == 0;
+    crate::kprintln!(
+        "[afrisync] {} ended; sockets open {}/{}/{}; s3_open {}; frames {}->{} ({})",
+        ended, l, c, u, s3_open, frames0, frames1, if ok { "ok" } else { "WRONG" }
+    );
+    crate::kprintln!("[afrisync] max tick gap: {} us", gap_us);
+}
+
+/// Test-rig command (`fw_cfg opt/afrisovera/test-grants` only): seed `/etc/afrihost/cluster`
+/// and `/srv/ai/models/asili-tiny.afriw` (or `corrupt`) on `v1()`.
+pub fn afriai_seed(arg: &str) {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        crate::kprintln!("[afriai] seed refused: requires fw_cfg opt/afrisovera/test-grants");
+        return;
+    }
+    let trimmed = arg.trim();
+    if crate::vfs::afriai_seed_v1(trimmed) {
+        crate::kprintln!(
+            "[afriai] seeded {}",
+            if trimmed.is_empty() { "model+cluster v1" } else { trimmed }
+        );
+    } else {
+        crate::kprintln!("[afriai] seed skipped (no mounted v1 disk or fw_cfg)");
+    }
+}
+
+/// Start ring-3 `userland/afri-ai-cluster` (`serve [disabled]`, `ask <ip> [--bad-digest|--over-budget] <prompt>`,
+/// `seed [corrupt]`, `selftest`, `status`). Background workers are marked `set_bg_workload(pid, true)` (ZL-1).
+pub fn afriai_run(arg: &str) {
+    let trimmed = arg.trim();
+    if trimmed == "status" {
+        crate::kprintln!(
+            "[afriai] status: port 51823; active={}; jobs={}; paired_peers={}",
+            AFRI_AI_ACTIVE.load(Ordering::Relaxed),
+            AFRI_AI_JOBS.load(Ordering::Relaxed),
+            crate::vfs::africloud_peer_count(),
+        );
+        return;
+    }
+    if let Some(rest) = trimmed.strip_prefix("seed") {
+        afriai_seed(rest.trim());
+        return;
+    }
+
+    let (mode, rsi_val, rdx_val, rcx_val, prompt_bytes): (u64, u64, u64, u64, &[u8]) = if trimmed == "selftest" {
+        (3, 0, 0, 0, &[])
+    } else if trimmed == "" || trimmed == "serve" {
+        (1, 0, 0, 0, &[])
+    } else if trimmed == "serve disabled" {
+        (1, 1, 0, 0, &[])
+    } else if let Some(rest) = trimmed.strip_prefix("ask") {
+        let mut r = rest.trim();
+        let Some((ip_s, after_ip)) = r.split_once(' ') else {
+            crate::kprintln!("afriai: usage: afriai ask <ip> [--bad-digest|--over-budget] <prompt>");
+            return;
+        };
+        let mut octs = [0u8; 4];
+        let mut parts = ip_s.split('.');
+        let mut valid_ip = true;
+        for slot in &mut octs {
+            match parts.next().and_then(|p| p.parse::<u8>().ok()) {
+                Some(v) => *slot = v,
+                None => {
+                    valid_ip = false;
+                    break;
+                }
+            }
+        }
+        if !valid_ip || parts.next().is_some() {
+            crate::kprintln!("[afriai] ask: invalid peer IP");
+            return;
+        }
+        r = after_ip.trim_start();
+        let mut flags = 0u64;
+        if let Some(next_r) = r.strip_prefix("--bad-digest") {
+            flags = 1;
+            r = next_r.trim_start();
+        } else if let Some(next_r) = r.strip_prefix("--over-budget") {
+            flags = 2;
+            r = next_r.trim_start();
+        }
+        if r.is_empty() || r.len() > 2048 {
+            crate::kprintln!("[afriai] ask: prompt must be 1..=2048 bytes");
+            return;
+        }
+        (2, u32::from_be_bytes(octs) as u64, r.len() as u64, flags, r.as_bytes())
+    } else {
+        crate::kprintln!(
+            "afriai: usage: afriai serve [disabled]|ask <ip> [--bad-digest|--over-budget] <prompt>|seed [corrupt]|selftest|status"
+        );
+        return;
+    };
+
+    // SAFETY: single-core shell context before spawning daemon.
+    unsafe { SRV_STOP = false };
+    let frames0 = frame::used_frames();
+    let net_grant = Grant::NetMulti {
+        classes: 0b00110,
+        listen_ports: [51823, 0, 0, 0],
+        udp_port: 0,
+        egress: crate::afriwall::EgressPolicy::LanOnly,
+    };
+    let ai_slot = if !prompt_bytes.is_empty() {
+        let grants = [
+            net_grant,
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::AiModels },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::ClusterKeys },
+            Grant::Random,
+            Grant::Time,
+            Grant::Bundle { bytes: prompt_bytes },
+        ];
+        spawn_with(code(Prog::AfriAiCluster), &[], &grants, true)
+    } else {
+        let grants = [
+            net_grant,
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::AiModels },
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::ClusterKeys },
+            Grant::Random,
+            Grant::Time,
+        ];
+        spawn_with(code(Prog::AfriAiCluster), &[], &grants, true)
+    };
+    let Some(aslot) = ai_slot else {
+        crate::kprintln!("[afriai] could not spawn daemon");
+        let _ = run_all();
+        return;
+    };
+    procs()[aslot].frame.rdi = mode;
+    procs()[aslot].frame.rsi = rsi_val;
+    procs()[aslot].frame.rdx = rdx_val;
+    procs()[aslot].frame.rcx = rcx_val;
+    set_bg_workload(aslot, true);
+    crate::kprintln!("[afriai] spawned mode={} bg_workload=true", mode);
+
+    if mode == 1 {
+        AFRI_AI_ACTIVE.store(true, Ordering::Release);
+    }
+    crate::cpu::tick_gap_reset();
+    let ended = run_all();
+    if mode == 1 {
+        AFRI_AI_ACTIVE.store(false, Ordering::Release);
+    }
+    let gap_us = crate::cpu::tick_gap_max_us();
+    let (l, c, u) = crate::virtio::srv_stats();
+    let s3_open = crate::virtio::s3_open_count();
+    let frames1 = frame::used_frames();
+    let ok = ended == 1 && frames0 == frames1 && l == 0 && c == 0 && u == 0 && s3_open == 0;
+    crate::kprintln!(
+        "[afriai] {} ended; sockets open {}/{}/{}; s3_open {}; frames {}->{} ({})",
+        ended, l, c, u, s3_open, frames0, frames1, if ok { "ok" } else { "WRONG" }
+    );
+    crate::kprintln!("[afriai] max tick gap: {} us", gap_us);
 }
 
 /// Test-rig command (`fw_cfg opt/afrisovera/test-grants` only): seed `/etc/afrihost/relay/`
@@ -5011,6 +5478,196 @@ pub fn afrispot_run(with_host: bool) {
         ended, l, c, u, frames0, frames1, if ok { "ok" } else { "WRONG" }
     );
     crate::kprintln!("[afrihost] max tick gap: {} us", gap_us);
+}
+
+fn normalize_pair_code_arg(s: &str) -> Option<[u8; 8]> {
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut out = [0u8; 8];
+    let mut n = 0usize;
+    for b in s.bytes() {
+        if matches!(b, b'-' | b' ' | b'\t') {
+            continue;
+        }
+        let up = b.to_ascii_uppercase();
+        if !CROCKFORD.contains(&up) || n >= 8 {
+            return None;
+        }
+        out[n] = up;
+        n += 1;
+    }
+    if n == 8 { Some(out) } else { None }
+}
+
+fn africloud_kernel_selftest() -> bool {
+    use crate::afriwall::{AfriWall, AfriWallVerdict, DropReason, Zone, PROTO_UDP};
+    use crate::vfs::{scope_rename, ScopeErr, ScopeKind};
+
+    let mut wall_ok = false;
+    if let Some(mut fw) = AfriWall::try_new([10, 0, 2, 15], [192, 168, 10, 1], [192, 168, 10, 0], [255, 255, 255, 0]) {
+        fw.set_local_service(PROTO_UDP, 51821, true);
+        let mk_udp = |sip: [u8; 4], dip: [u8; 4], vlan: Option<u16>| -> alloc::vec::Vec<u8> {
+            let mut f = alloc::vec![0u8; if vlan.is_some() { 4 } else { 0 } + 14 + 20 + 8 + 22];
+            f[0..6].copy_from_slice(&[0xFF; 6]);
+            f[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 1, 2, 3]);
+            let mut o = 12usize;
+            if let Some(vid) = vlan {
+                f[o..o + 2].copy_from_slice(&[0x81, 0x00]);
+                f[o + 2..o + 4].copy_from_slice(&vid.to_be_bytes());
+                o += 4;
+            }
+            f[o..o + 2].copy_from_slice(&[0x08, 0x00]);
+            let ip = o + 2;
+            f[ip] = 0x45;
+            let tot = (20 + 8 + 22) as u16;
+            f[ip + 2..ip + 4].copy_from_slice(&tot.to_be_bytes());
+            f[ip + 8] = 64;
+            f[ip + 9] = PROTO_UDP;
+            f[ip + 12..ip + 16].copy_from_slice(&sip);
+            f[ip + 16..ip + 20].copy_from_slice(&dip);
+            let ck = crate::afriwall::inet_checksum(&f[ip..ip + 20]);
+            f[ip + 10..ip + 12].copy_from_slice(&ck.to_be_bytes());
+            let l4 = ip + 20;
+            f[l4..l4 + 2].copy_from_slice(&51821u16.to_be_bytes());
+            f[l4 + 2..l4 + 4].copy_from_slice(&51821u16.to_be_bytes());
+            f[l4 + 4..l4 + 6].copy_from_slice(&(8u16 + 22).to_be_bytes());
+            f
+        };
+        let lan_bcast = fw.eval_packet(Zone::Lan, &mk_udp([192, 168, 10, 20], [255, 255, 255, 255], None), 1000, 1);
+        let lan_dir = fw.eval_packet(Zone::Lan, &mk_udp([192, 168, 10, 20], [192, 168, 10, 255], None), 1001, 1);
+        let wan_bcast = fw.eval_packet(Zone::Wan, &mk_udp([93, 184, 216, 34], [255, 255, 255, 255], None), 1002, 1);
+        let guest_bcast = fw.eval_packet(Zone::Guest, &mk_udp([192, 168, 60, 10], [255, 255, 255, 255], Some(20)), 1003, 1);
+        let iot_bcast = fw.eval_packet(Zone::IoT, &mk_udp([192, 168, 70, 10], [255, 255, 255, 255], Some(30)), 1004, 1);
+        wall_ok = lan_bcast == AfriWallVerdict::PassLocal
+            && lan_dir == AfriWallVerdict::PassLocal
+            && matches!(wan_bcast, AfriWallVerdict::Drop(DropReason::DefaultDenyWan))
+            && matches!(guest_bcast, AfriWallVerdict::Drop(DropReason::EgressPolicyDenied))
+            && matches!(iot_bcast, AfriWallVerdict::Drop(DropReason::EgressPolicyDenied));
+    }
+
+    let ren_ok = scope_rename(ScopeKind::ClusterKeysWrite, "node.sk", "node.bak") == Err(ScopeErr::RoFs)
+        && scope_rename(ScopeKind::ClusterKeysWrite, "peers.db", "node.sk") == Err(ScopeErr::RoFs);
+
+    let mut rbuf = *b"afrisovera> africloud join SECR-ET99\nPAIR_CODE=SECR-ET99\nCLUSTER_KEY=DEADBEEF\nnode.sk=CAFEBABE\nafrisovera> africloud status\n";
+    crate::report::mask_all(&mut rbuf);
+    let mask_ok = !rbuf.windows(8).any(|w| w == b"SECR-ET9")
+        && !rbuf.windows(8).any(|w| w == b"DEADBEEF")
+        && !rbuf.windows(8).any(|w| w == b"CAFEBABE")
+        && rbuf.windows(16).any(|w| w == b"africloud status");
+
+    crate::kprintln!(
+        "[africloud] kernel selftest: afriwall_51821={} node_sk_rename_rofs={} report_mask={}",
+        wall_ok, ren_ok, mask_ok
+    );
+    wall_ok && ren_ok && mask_ok
+}
+
+/// Start ring-3 `userland/afri-pair` for `AFR-0013` one-step pairing (`pair` / `join <code>` / `serve`).
+pub fn africloud_run(arg_str: &str) {
+    let trimmed = arg_str.trim();
+    if trimmed == "status" {
+        let (ip, mask, gw, flags) = crate::virtio::net_local_ip_info();
+        let peers = crate::vfs::africloud_peer_count();
+        crate::kprintln!(
+            "[africloud] status: peers={} lan={}.{}.{}.{} mask={}.{}.{}.{} gw={}.{}.{}.{} flags={:#x}",
+            peers,
+            ip[0], ip[1], ip[2], ip[3],
+            mask[0], mask[1], mask[2], mask[3],
+            gw[0], gw[1], gw[2], gw[3],
+            flags
+        );
+        return;
+    }
+    if trimmed == "peers" {
+        crate::kprintln!("[africloud] paired_peers={}", crate::vfs::africloud_peer_count());
+        return;
+    }
+    if trimmed == "seed" {
+        if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+            crate::kprintln!("[africloud] seed refused: requires fw_cfg opt/afrisovera/test-grants");
+            return;
+        }
+        if crate::vfs::africloud_seed_v1() {
+            crate::kprintln!("[africloud] seeded cluster v1");
+        } else {
+            crate::kprintln!("[africloud] seed skipped (no mounted v1 disk or fw_cfg files)");
+        }
+        return;
+    }
+
+    let (mode, rsi_val) = if trimmed == "pair" {
+        (1u64, 0u64)
+    } else if let Some(rest) = trimmed.strip_prefix("join ") {
+        let Some(norm) = normalize_pair_code_arg(rest.trim()) else {
+            crate::kprintln!("[africloud] invalid pairing code (expected 8 Crockford Base32 chars XXXX-XXXX)");
+            return;
+        };
+        (2u64, u64::from_le_bytes(norm))
+    } else if trimmed == "serve" {
+        (3u64, 0u64)
+    } else if trimmed == "selftest" {
+        if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+            crate::kprintln!("[africloud] selftest refused: requires fw_cfg opt/afrisovera/test-grants");
+            return;
+        }
+        if !africloud_kernel_selftest() {
+            crate::kprintln!("[africloud] kernel selftest FAILED");
+            return;
+        }
+        (4u64, 0u64)
+    } else {
+        crate::kprintln!("africloud: usage: africloud pair | join <code> | serve | status | peers | seed | selftest");
+        return;
+    };
+
+    // SAFETY: single-core shell context before spawning daemon.
+    unsafe { SRV_STOP = false };
+    let frames0 = frame::used_frames();
+    let net_grant = Grant::NetMulti {
+        classes: 0b0_0110, // EgressPolicy::LanOnly
+        listen_ports: [4400, 0, 0, 0],
+        udp_port: 51821,
+        egress: crate::afriwall::EgressPolicy::LanOnly,
+    };
+    let slot_opt = if mode == 4 {
+        let grants = [
+            net_grant,
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::ClusterKeysWrite },
+            Grant::Random,
+            Grant::Time,
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::ClusterKeys },
+        ];
+        spawn_with(code(Prog::AfriPair), &[], &grants, true)
+    } else {
+        let grants = [
+            net_grant,
+            Grant::VfsScope { scope: crate::vfs::ScopeKind::ClusterKeysWrite },
+            Grant::Random,
+            Grant::Time,
+        ];
+        spawn_with(code(Prog::AfriPair), &[], &grants, true)
+    };
+    let Some(slot) = slot_opt else {
+        crate::kprintln!("[africloud] could not spawn afri-pair");
+        let _ = run_all();
+        return;
+    };
+    procs()[slot].frame.rdi = mode;
+    procs()[slot].frame.rsi = rsi_val;
+
+    AFRIHOST_ACTIVE.store(true, Ordering::Release);
+    crate::cpu::tick_gap_reset();
+    let ended = run_all();
+    AFRIHOST_ACTIVE.store(false, Ordering::Release);
+    let gap_us = crate::cpu::tick_gap_max_us();
+    let (l, c, u) = crate::virtio::srv_stats();
+    let s3_open = crate::virtio::s3_open_count();
+    let frames1 = frame::used_frames();
+    let ok = ended == 1 && frames0 == frames1 && l == 0 && c == 0 && u == 0 && s3_open == 0;
+    crate::kprintln!(
+        "[africloud] {} ended; sockets open {}/{}/{}; s3_open {}; frames {}->{} ({})",
+        ended, l, c, u, s3_open, frames0, frames1, if ok { "ok" } else { "WRONG" }
+    );
+    crate::kprintln!("[africloud] max tick gap: {} us", gap_us);
 }
 
 /// Test-rig command (`fw_cfg opt/afrisovera/test-grants` only): spawn ring-3 `Prog::WallEgress`
@@ -5447,6 +6104,10 @@ pub fn syscall(f: &mut TrapFrame) {
             }
             f.rax = rv;
         }
+        SYS_NET_LOCAL_IP => f.rax = net_local_ip(pid, f.rdi, f.rsi),
+        SYS_VFS_STATFS => f.rax = vfs_statfs(pid, f.rdi, f.rsi),
+        SYS_CELL_DRAW => f.rax = cell_draw(pid, f.rdi, f.rsi, f.rdx),
+        SYS_CELL_IMAGE => f.rax = cell_image(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8),
         SYS_PRINT => {
             if procs()[pid].private {
                 crate::uart::print_private("a private program", format_args!("[P{}] {:#x}\n", pid, f.rdi));
@@ -6699,6 +7360,38 @@ proc_prog_uptr_next:
     mov rdi, rax
     mov eax, 1
     int 0x80
+    mov edi, 1
+    mov rsi, r14
+    mov eax, 96
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 4
+    mov rsi, r14
+    mov eax, 97
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    mov rsi, r14
+    mov edx, 16
+    mov eax, 98
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    mov esi, 1
+    mov edx, 0x00020002
+    mov rcx, r14
+    mov r8d, 16
+    mov eax, 99
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
     inc r12
     cmp r12, 4
     jb proc_prog_uptr_next
@@ -6818,6 +7511,112 @@ proc_prog_uptr_next:
     mov r8d, 16
     mov r9d, 10
     mov eax, 95
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 1
+    mov rsi, 0x0000010000000000
+    mov eax, 96
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 4
+    mov rsi, 0x0000010000000000
+    mov eax, 97
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    xor esi, esi
+    mov edx, 16
+    mov eax, 98
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 1
+    lea rsi, [rsp + 32]
+    mov edx, 16
+    mov eax, 98
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 99
+    lea rsi, [rsp + 32]
+    mov edx, 16
+    mov eax, 98
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    lea rsi, [rsp + 32]
+    mov edx, 65540
+    mov eax, 98
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    mov esi, 1
+    mov edx, 0x00020002
+    xor ecx, ecx
+    mov r8d, 16
+    mov eax, 99
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 1
+    mov esi, 1
+    mov edx, 0x00020002
+    lea rcx, [rsp + 32]
+    mov r8d, 16
+    mov eax, 99
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    mov edi, 99
+    mov esi, 1
+    mov edx, 0x00020002
+    lea rcx, [rsp + 32]
+    mov r8d, 16
+    mov eax, 99
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    mov esi, 1
+    mov edx, 0x00020002
+    lea rcx, [rsp + 32]
+    mov r8d, 65540
+    mov eax, 99
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    mov esi, 1
+    mov edx, 0x00010401
+    lea rcx, [rsp + 32]
+    mov r8d, 16
+    mov eax, 99
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    mov esi, 1
+    mov edx, 0x04010001
+    lea rcx, [rsp + 32]
+    mov r8d, 16
+    mov eax, 99
     int 0x80
     mov rdi, rax
     mov eax, 1
@@ -8245,6 +9044,12 @@ pub enum Prog {
     AfriRelay,
     /// userland/afri-mail built for x86-64 (scripts/build-afrihost.sh): AfriHost SC-8c Sovereign Mail
     AfriMail,
+    /// userland/afri-sync built for x86-64 (scripts/build-afrihost.sh): SC-3 AFR-0014 AfriSync Storage Replication
+    AfriSync,
+    /// userland/afri-pair built for x86-64 (scripts/build-afrihost.sh): AFR-0013 AfriCloud Pairing Daemon
+    AfriPair,
+    /// userland/afri-ai-cluster built for x86-64 (scripts/build-afrihost.sh): SC-5 AfriCloud AI Job Router
+    AfriAiCluster,
     /// ring-3 EgressPolicy verification probe (afriwall egresstest, suite pc-afriwall)
     WallEgress,
     /// ring-3 4-socket simultaneous S3 muxer probe (afrinet hosttest, suite pc-afrinet-scale)
@@ -8268,6 +9073,9 @@ static AFRI_DNS: &[u8] = include_bytes!("afri-dns-x86_64.bin");
 static AFRI_DHCPD: &[u8] = include_bytes!("afri-dhcpd-x86_64.bin");
 static AFRI_RELAY: &[u8] = include_bytes!("afri-relay-x86_64.bin");
 static AFRI_MAIL: &[u8] = include_bytes!("afri-mail-x86_64.bin");
+static AFRI_SYNC: &[u8] = include_bytes!("afri-sync-x86_64.bin");
+static AFRI_PAIR: &[u8] = include_bytes!("afri-pair-x86_64.bin");
+static AFRI_AI_CLUSTER: &[u8] = include_bytes!("afri-ai-cluster-x86_64.bin");
 
 /// The code the last process passed to SYS_EXIT (so `niavm` reports the real one, not an assumed 0).
 pub static LAST_EXIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -8297,6 +9105,15 @@ pub fn code(p: Prog) -> &'static [u8] {
     }
     if let Prog::AfriMail = p {
         return AFRI_MAIL;
+    }
+    if let Prog::AfriSync = p {
+        return AFRI_SYNC;
+    }
+    if let Prog::AfriPair = p {
+        return AFRI_PAIR;
+    }
+    if let Prog::AfriAiCluster = p {
+        return AFRI_AI_CLUSTER;
     }
     // SAFETY: each pair of labels brackets one program's machine code in .text.
     unsafe {
@@ -8328,7 +9145,7 @@ pub fn code(p: Prog) -> &'static [u8] {
             Prog::ZlRecv => (&proc_prog_zl_recv as *const u8, &proc_prog_zl_recv_end as *const u8), // c2: a code label's own address
             Prog::ZlSend => (&proc_prog_zl_send as *const u8, &proc_prog_zl_send_end as *const u8), // c2: a code label's own address
             Prog::ZlVmo => (&proc_prog_zl_vmo as *const u8, &proc_prog_zl_vmo_end as *const u8), // c2: a code label's own address
-            Prog::RustApp | Prog::NiaVm | Prog::AfriHttpd | Prog::AfriDns | Prog::AfriDhcpd | Prog::AfriRelay | Prog::AfriMail => unreachable!(),
+            Prog::RustApp | Prog::NiaVm | Prog::AfriHttpd | Prog::AfriDns | Prog::AfriDhcpd | Prog::AfriRelay | Prog::AfriMail | Prog::AfriSync | Prog::AfriPair | Prog::AfriAiCluster => unreachable!(),
             #[cfg(feature = "test-apps")]
             Prog::NiaVmSandbox => unreachable!(),
         };

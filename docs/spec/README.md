@@ -34,7 +34,9 @@ Every spec here is open for comment for at least 7 days from its date (docs/poli
 | [AFR-0009](0009-sovereign-mesh-wire-format.md) | Sovereign Mesh wire format (link, bundle, tags, pairing) | Draft | nothing (crypto prerequisites not built) | 2026-11-16 |
 | [AFR-0010](0010-safe-updates.md) | Safe updates (two boot files, firmware rollback) | Partly implemented | `updatecheck` (reads and checks an update file, writes nothing) | 2026-11-20 |
 | [AFR-0011](0011-afrifs.md) | VFS v1, the AfriSovera file system (format 3, `AFRIVFS2`) | Designed (formats 1 and 2 Implemented) | `AFRIVFS1`: 24 flat files up to 16 KiB, checksums on `claude/nia-a2` | 2026-11-21 |
-| [AFR-0012](0012-afrirelay-ingress.md) | AfriRelay / AfriIngress CGNAT-proof domain forwarding over Noise KK + SNI | Designed | nothing | 2026-12-05 |
+| [AFR-0012](0012-afrirelay-ingress.md) | AfriRelay / AfriIngress CGNAT-proof domain forwarding over Noise KK + SNI | Implemented | `userland/afri-relay`, `userland/afri-sni-proto`, `ScopeKind::Relay` | 2026-12-05 |
+| [AFR-0013](0013-africloud-pairing.md) | AfriCloud one-step node pairing and rotating LAN beacon discovery | Implemented | `userland/afri-pair`, `userland/afri-pair-proto`, `ScopeKind::ClusterKeys*`, `SYS_NET_LOCAL_IP` (`96`) | 2026-12-06 |
+| [AFR-0014](0014-afrisync-replication.md) | AfriSync replicated afrifs V3 storage and crash-atomic encrypted backup | Implemented | `userland/afri-sync`, `userland/afri-sync-proto`, `ScopeKind::DriveSync`, `SYS_VFS_STATFS` (`97`) | 2026-12-06 |
 
 Test-vector files: [`vectors/`](vectors/). All use public RFC test keys (RFC 8032; RFC 7748 for AFR-0009 and AFR-0012) - never a real key.
 
@@ -59,6 +61,9 @@ Test-vector files: [`vectors/`](vectors/). All use public RFC test keys (RFC 803
 Mesh derivation and protocol strings (AFR-0009 §3), unsigned: `AFRISOVERA-MESH-LINK-V1\0`, `…-SAS-V1\0`,
 `…-CONTACT-V1\0`, `…-TAG-V1\0`, `…-BEACON-V1\0`, `…-BUNDLE-V1\0`.
 Relay tunnel prologue string (AFR-0012 §2), unsigned: `AFRISOVERA-RELAY-V1\0`.
+AfriCloud pairing and beacon derivation strings (AFR-0013 §2), unsigned: `AFRISOVERA-CLOUD-LINK-V1\0`,
+`AFRISOVERA-CLOUD-BEACON-V1\0`, `AFRISOVERA-CLOUD-PAIR-SAS-V1\0`, `AFR-0013-CONFIRM-I\0`, `AFR-0013-CONFIRM-R\0`.
+AfriSync link prologue and chunk seal context strings (AFR-0014 §2, §4), unsigned: `AFRISOVERA-SYNC-LINK-V1\0` (24 B), `AFRISOVERA-SYNC-CHUNK-V1\0` (25 B).
 
 **Permission names** (AFR-0003 §6; v0 bit in brackets): `print`(0) `putc`(1) `draw`(2) `file`(3) `time`(4)
 `input`(5) `ai`(6) `voice`(7) `net`(8) `random`(9) `pay`(10, reserved) `identity`(11, reserved) `mesh`(12, reserved).

@@ -1,0 +1,21 @@
+[advisories]
+# RUSTSEC-2023-0071 (rsa Marvin Attack) and RUSTSEC-2026-0387 (crypto-bigint constant-time timing):
+# Dira uses `rsa` 0.9.10 and `p256`/`p384`/`crypto-bigint` strictly for public-key certificate and
+# handshake signature verification (`NoKeys`: a client holds no private keys of its own).
+# No private-key type or decryption/signing path is compiled (verified by `llvm-nm` = 0 hits).
+#
+# RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 AVX-512 IFMA 52-bit subtraction borrow bug):
+# Strictly unreachable in AfriSovera OS. In `vendor/curve25519-dalek/src/backend/mod.rs` and
+# `src/backend/vector/mod.rs`, AVX-512 IFMA (`BackendKind::Avx512`, `mod ifma`) is gated behind
+# `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`. All builds pin stable Rust `1.97.1`
+# (`rust-toolchain.toml`, where `build.rs` never emits `nightly`), `.cargo/config.toml` and
+# `scripts/build-afrihost.sh` pass `--cfg curve25519_dalek_backend="serial"` on `x86_64-unknown-uefi`
+# and `x86_64-unknown-none`, ARM builds target `aarch64-unknown-none`, and `scripts/pc-nosimd-check.sh`
+# proves zero SIMD/IFMA instructions exist in the compiled artifacts.
+#
+# RUSTSEC-2026-0626 (snow 0.9.6 HandshakeState error rollback fails to restore CipherState):
+# Unreachable in any shipped kernel or ring-3 image. `snow = "=0.9.6"` appears only in
+# `mesh-noise/Cargo.toml` `[dev-dependencies]` (host test vectors) and host-only `mesh-link`.
+# Shipped Noise_XX/KK runs on our own `no_std` `mesh-noise::Handshake`, which poisons
+# `self.failed = true` on any write/read error so no later call can proceed.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0620", "RUSTSEC-2026-0626"]

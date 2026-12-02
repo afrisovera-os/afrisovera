@@ -1,0 +1,11 @@
+# userland/afri-sync-proto: pure #![no_std] #![forbid(unsafe_code)] AFR-0014 AfriSync wire codec,
+# path confinement validator, delta diff, epochs/peers parsers, and AFRI_SYNC_CHUNK_V1 framing (0 external crates).
+[package]
+name = "afri-sync-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+
+[workspace]

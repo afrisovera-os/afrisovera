@@ -182,6 +182,18 @@ Extends `mesh-noise` and `mesh-crypto` (plus `zeroize` =1.9.1) to ring-3 `userla
 
 Reuses solely crates already vendored above (`0` new crates in `vendor/`): `rustls` =0.23.46, `rustls-pki-types` =1.16.0, `aes-gcm` =0.10.3, `chacha20poly1305` =0.10.1, `hmac` =0.12.1, `sha2` =0.10.9, `x25519-dalek` =2.0.1, `ed25519-dalek` =2.1.1, `p256` =0.13.2, `aead` =0.5.2, `rand_core` =0.6.4, and `zeroize` =1.9.1. `rsa` is omitted completely so `RUSTSEC-2023-0071` is unreachable; server TLS 1.3 signing uses `Ed25519` and `ECDSA P-256` only, and DKIM exclusively uses RFC 8463 `ed25519-sha256` (`VerifyingKey::verify_strict`). Raw crypto crate imports are confined to `userland/afri-mail/src/tls_srv.rs`, `userland/afri-mail/src/dkim.rs`, and `userland/afri-mail/src/auth.rs`, keeping `userland/afri-mail-proto` completely crate-free. None of these crates is in the kernel image.
 
+## AfriCloud SC-2 (AFR-0013 node pairing & beacon discovery) crates (ADR 0007 amendment; only in ring-3 `userland/afri-pair`)
+
+Extends `mesh-noise` and `mesh-crypto` (plus `zeroize` =1.9.1) alongside `userland/afri-relay` into ring-3 `userland/afri-pair` (`0` new crates in `vendor/`, sharing exact `x25519-dalek` =2.0.1, `chacha20poly1305` =0.10.1, and `zeroize` =1.9.1 pins). Wire framing, Crockford Base32 pairing code normalization, rotating beacon verification, and cluster persistence parsing stay in crate-free `userland/afri-pair-proto` (`#![forbid(unsafe_code)]`, `0` external dependencies). Randomness comes solely from `SYS_RANDOM_FILL` (`77`, fail-closed), `scripts/mesh-crypto-test.sh` enforces confinement, and `.github/workflows/audit.yml` audits `userland/afri-pair/Cargo.lock`. None of these crates is in the kernel image.
+
+## AfriSync SC-3 (AFR-0014 Noise KK replication + AFSC chunk sealing) crates (ADR 0007 amendment; only in ring-3 `userland/afri-sync`)
+
+Reuses solely crates already vendored above (`0` new crates in `vendor/`): path crates `mesh-crypto` and `mesh-noise` plus `chacha20poly1305` =0.10.1 (`alloc`), `sha2` =0.10.9, and `zeroize` =1.9.1 (sharing the exact pins already in `Cargo.lock`). Entropy and nonces come exclusively from `SYS_RANDOM_FILL` (`77`, fail-closed), `scripts/mesh-crypto-test.sh` enforces confinement to `userland/afri-sync/src/`, and `userland/afri-sync-proto` remains 100% external-crate-free. None of these crates is in the kernel image.
+
+## AfriCloud AI Cluster (SC-5 Noise KK job router + AFRIW001 SHA-256 verification) crates (ADR 0007 amendment; only in ring-3 `userland/afri-ai-cluster`)
+
+Reuses solely crates already vendored above (`0` new crates in `vendor/`): path crates `mesh-crypto` and `mesh-noise` plus `sha2` =0.10.9 and `zeroize` =1.9.1 (sharing the exact pins already in `Cargo.lock`). Entropy comes exclusively from `SYS_RANDOM_FILL` (`77`, fail-closed), `scripts/mesh-crypto-test.sh` enforces confinement to `userland/afri-ai-cluster/src/`, and `userland/afri-ai-cluster-proto` remains 100% external-crate-free. None of these crates is in the kernel image.
+
 ## Device firmware
 
 Files some chips need from their vendor before they work (most laptop Bluetooth, many Wi-Fi chips). They run on
@@ -262,3 +274,11 @@ BSD-3-Clause and the Apache-2.0 / MIT dual licences are permissive and compatibl
 work under Apache-2.0. BSD-3-Clause and Apache-2.0 both require preserving their notices; this file plus the
 vendored crates' own `LICENSE` files (kept under the vendor directory) carry them, and the public repository
 includes the vendored licences. `cargo audit` runs in CI on any change to a lockfile (ADR 0007). Dependencies are vendored so a build never needs crates.io reachable.
+
+### Cargo audit dispositions (ADR 0007)
+
+`.cargo/audit.toml` ignores four lockfile advisories verified unreachable across shipped AfriSovera OS targets:
+
+- `RUSTSEC-2023-0071` (`rsa` 0.9.10) and `RUSTSEC-2026-0387` (`crypto-bigint` 0.5.5): `userland/dira` holds no private keys (`NoKeys`) and compiles only public-key certificate and handshake verification paths.
+- `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3 AVX-512 IFMA): the IFMA path (`BackendKind::Avx512`, `mod ifma`) is strictly gated on `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]` in `vendor/curve25519-dalek/src/backend/mod.rs`. All builds pin stable Rust `1.97.1` (`rust-toolchain.toml`), `.cargo/config.toml` and `scripts/build-afrihost.sh` enforce `--cfg curve25519_dalek_backend="serial"` on `x86_64`, ARM targets `aarch64-unknown-none`, and `scripts/pc-nosimd-check.sh` verifies zero SIMD or IFMA instructions.
+- `RUSTSEC-2026-0626` (`snow` 0.9.6): used only in `mesh-noise/Cargo.toml` `[dev-dependencies]` and host-only `mesh-link/Cargo.toml`, never built into kernels or ring-3 userland images (`mesh-noise::Handshake` poisons `self.failed = true` on any error).

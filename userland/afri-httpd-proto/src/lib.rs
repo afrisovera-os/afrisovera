@@ -20,6 +20,8 @@ pub const MAX_APP_CELL: usize = 32;
 pub const MAX_APP_PATH_INFO: usize = 128;
 pub const MAX_APP_QUERY: usize = 256;
 pub const MAX_APP_BODY: usize = 4096;
+pub const MAX_WEBMAIL_BODY: usize = 16384;
+pub const MAX_COOKIE_HDR: usize = 512;
 pub const MAX_CGI_REQ: usize = 8192;
 pub const MAX_CGI_RESP: usize = 16384;
 pub const MAX_CGI_ENV: usize = 2048;
@@ -38,6 +40,17 @@ pub enum Version {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebmailAction {
+    Index,
+    Login,
+    Inbox,
+    Msg { id: u32 },
+    Send,
+    Delete,
+    Logout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteKind {
     Static,
     AcmeChallenge,
@@ -48,6 +61,9 @@ pub enum RouteKind {
         path_info_len: u8,
         query: [u8; MAX_APP_QUERY],
         query_len: u16,
+    },
+    Webmail {
+        action: WebmailAction,
     },
 }
 
@@ -79,6 +95,8 @@ pub struct RequestMeta {
     pub content_length: usize,
     pub content_type: [u8; 128],
     pub content_type_len: u8,
+    pub cookie: [u8; MAX_COOKIE_HDR],
+    pub cookie_len: u16,
 }
 
 pub fn is_valid_cell_name(cell: &[u8]) -> bool {
@@ -346,6 +364,77 @@ pub fn canonicalize_target(target: &[u8]) -> Result<CanonPath, u16> {
         }
     }
 
+    // Check Dira Webmail routes: `/webmail`, `/webmail/login`, `/webmail/inbox`,
+    // `/webmail/msg?id=<1..=4096>`, `/webmail/send`, `/webmail/delete`, `/webmail/logout`.
+    if segs[0] == b"webmail" {
+        let action = match nseg {
+            1 => {
+                if !raw_query.is_empty() {
+                    return Err(400);
+                }
+                WebmailAction::Index
+            }
+            2 => match segs[1] {
+                b"login" => {
+                    if !raw_query.is_empty() {
+                        return Err(400);
+                    }
+                    WebmailAction::Login
+                }
+                b"inbox" => {
+                    if !raw_query.is_empty() {
+                        return Err(400);
+                    }
+                    WebmailAction::Inbox
+                }
+                b"msg" => {
+                    let Some(id_raw) = raw_query.strip_prefix(b"id=") else {
+                        return Err(400);
+                    };
+                    if id_raw.is_empty() || id_raw.len() > 5 || !id_raw.iter().all(|b| b.is_ascii_digit()) {
+                        return Err(400);
+                    }
+                    let mut id = 0u32;
+                    for &b in id_raw {
+                        id = id.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u32)).ok_or(400u16)?;
+                    }
+                    if id == 0 || id > 4096 {
+                        return Err(400);
+                    }
+                    WebmailAction::Msg { id }
+                }
+                b"send" => {
+                    if !raw_query.is_empty() {
+                        return Err(400);
+                    }
+                    WebmailAction::Send
+                }
+                b"delete" => {
+                    if !raw_query.is_empty() {
+                        return Err(400);
+                    }
+                    WebmailAction::Delete
+                }
+                b"logout" => {
+                    if !raw_query.is_empty() {
+                        return Err(400);
+                    }
+                    WebmailAction::Logout
+                }
+                _ => return Err(404),
+            },
+            _ => return Err(404),
+        };
+        let copy_len = rel.len().min(MAX_CANON_PATH);
+        let mut out = CanonPath {
+            kind: RouteKind::Webmail { action },
+            bytes: [0u8; MAX_CANON_PATH],
+            len: copy_len,
+        };
+        out.bytes[..copy_len].copy_from_slice(&rel[..copy_len]);
+        return Ok(out);
+    }
+
     // Check AfriGate dynamic cell route: `/app/<cell>[/<path_info>][?<query>]`.
     if segs[0] == b"app" {
         if nseg < 2 {
@@ -481,8 +570,28 @@ pub fn parse_request(buf: &[u8]) -> ParseStatus {
         Ok(p) => p,
         Err(code) => return ParseStatus::Reject(code),
     };
-    if matches!(method, Method::Post) && !matches!(path.kind, RouteKind::AppCell { .. }) {
-        return ParseStatus::Reject(405);
+    match path.kind {
+        RouteKind::Static | RouteKind::AcmeChallenge => {
+            if matches!(method, Method::Post) {
+                return ParseStatus::Reject(405);
+            }
+        }
+        RouteKind::AppCell { .. } => {}
+        RouteKind::Webmail { action } => match action {
+            WebmailAction::Login
+            | WebmailAction::Send
+            | WebmailAction::Delete
+            | WebmailAction::Logout => {
+                if !matches!(method, Method::Post) {
+                    return ParseStatus::Reject(405);
+                }
+            }
+            WebmailAction::Index | WebmailAction::Inbox | WebmailAction::Msg { .. } => {
+                if matches!(method, Method::Post) {
+                    return ParseStatus::Reject(405);
+                }
+            }
+        },
     }
 
     let mut pos = first_end + 2;
@@ -494,6 +603,8 @@ pub fn parse_request(buf: &[u8]) -> ParseStatus {
     let mut cl_val = 0u64;
     let mut content_type = [0u8; 128];
     let mut content_type_len = 0u8;
+    let mut cookie = [0u8; MAX_COOKIE_HDR];
+    let mut cookie_len = 0u16;
     let mut conn_close = matches!(version, Version::Http10);
     let mut conn_keep = false;
 
@@ -552,6 +663,11 @@ pub fn parse_request(buf: &[u8]) -> ParseStatus {
                 content_type[..val.len()].copy_from_slice(val);
                 content_type_len = val.len() as u8;
             }
+        } else if eq_ignore_ascii_case(name, b"cookie") {
+            if cookie_len == 0 && !val.is_empty() && val.len() <= cookie.len() {
+                cookie[..val.len()].copy_from_slice(val);
+                cookie_len = val.len() as u16;
+            }
         } else if eq_ignore_ascii_case(name, b"connection") {
             if contains_token_ci(val, b"close") {
                 conn_close = true;
@@ -575,7 +691,11 @@ pub fn parse_request(buf: &[u8]) -> ParseStatus {
         return ParseStatus::Reject(400);
     }
     if matches!(method, Method::Post) {
-        if cl_val > MAX_APP_BODY as u64 {
+        let cap = match path.kind {
+            RouteKind::Webmail { .. } => MAX_WEBMAIL_BODY as u64,
+            _ => MAX_APP_BODY as u64,
+        };
+        if cl_val > cap {
             return ParseStatus::Reject(413);
         }
     } else if cl_val != 0 {
@@ -594,6 +714,8 @@ pub fn parse_request(buf: &[u8]) -> ParseStatus {
         content_length: cl_val as usize,
         content_type,
         content_type_len,
+        cookie,
+        cookie_len,
     })
 }
 
@@ -604,6 +726,9 @@ pub fn content_type_for(path: &CanonPath) -> &'static str {
     }
     if matches!(path.kind, RouteKind::AppCell { .. }) {
         return "application/octet-stream";
+    }
+    if matches!(path.kind, RouteKind::Webmail { .. }) {
+        return "text/html; charset=utf-8";
     }
     let s = path.as_bytes();
     if s.ends_with(b".html") || s.ends_with(b".htm") {
@@ -623,7 +748,11 @@ pub fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -1326,4 +1455,471 @@ pub fn parse_cgi_response(raw: &[u8]) -> Result<CgiResponse<'_>, u16> {
         content_type,
         body: &raw[body_start..],
     })
+}
+
+// ---------------------------------------------------------------------------
+// Sovereign Dira Webmail Security, HTML Escaping, Form, & Loopback Helpers (SC-8c)
+// ---------------------------------------------------------------------------
+
+pub const WEBMAIL_CSP: &[u8] =
+    b"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+
+pub fn validate_no_crlf_nul(s: &[u8]) -> bool {
+    !s.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n')
+}
+
+/// Escape `&`, `<`, `>`, `"`, `'` and strip ASCII control bytes (except `\n` and `\t`).
+/// Returns `None` if `dst` is too small.
+pub fn html_escape(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    for &b in src {
+        if (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7F {
+            continue;
+        }
+        let rep: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#39;",
+            _ => {
+                if pos >= dst.len() {
+                    return None;
+                }
+                dst[pos] = b;
+                pos += 1;
+                continue;
+            }
+        };
+        if pos + rep.len() > dst.len() {
+            return None;
+        }
+        dst[pos..pos + rep.len()].copy_from_slice(rep);
+        pos += rep.len();
+    }
+    Some(pos)
+}
+
+/// Bounded HTML entity escape that truncates cleanly at entity boundaries when `dst` fills.
+pub fn html_escape_trunc(src: &[u8], dst: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    for &b in src {
+        if (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7F {
+            continue;
+        }
+        let rep: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#39;",
+            _ => {
+                if pos >= dst.len() {
+                    break;
+                }
+                dst[pos] = b;
+                pos += 1;
+                continue;
+            }
+        };
+        if pos + rep.len() > dst.len() {
+            break;
+        }
+        dst[pos..pos + rep.len()].copy_from_slice(rep);
+        pos += rep.len();
+    }
+    // Avoid splitting a multi-byte UTF-8 sequence at the end.
+    while pos > 0 && (dst[pos - 1] & 0xC0) == 0x80 {
+        pos -= 1;
+    }
+    if pos > 0 && dst[pos - 1] >= 0xC0 {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Format an HTTP/1.1 `308 Permanent Redirect` from `:80` to `https://<host><raw_path>`
+/// without reading credentials.
+pub fn format_webmail_redirect_308(out: &mut [u8], host: &[u8], raw_path: &[u8]) -> Option<usize> {
+    if !valid_host_value(host)
+        || raw_path.is_empty()
+        || raw_path[0] != b'/'
+        || raw_path.len() > MAX_URI_BYTES
+        || !raw_path.iter().all(|&b| (0x21..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    let mut pos = 0usize;
+    push_bytes(
+        out,
+        &mut pos,
+        b"HTTP/1.1 308 Permanent Redirect\r\nLocation: https://",
+    )?;
+    push_bytes(out, &mut pos, host)?;
+    push_bytes(out, &mut pos, raw_path)?;
+    push_bytes(
+        out,
+        &mut pos,
+        b"\r\nContent-Length: 0\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+    )?;
+    Some(pos)
+}
+
+/// Format `/webmail` HTTP/1.1 response headers with strict CSP, `nosniff`, `no-store`,
+/// `Referrer-Policy: no-referrer`, and optional `Set-Cookie` / `Location`.
+pub fn format_webmail_response_headers(
+    out: &mut [u8],
+    status: u16,
+    content_type: &str,
+    content_len: u64,
+    set_cookie: Option<&[u8]>,
+    location: Option<&[u8]>,
+    keep_alive: bool,
+) -> Option<usize> {
+    if !validate_no_crlf_nul(content_type.as_bytes()) {
+        return None;
+    }
+    let mut pos = 0usize;
+    push_bytes(out, &mut pos, b"HTTP/1.1 ")?;
+    push_u64(out, &mut pos, status as u64)?;
+    push_bytes(out, &mut pos, b" ")?;
+    push_bytes(out, &mut pos, reason_phrase(status).as_bytes())?;
+    push_bytes(out, &mut pos, b"\r\nContent-Type: ")?;
+    push_bytes(out, &mut pos, content_type.as_bytes())?;
+    push_bytes(out, &mut pos, b"\r\nContent-Length: ")?;
+    push_u64(out, &mut pos, content_len)?;
+    push_bytes(out, &mut pos, b"\r\nContent-Security-Policy: ")?;
+    push_bytes(out, &mut pos, WEBMAIL_CSP)?;
+    push_bytes(
+        out,
+        &mut pos,
+        b"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY",
+    )?;
+    if let Some(loc) = location {
+        if !validate_no_crlf_nul(loc) || loc.is_empty() {
+            return None;
+        }
+        push_bytes(out, &mut pos, b"\r\nLocation: ")?;
+        push_bytes(out, &mut pos, loc)?;
+    }
+    if let Some(ck) = set_cookie {
+        if !validate_no_crlf_nul(ck) || ck.is_empty() {
+            return None;
+        }
+        push_bytes(out, &mut pos, b"\r\nSet-Cookie: ")?;
+        push_bytes(out, &mut pos, ck)?;
+    }
+    push_bytes(out, &mut pos, b"\r\nConnection: ")?;
+    if keep_alive {
+        push_bytes(out, &mut pos, b"keep-alive\r\n\r\n")?;
+    } else {
+        push_bytes(out, &mut pos, b"close\r\n\r\n")?;
+    }
+    Some(pos)
+}
+
+fn decode_form_component(src: &[u8], dst: &mut [u8]) -> Result<usize, ()> {
+    let mut i = 0usize;
+    let mut pos = 0usize;
+    while i < src.len() {
+        let b = match src[i] {
+            b'+' => {
+                i += 1;
+                b' '
+            }
+            b'%' => {
+                if i + 2 >= src.len() {
+                    return Err(());
+                }
+                let hi = hex_val(src[i + 1]).ok_or(())?;
+                let lo = hex_val(src[i + 2]).ok_or(())?;
+                i += 3;
+                (hi << 4) | lo
+            }
+            c => {
+                i += 1;
+                c
+            }
+        };
+        if pos >= dst.len() {
+            return Err(());
+        }
+        dst[pos] = b;
+        pos += 1;
+    }
+    Ok(pos)
+}
+
+/// Extract and decode `key` from `application/x-www-form-urlencoded` body.
+/// Returns `Ok(Some(len))` if found, `Ok(None)` if absent, `Err(())` if malformed or oversized.
+pub fn decode_form_field(body: &[u8], key: &[u8], out: &mut [u8]) -> Result<Option<usize>, ()> {
+    if body.len() > MAX_WEBMAIL_BODY {
+        return Err(());
+    }
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let mut kbuf = [0u8; 64];
+    let mut found: Option<usize> = None;
+    for pair in body.split(|&b| b == b'&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (rk, rv) = match pair.iter().position(|&b| b == b'=') {
+            Some(eq) => (&pair[..eq], &pair[eq + 1..]),
+            None => (pair, &[][..]),
+        };
+        let klen = decode_form_component(rk, &mut kbuf)?;
+        if &kbuf[..klen] == key {
+            let vlen = decode_form_component(rv, out)?;
+            found = Some(vlen);
+        } else {
+            // Still validate syntax of non-selected fields by streaming through a dummy cap check.
+            let mut i = 0usize;
+            while i < rv.len() {
+                if rv[i] == b'%' {
+                    if i + 2 >= rv.len() {
+                        return Err(());
+                    }
+                    let _ = hex_val(rv[i + 1]).ok_or(())?;
+                    let _ = hex_val(rv[i + 2]).ok_or(())?;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Extract cookie value for `name` from a `Cookie:` header value (`k1=v1; k2=v2`).
+pub fn extract_cookie_value<'a>(cookie_hdr: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    for part in cookie_hdr.split(|&b| b == b';') {
+        let trimmed = trim_ows(part);
+        let Some(eq) = trimmed.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let k = trim_ows(&trimmed[..eq]);
+        let v = trim_ows(&trimmed[eq + 1..]);
+        if k == name && !v.is_empty() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Validate a mailbox address (`local@domain`) with zero CR/LF/NUL/angle/whitespace.
+pub fn validate_email_addr_simple(addr: &[u8]) -> bool {
+    if addr.is_empty() || addr.len() > 253 {
+        return false;
+    }
+    if addr.iter().any(|&b| b <= 0x20 || b >= 0x7F || matches!(b, b'<' | b'>' | b'"' | b'\\')) {
+        return false;
+    }
+    let Some(at) = addr.iter().position(|&b| b == b'@') else {
+        return false;
+    };
+    let local = &addr[..at];
+    let dom = &addr[at + 1..];
+    if local.is_empty() || dom.is_empty() || dom.contains(&b'@') {
+        return false;
+    }
+    !dom.starts_with(b".") && !dom.ends_with(b".") && !dom.windows(2).any(|w| w == b"..")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailHeaderSummary<'a> {
+    pub from: &'a [u8],
+    pub to: &'a [u8],
+    pub subject: &'a [u8],
+    pub date: &'a [u8],
+    pub body: &'a [u8],
+}
+
+/// Extract `From`, `To`, `Subject`, `Date`, and body slice from a raw RFC 5322 message.
+pub fn extract_mail_summary(raw_eml: &[u8]) -> MailHeaderSummary<'_> {
+    let mut split = raw_eml.len();
+    let mut body_off = raw_eml.len();
+    for i in 0..raw_eml.len() {
+        if i + 3 < raw_eml.len()
+            && raw_eml[i] == b'\r'
+            && raw_eml[i + 1] == b'\n'
+            && raw_eml[i + 2] == b'\r'
+            && raw_eml[i + 3] == b'\n'
+        {
+            split = i;
+            body_off = i + 4;
+            break;
+        }
+        if i + 1 < raw_eml.len() && raw_eml[i] == b'\n' && raw_eml[i + 1] == b'\n' {
+            split = i;
+            body_off = i + 2;
+            break;
+        }
+    }
+    let hdrs = &raw_eml[..split];
+    let body = &raw_eml[body_off..];
+    let mut from: &[u8] = b"";
+    let mut to: &[u8] = b"";
+    let mut subject: &[u8] = b"";
+    let mut date: &[u8] = b"";
+    for raw_line in hdrs.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let val = trim_ows(&line[colon + 1..]);
+        if eq_ignore_ascii_case(name, b"from") && from.is_empty() {
+            from = val;
+        } else if eq_ignore_ascii_case(name, b"to") && to.is_empty() {
+            to = val;
+        } else if eq_ignore_ascii_case(name, b"subject") && subject.is_empty() {
+            subject = val;
+        } else if eq_ignore_ascii_case(name, b"date") && date.is_empty() {
+            date = val;
+        }
+    }
+    MailHeaderSummary { from, to, subject, date, body }
+}
+
+/// Parse `* <N> EXISTS` untagged IMAP response line.
+pub fn parse_imap_exists_line(line: &[u8]) -> Option<u32> {
+    let s = line.strip_prefix(b"* ")?.strip_suffix(b" EXISTS")?;
+    if s.is_empty() || s.len() > 5 || !s.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut n = 0u32;
+    for &b in s {
+        n = n.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(n.min(4096))
+}
+
+/// Parse `* <seq> FETCH (... BODY[] {<size>}` line, returning `(seq, size)`.
+pub fn parse_imap_fetch_literal_line(line: &[u8]) -> Option<(u32, usize)> {
+    let s = line.strip_prefix(b"* ")?;
+    let sp = s.iter().position(|&b| b == b' ')?;
+    let seq_b = &s[..sp];
+    if seq_b.is_empty() || seq_b.len() > 5 || !seq_b.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut seq = 0u32;
+    for &b in seq_b {
+        seq = seq.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    let rest = &s[sp + 1..];
+    if !rest.starts_with(b"FETCH (") {
+        return None;
+    }
+    let lb = rest.iter().rposition(|&b| b == b'{')?;
+    let rb = rest[lb + 1..].iter().position(|&b| b == b'}')?;
+    let sz_b = &rest[lb + 1..lb + 1 + rb];
+    if sz_b.is_empty() || sz_b.len() > 7 || !sz_b.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut sz = 0usize;
+    for &b in sz_b {
+        sz = sz.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some((seq, sz))
+}
+
+/// Parse an SMTP reply line, returning `(code, has_more_hyphen)`.
+pub fn parse_smtp_reply_code(line: &[u8]) -> Option<(u16, bool)> {
+    if line.len() < 4 || !line[..3].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code = ((line[0] - b'0') as u16) * 100
+        + ((line[1] - b'0') as u16) * 10
+        + ((line[2] - b'0') as u16);
+    let more = match line[3] {
+        b' ' => false,
+        b'-' => true,
+        _ => return None,
+    };
+    Some((code, more))
+}
+
+/// Base64 encode `src` into `dst` (used for SMTPS `AUTH PLAIN` over loopback).
+pub fn b64_encode(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let need = src.len().div_ceil(3) * 4;
+    if dst.len() < need {
+        return None;
+    }
+    let mut pos = 0usize;
+    for ch in src.chunks(3) {
+        let b0 = ch[0] as usize;
+        let b1 = ch.get(1).copied().unwrap_or(0) as usize;
+        let b2 = ch.get(2).copied().unwrap_or(0) as usize;
+        dst[pos] = T[b0 >> 2];
+        dst[pos + 1] = T[((b0 & 3) << 4) | (b1 >> 4)];
+        dst[pos + 2] = if ch.len() > 1 { T[((b1 & 0x0F) << 2) | (b2 >> 6)] } else { b'=' };
+        dst[pos + 3] = if ch.len() > 2 { T[b2 & 0x3F] } else { b'=' };
+        pos += 4;
+    }
+    Some(pos)
+}
+
+/// Format an RFC 5322 + SMTP dot-stuffed message into `out` (`From`, `To`, `Subject`, `body`, `\r\n.\r\n`).
+/// Rejects CR/LF/NUL in `from`, `to`, or `subject`, and NUL in `body`.
+pub fn format_smtp_data_msg(
+    from: &[u8],
+    to: &[u8],
+    subject: &[u8],
+    body: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if !validate_email_addr_simple(from)
+        || !validate_email_addr_simple(to)
+        || !validate_no_crlf_nul(subject)
+        || subject.len() > 512
+        || body.contains(&0)
+        || body.len() > MAX_WEBMAIL_BODY
+    {
+        return None;
+    }
+    let mut pos = 0usize;
+    push_bytes(out, &mut pos, b"From: <")?;
+    push_bytes(out, &mut pos, from)?;
+    push_bytes(out, &mut pos, b">\r\nTo: <")?;
+    push_bytes(out, &mut pos, to)?;
+    push_bytes(out, &mut pos, b">\r\nSubject: ")?;
+    push_bytes(out, &mut pos, subject)?;
+    push_bytes(out, &mut pos, b"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")?;
+
+    let mut line_start = true;
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b == b'\r' {
+            if body.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            push_bytes(out, &mut pos, b"\r\n")?;
+            line_start = true;
+            continue;
+        }
+        if b == b'\n' {
+            push_bytes(out, &mut pos, b"\r\n")?;
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if line_start && b == b'.' {
+            push_bytes(out, &mut pos, b"..")?;
+        }
+        push_bytes(out, &mut pos, &[b])?;
+        line_start = false;
+        i += 1;
+    }
+    if !line_start {
+        push_bytes(out, &mut pos, b"\r\n")?;
+    }
+    push_bytes(out, &mut pos, b".\r\n")?;
+    Some(pos)
 }

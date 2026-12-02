@@ -59,7 +59,7 @@ static mut B: Bufs = Bufs {
 };
 
 /// Where Dira is and where it has been. Kept apart from `B` because an empty `Option<Loc>` is not all zero bytes:
-/// in `B` it would move the whole 150 KiB from .bss into .data, into the kernel image (the cloud runner size job, 13 Nov).
+/// in `B` it would move the whole 150 KiB from .bss into .data, into the kernel image (the cloud runner, 13 Nov).
 struct Nav {
     loc: Option<Loc>,
     hist: [Option<Loc>; HIST],

@@ -72,16 +72,17 @@ fail=0
 _f() { echo "  FAIL: $1"; fail=1; }
 grep -aqE 'KERNEL PANIC|panicked' <<< "$S" && _f "the kernel panicked"
 EP=0xffffffffffffffff
+BADH=0xfffffffffffffffe
 INVAL=0xfffffffffffffffb
 FAULT=0xfffffffffffffffc
 NAMES=("the object's address" "cell_open")
 WANT=(0x10040000000 0x0)
 for r in "the kernel canary" "a non-canonical address" "a range past the top of its stack" "a range that wraps into the kernel"; do
-    NAMES+=("AI prompt at $r" "AI reply buffer at $r" "SPEAK text at $r" "VMO_UNMAP of $r" "CELL_PUT from $r" "CELL_PUT_TEXT from $r" "DNS_A name at $r" "RANDOM_FILL into $r" "TIME_NOW into $r" "TCP_ACCEPT peer at $r" "UDP_RECV_FROM buf at $r" "UDP_RECV_FROM addr at $r" "UDP_SEND_TO buf at $r" "UDP_SEND_TO addr at $r" "VFS_STAT rel at $r" "VFS_STAT out at $r" "VFS_READ rel at $r" "VFS_READ buf at $r" "LAN_RA_SEND ra at $r" "LAN_PD_GET out at $r" "VFS_WRITE_AT rel at $r" "VFS_WRITE_AT buf at $r" "VFS_DELETE rel at $r" "VFS_LIST rel at $r" "VFS_LIST out at $r" "VFS_MKDIR rel at $r" "VFS_RENAME old at $r" "VFS_RENAME new at $r" "DNS_MX name at $r" "DNS_MX out at $r" "AFRIGATE_CALL req at $r" "AFRIGATE_CALL resp at $r")
-    WANT+=($EP $EP $EP $INVAL $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT)
+    NAMES+=("AI prompt at $r" "AI reply buffer at $r" "SPEAK text at $r" "VMO_UNMAP of $r" "CELL_PUT from $r" "CELL_PUT_TEXT from $r" "DNS_A name at $r" "RANDOM_FILL into $r" "TIME_NOW into $r" "TCP_ACCEPT peer at $r" "UDP_RECV_FROM buf at $r" "UDP_RECV_FROM addr at $r" "UDP_SEND_TO buf at $r" "UDP_SEND_TO addr at $r" "VFS_STAT rel at $r" "VFS_STAT out at $r" "VFS_READ rel at $r" "VFS_READ buf at $r" "LAN_RA_SEND ra at $r" "LAN_PD_GET out at $r" "VFS_WRITE_AT rel at $r" "VFS_WRITE_AT buf at $r" "VFS_DELETE rel at $r" "VFS_LIST rel at $r" "VFS_LIST out at $r" "VFS_MKDIR rel at $r" "VFS_RENAME old at $r" "VFS_RENAME new at $r" "DNS_MX name at $r" "DNS_MX out at $r" "AFRIGATE_CALL req at $r" "AFRIGATE_CALL resp at $r" "NET_LOCAL_IP out at $r" "VFS_STATFS out at $r" "CELL_DRAW stream at $r" "CELL_IMAGE strip at $r")
+    WANT+=($EP $EP $EP $INVAL $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT)
 done
-NAMES+=("AI reply buffer at its own read-only code page" "RANDOM_FILL into its own code page" "TIME_NOW into its own code page" "TCP_ACCEPT into its own code page" "UDP_RECV_FROM into its own code page" "VFS_STAT into its own code page" "VFS_READ into its own code page" "LAN_PD_GET into its own code page" "VFS_LIST into its own code page" "DNS_MX into its own code page" "AFRIGATE_CALL resp into its own code page" "SPEAK with DF set by the program" "the object's own unmap" "the end mark")
-WANT+=($EP $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT 0x0 0x0 0x5afe)
+NAMES+=("AI reply buffer at its own read-only code page" "RANDOM_FILL into its own code page" "TIME_NOW into its own code page" "TCP_ACCEPT into its own code page" "UDP_RECV_FROM into its own code page" "VFS_STAT into its own code page" "VFS_READ into its own code page" "LAN_PD_GET into its own code page" "VFS_LIST into its own code page" "DNS_MX into its own code page" "AFRIGATE_CALL resp into its own code page" "NET_LOCAL_IP into its own code page" "VFS_STATFS into its own code page" "CELL_DRAW with zero ptr" "CELL_DRAW with NET handle" "CELL_DRAW with bad handle" "CELL_DRAW >64KiB len" "CELL_IMAGE with zero ptr" "CELL_IMAGE with NET handle" "CELL_IMAGE with bad handle" "CELL_IMAGE >64KiB strip" "CELL_IMAGE w=1025" "CELL_IMAGE h=1025" "SPEAK with DF set by the program" "the object's own unmap" "the end mark")
+WANT+=($EP $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $FAULT $EP $BADH $INVAL $FAULT $EP $BADH $INVAL $INVAL $INVAL 0x0 0x0 0x5afe)
 mapfile -t GOT < <(grep -aoE '^\[P[0-9]\] 0x[0-9a-f]+$' <<< "$V" | cut -d' ' -f2)
 [ "${#GOT[@]}" -eq "${#WANT[@]}" ] || _f "the program printed ${#GOT[@]} results, wanted ${#WANT[@]}"
 for i in "${!WANT[@]}"; do

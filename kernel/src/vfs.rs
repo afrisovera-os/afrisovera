@@ -1800,6 +1800,10 @@ pub enum ScopeKind {
     Relay,
     Mail,
     MailKeys,
+    ClusterKeys,
+    ClusterKeysWrite,
+    DriveSync,
+    AiModels,
     AppWork { app: [u8; 32], app_len: u8 },
 }
 
@@ -1882,7 +1886,7 @@ fn resolve_scope_dir(
             dir = step_scope_dir(fs, dir, b"afrihost", create_missing)?;
             step_scope_dir(fs, dir, b"tls", create_missing)
         }
-        ScopeKind::Drive => {
+        ScopeKind::Drive | ScopeKind::DriveSync => {
             dir = step_scope_dir(fs, dir, b"srv", create_missing)?;
             step_scope_dir(fs, dir, b"drive", create_missing)
         }
@@ -1899,6 +1903,16 @@ fn resolve_scope_dir(
             dir = step_scope_dir(fs, dir, b"etc", create_missing)?;
             dir = step_scope_dir(fs, dir, b"afrihost", create_missing)?;
             step_scope_dir(fs, dir, b"mail", create_missing)
+        }
+        ScopeKind::ClusterKeys | ScopeKind::ClusterKeysWrite => {
+            dir = step_scope_dir(fs, dir, b"etc", create_missing)?;
+            dir = step_scope_dir(fs, dir, b"afrihost", create_missing)?;
+            step_scope_dir(fs, dir, b"cluster", create_missing)
+        }
+        ScopeKind::AiModels => {
+            dir = step_scope_dir(fs, dir, b"srv", create_missing)?;
+            dir = step_scope_dir(fs, dir, b"ai", create_missing)?;
+            step_scope_dir(fs, dir, b"models", create_missing)
         }
         ScopeKind::AppWork { app, app_len } => {
             let name = &app[..(app_len as usize).min(32)];
@@ -1932,9 +1946,80 @@ fn valid_rel_subpath(rel: &str) -> bool {
 }
 
 #[cfg(feature = "pc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriveRelOp {
+    StatOrRead,
+    WriteOrDelete,
+    Mkdir,
+    List,
+}
+
+#[cfg(feature = "pc")]
+fn valid_sync_hex_id(seg: &str) -> bool {
+    (16..=64).contains(&seg.len())
+        && seg.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(feature = "pc")]
+fn valid_drive_sync_rel(rel: &str, op: DriveRelOp) -> bool {
+    if !valid_rel_subpath(rel) {
+        return false;
+    }
+    let mut segs = [""; 6];
+    let mut count = 0usize;
+    for seg in rel.split('/') {
+        if count >= 6 {
+            return false;
+        }
+        segs[count] = seg;
+        count += 1;
+    }
+    if count == 0 || !valid_app_name(segs[0].as_bytes()) {
+        return false;
+    }
+    if count >= 2 && segs[1] == ".sync_tmp" {
+        if count > 3 {
+            return false;
+        }
+        if count == 2 {
+            return matches!(op, DriveRelOp::Mkdir | DriveRelOp::List);
+        }
+        let leaf = segs[2];
+        if leaf != "epochs.db" && !valid_sync_hex_id(leaf) {
+            return false;
+        }
+        return matches!(op, DriveRelOp::StatOrRead | DriveRelOp::WriteOrDelete);
+    }
+    for &seg in &segs[1..count] {
+        if seg.starts_with('.') || seg == ".sync_tmp" || seg == ".tokens.db" {
+            return false;
+        }
+    }
+    match op {
+        DriveRelOp::StatOrRead | DriveRelOp::List => true,
+        DriveRelOp::WriteOrDelete | DriveRelOp::Mkdir => count >= 2,
+    }
+}
+
+#[cfg(feature = "pc")]
+fn valid_read_subpath(scope: ScopeKind, rel: &str) -> bool {
+    if !valid_rel_subpath(rel) {
+        return false;
+    }
+    match scope {
+        ScopeKind::Drive | ScopeKind::AiModels => !rel.split('/').any(|seg| seg.starts_with('.')),
+        ScopeKind::DriveSync => valid_drive_sync_rel(rel, DriveRelOp::StatOrRead),
+        _ => true,
+    }
+}
+
+#[cfg(feature = "pc")]
 fn valid_write_subpath(scope: ScopeKind, rel: &str) -> bool {
     if !valid_rel_subpath(rel) {
         return false;
+    }
+    if matches!(scope, ScopeKind::DriveSync) {
+        return valid_drive_sync_rel(rel, DriveRelOp::WriteOrDelete);
     }
     let mut count = 0usize;
     for seg in rel.split('/') {
@@ -1956,6 +2041,9 @@ fn valid_write_subpath(scope: ScopeKind, rel: &str) -> bool {
                 && rel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }
         ScopeKind::Relay => count == 1 && rel == "epoch.dat",
+        ScopeKind::ClusterKeysWrite => {
+            count == 1 && matches!(rel, "peers.db" | "epoch.dat" | "cluster.conf" | "node.sk")
+        }
         _ => false,
     }
 }
@@ -2008,7 +2096,7 @@ fn fallback_scope_bytes(scope: ScopeKind, rel: &str) -> Result<&'static [u8], Sc
 /// Stat a regular `KIND_FILE` inside `scope` (never escapes `scope_root_parts`).
 #[cfg(feature = "pc")]
 pub fn scope_stat(scope: ScopeKind, rel: &str) -> Result<u64, ScopeErr> {
-    if !valid_rel_subpath(rel) {
+    if !valid_read_subpath(scope, rel) {
         return Err(ScopeErr::Inval);
     }
     if let Some(fs) = v1() {
@@ -2024,7 +2112,7 @@ pub fn scope_stat(scope: ScopeKind, rel: &str) -> Result<u64, ScopeErr> {
 /// Read up to `dst.len()` (`<= 4096`) bytes at `off` from a `KIND_FILE` inside `scope` via `read_at_uncached`.
 #[cfg(feature = "pc")]
 pub fn scope_read_at(scope: ScopeKind, rel: &str, off: u64, dst: &mut [u8]) -> Result<usize, ScopeErr> {
-    if !valid_rel_subpath(rel) || dst.is_empty() || dst.len() > 4096 {
+    if !valid_read_subpath(scope, rel) || dst.is_empty() || dst.len() > 4096 {
         return Err(ScopeErr::Inval);
     }
     if let Some(fs) = v1() {
@@ -2088,7 +2176,7 @@ fn scope_write_fs(need_bytes: usize) -> Result<&'static mut afrifs::Fs<KernelDis
     Ok(fs)
 }
 
-/// Write `data` (`<= 4096` B) at `off` into a regular file inside `ScopeKind::Drive`, `AcmeWrite`, `Relay`, or `AppWork`.
+/// Write `data` (`<= 4096` B) at `off` into a regular file inside `ScopeKind::Drive`, `DriveSync`, `AcmeWrite`, `Relay`, `ClusterKeysWrite`, or `AppWork`.
 /// Enforces trial-RO refusal, `heap_ok`, the mandatory 25% free-space floor, and `fs.sync()` CoW commit.
 #[cfg(feature = "pc")]
 pub fn scope_write_at(scope: ScopeKind, rel: &str, off: u64, data: &[u8]) -> Result<usize, ScopeErr> {
@@ -2100,6 +2188,16 @@ pub fn scope_write_at(scope: ScopeKind, rel: &str, off: u64, data: &[u8]) -> Res
         return Err(ScopeErr::Inval);
     }
     let fs = scope_write_fs(data.len())?;
+    if matches!(scope, ScopeKind::ClusterKeysWrite) && rel == "node.sk" {
+        if let Ok(dir) = ensure_scope_root(fs, scope) {
+            if fs.lookup(dir, b"node.sk").is_ok() {
+                return Err(ScopeErr::RoFs);
+            }
+        }
+        if off != 0 || (data.len() != 32 && data.len() != 64) {
+            return Err(ScopeErr::Inval);
+        }
+    }
     let ino = if off > 0 {
         let (ino, st) = v1_resolve_scoped(fs, scope, rel)?;
         if off > st.size {
@@ -2166,6 +2264,9 @@ pub fn scope_delete(scope: ScopeKind, rel: &str) -> Result<(), ScopeErr> {
     if fs.is_read_only() {
         return Err(ScopeErr::RoFs);
     }
+    if matches!(scope, ScopeKind::ClusterKeysWrite) && rel == "node.sk" {
+        return Err(ScopeErr::RoFs);
+    }
     let root = resolve_scope_dir(fs, scope, false)?;
     let (dir, cur_seg) = resolve_scoped_parent(fs, root, rel)?;
     let ino = fs.lookup(dir, cur_seg.as_bytes()).map_err(|_| ScopeErr::NoEnt)?;
@@ -2183,9 +2284,12 @@ pub fn scope_delete(scope: ScopeKind, rel: &str) -> Result<(), ScopeErr> {
 /// Create folder `rel` (and missing parents inside `scope`) and commit via `fs.sync()` (idempotent if already folder).
 #[cfg(feature = "pc")]
 pub fn scope_mkdir(scope: ScopeKind, rel: &str) -> Result<(), ScopeErr> {
-    if !matches!(scope, ScopeKind::Drive | ScopeKind::Mail | ScopeKind::AppWork { .. })
-        || !valid_write_subpath(scope, rel)
-    {
+    let ok = match scope {
+        ScopeKind::DriveSync => valid_drive_sync_rel(rel, DriveRelOp::Mkdir),
+        ScopeKind::Drive | ScopeKind::Mail | ScopeKind::AppWork { .. } => valid_write_subpath(scope, rel),
+        _ => false,
+    };
+    if !ok {
         return Err(ScopeErr::Inval);
     }
     let fs = scope_write_fs(0)?;
@@ -2200,12 +2304,20 @@ pub fn scope_mkdir(scope: ScopeKind, rel: &str) -> Result<(), ScopeErr> {
 /// Atomically rename `old_rel` to `new_rel` strictly inside `scope` and commit via `fs.sync()`.
 #[cfg(feature = "pc")]
 pub fn scope_rename(scope: ScopeKind, old_rel: &str, new_rel: &str) -> Result<(), ScopeErr> {
-    if !matches!(scope, ScopeKind::Drive | ScopeKind::Mail | ScopeKind::AppWork { .. })
+    if matches!(scope, ScopeKind::ClusterKeysWrite) && (old_rel == "node.sk" || new_rel == "node.sk") {
+        return Err(ScopeErr::RoFs);
+    }
+    if !matches!(scope, ScopeKind::Drive | ScopeKind::DriveSync | ScopeKind::Mail | ScopeKind::AppWork { .. })
         || !valid_write_subpath(scope, old_rel)
         || !valid_write_subpath(scope, new_rel)
         || old_rel == new_rel
     {
         return Err(ScopeErr::Inval);
+    }
+    if matches!(scope, ScopeKind::DriveSync) {
+        if old_rel.ends_with("/.sync_tmp/epochs.db") || new_rel.split('/').any(|s| s.starts_with('.')) {
+            return Err(ScopeErr::Inval);
+        }
     }
     let fs = scope_write_fs(0)?;
     let create_missing = !matches!(scope, ScopeKind::AppWork { .. });
@@ -2232,14 +2344,25 @@ pub fn scope_rename(scope: ScopeKind, old_rel: &str, new_rel: &str) -> Result<()
 /// List a folder inside `scope` (`rel == ""` lists scope root), writing `<D|F>\t<name>\t<size>\n` lines.
 #[cfg(feature = "pc")]
 pub fn scope_list(scope: ScopeKind, rel: &str, dst: &mut [u8]) -> Result<usize, ScopeErr> {
-    if matches!(scope, ScopeKind::TlsKeys | ScopeKind::MailKeys | ScopeKind::Relay)
-        || dst.is_empty()
+    if matches!(
+        scope,
+        ScopeKind::TlsKeys
+            | ScopeKind::MailKeys
+            | ScopeKind::Relay
+            | ScopeKind::ClusterKeys
+            | ScopeKind::ClusterKeysWrite
+    ) || dst.is_empty()
         || dst.len() > 4096
     {
         return Err(ScopeErr::Inval);
     }
     if !rel.is_empty() {
-        if !valid_rel_subpath(rel) || rel.split('/').any(|s| s.starts_with('.')) {
+        let ok = if matches!(scope, ScopeKind::DriveSync) {
+            valid_drive_sync_rel(rel, DriveRelOp::List)
+        } else {
+            valid_rel_subpath(rel) && !rel.split('/').any(|s| s.starts_with('.'))
+        };
+        if !ok {
             return Err(ScopeErr::Inval);
         }
     }
@@ -2731,9 +2854,9 @@ pub fn afriadmin_apply_manifest(site_conf: &[u8], zone_name: &[u8], zone_bytes: 
     afriadmin_remove_tree(fs, etc, b"afrihost.next", 0)?;
     let next_dir = fs.create(etc, b"afrihost.next", afrifs::KIND_FOLDER, false).map_err(map_afrifs_scope_err)?;
 
-    // Preserve tls/ and relay/ subdirectories if `/etc/afrihost` already exists.
+    // Preserve tls/, relay/, mail/, and cluster/ subdirectories if `/etc/afrihost` already exists.
     if let Ok(cur_dir) = fs.lookup(etc, b"afrihost") {
-        for sub in [b"tls".as_slice(), b"relay".as_slice()] {
+        for sub in [b"tls".as_slice(), b"relay".as_slice(), b"mail".as_slice(), b"cluster".as_slice()] {
             if let Ok(sub_ino) = fs.lookup(cur_dir, sub) {
                 let dst_sub = fs.create(next_dir, sub, afrifs::KIND_FOLDER, false).map_err(map_afrifs_scope_err)?;
                 afriadmin_copy_dir(fs, sub_ino, dst_sub, 0)?;
@@ -2928,8 +3051,12 @@ pub fn afrimail_seed_v1() -> bool {
         (b"opt/afrisovera/test-mail-users", b"users.auth"),
     ];
     let mut wrote_any = false;
+    let mut mail_pin: Option<[u8; 32]> = None;
     for (fw_name, fname) in items {
         if let Some(n) = crate::qemu::fw_cfg_read_file(fw_name, &mut buf) {
+            if fname == b"cert.der" && n > 0 {
+                mail_pin = Some(crate::sha256::digest(&buf[..n]));
+            }
             let ino = match fs.lookup(mdir, fname) {
                 Ok(i) => Ok(i),
                 Err(_) => fs.create(mdir, fname, afrifs::KIND_FILE, false),
@@ -2942,6 +3069,23 @@ pub fn afrimail_seed_v1() -> bool {
             }
         }
     }
+    let mut pin_override = [0u8; 32];
+    if crate::qemu::fw_cfg_read_file(b"opt/afrisovera/test-mail-cert-sha256", &mut pin_override) == Some(32) {
+        mail_pin = Some(pin_override);
+    }
+    if let Some(pin) = mail_pin {
+        if let Ok(tdir) = ensure_scope_root(fs, ScopeKind::TlsKeys) {
+            let ino = match fs.lookup(tdir, b"mail_cert.sha256") {
+                Ok(i) => Ok(i),
+                Err(_) => fs.create(tdir, b"mail_cert.sha256", afrifs::KIND_FILE, false),
+            };
+            if let Ok(ino) = ino {
+                let _ = fs.set_size(ino, 0);
+                let _ = fs.write_all(ino, &pin);
+            }
+        }
+    }
+    crate::drbg::wipe(&mut pin_override);
     crate::drbg::wipe(&mut buf);
     if !wrote_any {
         return false;
@@ -2988,6 +3132,134 @@ pub fn afrimail_seed_fill75_v1() -> bool {
         if step % 64 == 0 && fs.sync().is_err() {
             return false;
         }
+    }
+    fs.sync().is_ok()
+}
+
+/// Query mounted `afrifs` V3 volume `(area_blocks, free_blocks)` for `SYS_VFS_STATFS` (`97`).
+#[cfg(feature = "pc")]
+pub fn scope_statfs(_scope: ScopeKind) -> Result<(u64, u64), ScopeErr> {
+    let Some(fs) = v1() else {
+        return Err(ScopeErr::NoEnt);
+    };
+    let info = fs.fs_info();
+    Ok((info.area_blocks, info.free_blocks))
+}
+
+/// Test-rig helper (`opt/afrisovera/test-grants` only): seed `/etc/afrihost/cluster/`,
+/// `/srv/drive/backup/` test data, `.tokens.db` sentinel, deterministic 1-chunk mutation, or 75% disk fill.
+#[cfg(feature = "pc")]
+pub fn afrisync_seed_v1(arg: &str) -> bool {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        return false;
+    }
+    let Some(fs) = v1() else {
+        return false;
+    };
+    fs.now_ns = now_ns();
+    if arg == "fill75" {
+        return afrihost_seed_fill75_v1();
+    }
+    let Ok(drv_dir) = ensure_scope_root(fs, ScopeKind::DriveSync) else {
+        return false;
+    };
+    let Ok(bdir) = step_scope_dir(fs, drv_dir, b"backup", true) else {
+        return false;
+    };
+    if arg == "data" || arg == "mutate1" || arg == "mutate2" {
+        if arg == "data" {
+            let Ok(tok_ino) = fs.create(bdir, b".tokens.db", afrifs::KIND_FILE, false) else {
+                return false;
+            };
+            let _ = fs.set_size(tok_ino, 0);
+            if fs.write_all(tok_ino, b"secret-share-token\n").is_err() {
+                return false;
+            }
+            let Ok(n_ino) = fs.create(bdir, b"notes.txt", afrifs::KIND_FILE, false) else {
+                return false;
+            };
+            let _ = fs.set_size(n_ino, 0);
+            let mut notes = [b'N'; 4096];
+            notes[..24].copy_from_slice(b"AfriSync notes.txt v1!\n\n");
+            if fs.write_all(n_ino, &notes).is_err() {
+                return false;
+            }
+            let Ok(p_ino) = fs.create(bdir, b"photo.bin", afrifs::KIND_FILE, false) else {
+                return false;
+            };
+            let _ = fs.set_size(p_ino, 0);
+            let mut blk = [0u8; 4096];
+            for ch in 0..8usize {
+                for s in 0..16usize {
+                    let val = ((ch * 17 + s * 3 + 0x21) & 0xFF) as u8;
+                    blk.fill(val);
+                    blk[0] = b'C';
+                    blk[1] = b'0' + ch as u8;
+                    let off = ((ch * 65536) + (s * 4096)) as u64;
+                    if fs.write_at(p_ino, off, &blk).is_err() {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            let Ok(p_ino) = fs.lookup(bdir, b"photo.bin") else {
+                return false;
+            };
+            let mut blk = [0u8; 4096];
+            if arg == "mutate1" {
+                if fs.read_at(p_ino, 3 * 65536, &mut blk).is_err() {
+                    return false;
+                }
+                blk[0] = b'M';
+                blk[42] ^= 0x5A;
+                if fs.write_at(p_ino, 3 * 65536, &blk).is_err() {
+                    return false;
+                }
+            } else {
+                // Mutate all 8 chunks so a mid-transfer drop at 205 KiB catches chunk ~3/8.
+                for ch in 0..8u64 {
+                    if fs.read_at(p_ino, ch * 65536, &mut blk).is_err() {
+                        return false;
+                    }
+                    blk[0] = b'K';
+                    blk[42] ^= (0x33u8).wrapping_add(ch as u8);
+                    if fs.write_at(p_ino, ch * 65536, &blk).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        return fs.sync().is_ok();
+    }
+
+    let Ok(cdir) = ensure_scope_root(fs, ScopeKind::ClusterKeys) else {
+        return false;
+    };
+    let mut buf = [0u8; 2048];
+    let items: [(&[u8], &[u8]); 4] = [
+        (b"opt/afrisovera/test-sync-sk", b"node.sk"),
+        (b"opt/afrisovera/test-sync-peers", b"peers.db"),
+        (b"opt/afrisovera/test-sync-sealkey", b"seal.key"),
+        (b"opt/afrisovera/test-sync-conf", b"sync.conf"),
+    ];
+    let mut wrote_any = false;
+    for (fw_name, fname) in items {
+        if let Some(n) = crate::qemu::fw_cfg_read_file(fw_name, &mut buf) {
+            let ino = match fs.lookup(cdir, fname) {
+                Ok(i) => Ok(i),
+                Err(_) => fs.create(cdir, fname, afrifs::KIND_FILE, false),
+            };
+            if let Ok(ino) = ino {
+                let _ = fs.set_size(ino, 0);
+                if fs.write_all(ino, &buf[..n]).is_ok() {
+                    wrote_any = true;
+                }
+            }
+        }
+    }
+    crate::drbg::wipe(&mut buf);
+    if !wrote_any {
+        return false;
     }
     fs.sync().is_ok()
 }
@@ -3087,4 +3359,199 @@ pub fn afrimail_add_user_entry(line: &str) -> Result<(), ScopeErr> {
     wr.map_err(map_afrifs_scope_err)?;
     fs.sync().map_err(map_afrifs_scope_err)?;
     Ok(())
+}
+
+#[cfg(feature = "pc")]
+fn africloud_trim_ws(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[cfg(feature = "pc")]
+fn africloud_is_hex64(s: &[u8]) -> bool {
+    s.len() == 64 && s.iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Count valid paired `v1 ` or legacy `<64_hex_pk> <ipv4>[:<port>]` entries in `/etc/afrihost/cluster/peers.db` on `v1()`.
+#[cfg(feature = "pc")]
+pub fn africloud_peer_count() -> u32 {
+    let Some(fs) = v1() else {
+        return 0;
+    };
+    let Ok((ino, st)) = v1_resolve_scoped(fs, ScopeKind::ClusterKeys, "peers.db") else {
+        return 0;
+    };
+    let want = (st.size as usize).min(4096);
+    if want == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 4096];
+    let Ok(n) = fs.read_at_uncached(ino, 0, &mut buf[..want]) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for raw_line in buf[..n].split(|&b| b == b'\n') {
+        let line = africloud_trim_ws(raw_line);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if (line.starts_with(b"v1 ") || line.starts_with(b"v1\t")) && line.len() > 70 {
+            let rest = africloud_trim_ws(&line[2..]);
+            if let Some(sp) = rest.iter().position(|&b| b == b' ' || b == b'\t') {
+                let tail = africloud_trim_ws(&rest[sp + 1..]);
+                if africloud_is_hex64(&rest[..sp]) && tail.len() >= 7 && tail.contains(&b'.') {
+                    count = count.saturating_add(1);
+                }
+            }
+        } else if let Some(sp) = line.iter().position(|&b| b == b' ' || b == b'\t') {
+            let tail = africloud_trim_ws(&line[sp + 1..]);
+            if africloud_is_hex64(&line[..sp]) && tail.len() >= 7 && tail.contains(&b'.') {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+/// Test-rig helper (`opt/afrisovera/test-grants` only): seed `/etc/afrihost/cluster/` from fw_cfg files if present.
+#[cfg(feature = "pc")]
+pub fn africloud_seed_v1() -> bool {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        return false;
+    }
+    let Some(fs) = v1() else {
+        return false;
+    };
+    fs.now_ns = now_ns();
+    let Ok(cdir) = ensure_scope_root(fs, ScopeKind::ClusterKeysWrite) else {
+        return false;
+    };
+    let mut buf = [0u8; 2048];
+    let items: [(&[u8], &[u8]); 4] = [
+        (b"opt/afrisovera/test-cluster-sk", b"node.sk"),
+        (b"opt/afrisovera/test-cluster-conf", b"cluster.conf"),
+        (b"opt/afrisovera/test-cluster-peers", b"peers.db"),
+        (b"opt/afrisovera/test-cluster-epoch", b"epoch.dat"),
+    ];
+    let mut wrote_any = false;
+    for (fw_name, fname) in items {
+        if let Some(n) = crate::qemu::fw_cfg_read_file(fw_name, &mut buf) {
+            let ino = match fs.lookup(cdir, fname) {
+                Ok(i) => Ok(i),
+                Err(_) => fs.create(cdir, fname, afrifs::KIND_FILE, false),
+            };
+            if let Ok(ino) = ino {
+                let _ = fs.set_size(ino, 0);
+                if fs.write_all(ino, &buf[..n]).is_ok() {
+                    wrote_any = true;
+                }
+            }
+        }
+    }
+    crate::drbg::wipe(&mut buf);
+    if !wrote_any {
+        return false;
+    }
+    fs.sync().is_ok()
+}
+
+/// Test-rig helper (`opt/afrisovera/test-grants` only): seed `/etc/afrihost/cluster/{node.sk,peers.db}`
+/// and `/srv/ai/models/asili-tiny.afriw` (`AFRIW001`), or corrupt its payload (`arg == "corrupt"`).
+#[cfg(feature = "pc")]
+pub fn afriai_seed_v1(arg: &str) -> bool {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        return false;
+    }
+    let Some(fs) = v1() else {
+        return false;
+    };
+    fs.now_ns = now_ns();
+    let Ok(mdir) = ensure_scope_root(fs, ScopeKind::AiModels) else {
+        return false;
+    };
+    if arg == "corrupt" {
+        let Ok(ino) = fs.lookup(mdir, b"asili-tiny.afriw") else {
+            return false;
+        };
+        let mut blk = [0u8; 128];
+        if fs.read_at(ino, 0, &mut blk).is_err() {
+            return false;
+        }
+        blk[64 + 10] ^= 0x55;
+        if fs.write_at(ino, 0, &blk).is_err() {
+            return false;
+        }
+        return fs.sync().is_ok();
+    }
+
+    let mut wrote_any = false;
+    let Ok(cdir) = ensure_scope_root(fs, ScopeKind::ClusterKeys) else {
+        return false;
+    };
+    let mut kbuf = [0u8; 2048];
+    for (fw_name, fname) in [
+        (b"opt/afrisovera/test-ai-sk".as_slice(), b"node.sk".as_slice()),
+        (b"opt/afrisovera/test-ai-peers".as_slice(), b"peers.db".as_slice()),
+    ] {
+        if let Some(n) = crate::qemu::fw_cfg_read_file(fw_name, &mut kbuf) {
+            let ino = match fs.lookup(cdir, fname) {
+                Ok(i) => Ok(i),
+                Err(_) => fs.create(cdir, fname, afrifs::KIND_FILE, false),
+            };
+            if let Ok(ino) = ino {
+                let _ = fs.set_size(ino, 0);
+                if fs.write_all(ino, &kbuf[..n]).is_ok() {
+                    wrote_any = true;
+                }
+            }
+        }
+    }
+    crate::drbg::wipe(&mut kbuf);
+
+    let mut mbuf = [0u8; 4160];
+    let model_len = if let Some(n) = crate::qemu::fw_cfg_read_file(b"opt/afrisovera/test-ai-model", &mut mbuf) {
+        n
+    } else {
+        // Synthesize deterministic 4 KiB quantized int8 AFRIW001 model when fw_cfg blob is omitted.
+        mbuf[0..8].copy_from_slice(b"AFRIW001");
+        mbuf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        mbuf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        mbuf[16..24].copy_from_slice(&4096u64.to_le_bytes());
+        for i in 0..4096usize {
+            mbuf[64 + i] = ((i.wrapping_mul(37).wrapping_add(11)) & 0x7F) as u8;
+        }
+        let d = crate::sha256::digest(&mbuf[64..4160]);
+        mbuf[24..56].copy_from_slice(&d);
+        4160
+    };
+    if model_len >= 64 {
+        let ino = match fs.lookup(mdir, b"asili-tiny.afriw") {
+            Ok(i) => Ok(i),
+            Err(_) => fs.create(mdir, b"asili-tiny.afriw", afrifs::KIND_FILE, false),
+        };
+        if let Ok(ino) = ino {
+            let _ = fs.set_size(ino, 0);
+            if fs.write_all(ino, &mbuf[..model_len]).is_ok() {
+                wrote_any = true;
+            }
+        }
+    }
+    crate::drbg::wipe(&mut mbuf);
+    if !wrote_any {
+        return false;
+    }
+    fs.sync().is_ok()
 }

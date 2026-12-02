@@ -99,19 +99,23 @@ pub fn attach(base: u64, w: usize, h: usize, stride: usize, bgr: bool) {
     place(MODE.load(Ordering::Relaxed));
     crate::canvas::setup(w.min(LINE_MAX), h, 0);
     ON.store(true, Ordering::Relaxed);
-    // native by default once the release budgets are met (afriui.md section 29, slice 2; the architect's Q3):
-    // until then auto keeps the blocks, and `screen info` says what native would choose
-    if AUTO_NATIVE {
+    // Auto keeps integer blocks when QEMU/firmware provides no EDID (EDID_SRC == 0), while real panels with EDID
+    // (1 or 2, e.g. HP ENVY 1920x1080) switch straight to crisp native HiDPI scaling at boot.
+    if auto_native() {
         if let Some(q) = auto_q() {
             crate::canvas::set_native(q);
         }
     }
     let s = scale(w, h);
     crate::kprintln!("[pc] screen: the {}x{} console shown on the {}x{} GOP screen at {}x", W, H, w, h, s);
-    crate::kprintln!(
-        "[pc] screen: the desktop at {}x{} logical pixels, UI scale {}x (the whole screen)",
-        crate::canvas::width(), crate::canvas::height(), crate::canvas::scale()
-    );
+    if crate::canvas::q() != 4 {
+        ui_native_line("");
+    } else {
+        crate::kprintln!(
+            "[pc] screen: the desktop at {}x{} logical pixels, UI scale {}x (the whole screen)",
+            crate::canvas::width(), crate::canvas::height(), crate::canvas::scale()
+        );
+    }
 }
 
 /// The pointer's range: the desktop's logical size while it is shown (afriui.md section 29: the pointer moves in
@@ -133,6 +137,11 @@ const AUTO_NATIVE: bool = false;
 /// protocol, 2 the discovered one.
 static mut EDID: [u8; 128] = [0; 128];
 static EDID_SRC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// True when auto scaling should select native HiDPI: either compiled on or real panel EDID is present.
+fn auto_native() -> bool {
+    AUTO_NATIVE || EDID_SRC.load(Ordering::Relaxed) != 0
+}
 
 /// Keep the panel's EDID for `auto_q` and `screen info` (boot, single core, before the screen attaches).
 pub fn set_edid(b: &[u8; 128], src: u8) {
@@ -194,6 +203,8 @@ fn info_scale() {
         Why::Rule(p) => crate::fmtbuf::render_lossy(&mut because, format_args!("the pixel rule ({} pixels an inch is outside 60 to 400)", p)).0,
     };
     let blocks = auto_q().is_none();
+    let edid_auto = EDID_SRC.load(Ordering::Relaxed) != 0;
+    let auto_nat = auto_native();
     crate::kprintln!(
         "screen: EDID from {}: {}{}; auto: {}",
         from,
@@ -201,43 +212,117 @@ fn info_scale() {
         size,
         if blocks {
             "blocks (the screen is bigger than the canvas)"
+        } else if edid_auto {
+            "native (EDID)"
         } else if AUTO_NATIVE {
             "native"
         } else {
-            "blocks until the release budgets are met (screen ui 1 to 2 chooses native)"
+            "blocks (no EDID; screen ui 1 to 2 chooses native)"
         }
     );
-    crate::kprintln!("screen: native would be scale {}.{:02}, from {}", q / 4, q % 4 * 25, because);
+    crate::kprintln!(
+        "screen: native {} scale {}.{:02}, from {}",
+        if auto_nat && !blocks { "is" } else { "would be" },
+        q / 4,
+        q % 4 * 25,
+        because
+    );
+}
+
+static UI_CHOICE: AtomicU8 = AtomicU8::new(0); // 0=auto, 1=1x, 2=1.25x, 3=1.5x, 4=1.75x, 5=2x, 6=blocks
+
+/// Active UI scale preset for Settings pills: 0 = Auto, 1 = 1x, 2 = 1.25x, 3 = 1.5x, 4 = 1.75x, 5 = 2x, 6 = blocks.
+pub fn ui_choice() -> u8 {
+    if !ON.load(Ordering::Relaxed) {
+        return 1;
+    }
+    let c = UI_CHOICE.load(Ordering::Relaxed);
+    if c == 0 {
+        return 0;
+    }
+    if c == 6 || crate::canvas::scale() > 1 {
+        return 6;
+    }
+    match crate::canvas::q() {
+        4 => 1,
+        5 => 2,
+        6 => 3,
+        7 => 4,
+        8 => 5,
+        _ => 0,
+    }
 }
 
 /// Apply a `screen ui` choice ("auto", "1" to "2" in quarters, "Nx-blocks"); false for anything else.
 fn apply_ui(arg: &str) -> bool {
-    let native = match arg {
-        "1" => Some(4),
-        "1.25" => Some(5),
-        "1.5" => Some(6),
-        "1.75" => Some(7),
-        "2" => Some(8),
-        "auto" => match auto_q() {
-            Some(q) if AUTO_NATIVE => Some(q),
-            _ => {
-                crate::canvas::set_scale(0);
-                return true;
+    let (choice, native) = match arg {
+        "1" => (1, Some(4)),
+        "1.25" => (2, Some(5)),
+        "1.5" => (3, Some(6)),
+        "1.75" => (4, Some(7)),
+        "2" => (5, Some(8)),
+        "auto" => {
+            UI_CHOICE.store(0, Ordering::Relaxed);
+            match auto_q() {
+                Some(q) if auto_native() => (0, Some(q)),
+                _ => {
+                    crate::canvas::set_scale(0);
+                    return true;
+                }
             }
-        },
-        _ => None,
+        }
+        _ => (0, None),
     };
     if let Some(q) = native {
+        UI_CHOICE.store(choice, Ordering::Relaxed);
         crate::canvas::set_native(q);
         return true;
     }
     match arg {
         "2x-blocks" | "3x-blocks" | "4x-blocks" => {
+            UI_CHOICE.store(6, Ordering::Relaxed);
             crate::canvas::set_scale((arg.as_bytes()[0] - b'0') as usize);
             true
         }
         _ => false,
     }
+}
+
+fn finish_ui_change(arg: &str) -> Option<&'static str> {
+    if !apply_ui(arg) {
+        return None;
+    }
+    let save_err = crate::config::set_ui(if arg == "auto" { None } else { Some(arg) }).err();
+    crate::desk::relayout();
+    clear(FRAME);
+    FULL.store(true, Ordering::Relaxed); // the whole desktop, at its new size
+    mark();
+    Some(save_err.unwrap_or(""))
+}
+
+/// Apply a 1-click UI scale choice from Settings ("auto", "1", "1.25", "1.5", "1.75", "2") and keep it.
+pub fn set_ui(arg: &str) -> bool {
+    if !ON.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !matches!(arg, "auto" | "1" | "1.25" | "1.5" | "1.75" | "2") {
+        return false;
+    }
+    let Some(save_err) = finish_ui_change(arg) else {
+        return false;
+    };
+    if !save_err.is_empty() {
+        crate::kprintln!("[pc] screen: the choice is used but not kept: {}", save_err);
+    }
+    crate::kprintln!(
+        "[pc] screen: ui {} ({}x{} logical, scale {}.{:02})",
+        arg,
+        crate::canvas::logical_w(),
+        crate::canvas::logical_h(),
+        crate::canvas::q() / 4,
+        crate::canvas::q() % 4 * 25
+    );
+    true
 }
 
 /// At boot, once afrisovera.conf is read: the person's own `screen ui` choice wins over auto (the architect).
@@ -308,22 +393,14 @@ fn ui_command(arg: &str) {
         }
     };
     let _ = s;
-    apply_ui(arg);
-    if let Err(why) = crate::config::set_ui(if arg == "auto" { None } else { Some(arg) }) {
-        crate::kprintln!("screen: the choice is used but not kept: {}", why);
+    let save_err = finish_ui_change(arg).unwrap_or("");
+    if !save_err.is_empty() {
+        crate::kprintln!("screen: the choice is used but not kept: {}", save_err);
     }
     if crate::canvas::q() != 4 || native.is_some() {
-        crate::desk::relayout();
-        clear(FRAME);
-        FULL.store(true, Ordering::Relaxed);
-        mark();
         ui_native_line("now ");
         return;
     }
-    crate::desk::relayout();
-    clear(FRAME);
-    FULL.store(true, Ordering::Relaxed); // the whole desktop, at its new size
-    mark();
     crate::kprintln!(
         "screen: the desktop is now {}x{} logical pixels at UI scale {}x",
         crate::canvas::width(), crate::canvas::height(), crate::canvas::scale()

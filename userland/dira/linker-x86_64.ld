@@ -1,6 +1,6 @@
 /* Dira on the PC (ring 3): linked at the PC user code VA (mmu::USER_BASE), where the kernel maps a process's code.
- * Code and read-only data only, at most 128 KiB (the code cap for a program spawned with grants, below the data page
- * at USER_BASE + 0x20000). Dira has no writable statics: its buffers live in a memory object it maps at start. The
+ * Code and read-only data only, at most 1024 KiB (the code cap for a program spawned with grants, below the data page
+ * at USER_BASE + 0x100000). Dira has no writable statics: its buffers live in a memory object it maps at start. The
  * ASSERTs make a writable static a link error instead of silently discarded bytes. */
 ENTRY(_start)
 

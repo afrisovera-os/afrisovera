@@ -285,9 +285,11 @@ pub fn intercept(line: &str) -> bool {
         "celltest3" => crate::proc::cell_test(),
         "nettest3" => crate::proc::net_test(),
         "afrihostseed" => crate::proc::afrihost_seed(_rest.trim()),
-        "afrihost" => crate::proc::afrihost_run(),
+        "afrihost" => crate::proc::afrihost_run(_rest.trim()),
         "afrimailseed" => crate::proc::afrimail_seed(_rest.trim()),
         "afrimail" => crate::proc::afrimail_run(_rest.trim()),
+        "afrisync" => crate::proc::afrisync_run(_rest.trim()),
+        "afriai" => crate::proc::afriai_run(_rest.trim()),
         "afrirelay" | "afriingress" => {
             let arg = _rest.trim();
             if arg == "seed" {
@@ -296,6 +298,7 @@ pub fn intercept(line: &str) -> bool {
                 crate::proc::afrirelay_run(arg);
             }
         }
+        "africloud" => crate::proc::africloud_run(_rest.trim()),
         "afriadmin" => crate::afriadmin::cmd(_rest.trim()),
         "afriwall" => {
             let trimmed = _rest.trim();

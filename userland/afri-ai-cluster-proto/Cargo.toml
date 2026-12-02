@@ -1,0 +1,8 @@
+[package]
+name = "afri-ai-cluster-proto"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure #![no_std] #![forbid(unsafe_code)] AfriCloud AI Cluster Job Router wire codec and AFRIW001 header parser (0 external crates)."
+
+[dependencies]

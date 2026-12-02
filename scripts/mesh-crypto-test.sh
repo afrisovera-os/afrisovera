@@ -19,43 +19,44 @@ MANIFEST_RAW_RE='^\s*(ed25519-dalek|x25519-dalek|chacha20poly1305|curve25519-dal
 
 confined() { # confined <root> -> prints every violation, returns 1 if any
     local root="$1" bad=0 hits
-    # Only kernel/src/mesh/ and ring-3 userland/afri-relay/ (ADR 0007 amendment) may name mesh_crypto, mesh_noise, or mesh_hpke.
+    # Only kernel/src/mesh/ and ring-3 userland/{afri-relay,afri-sync,afri-pair,afri-ai-cluster}/ (ADR 0007 amendments) may name mesh_crypto, mesh_noise, or mesh_hpke.
     hits="$(cd "$root" && grep -rHnE --include='*.rs' "$MESH_MOD_RE" kernel userland tools 2> /dev/null \
-            | grep -vE '^(kernel/src/mesh/|userland/afri-relay/src/)')"
+            | grep -vE '^(kernel/src/mesh/|userland/afri-relay/src/|userland/afri-sync/src/|userland/afri-pair/src/|userland/afri-ai-cluster/src/)')"
     if [ -n "$hits" ]; then
-        echo "  names mesh_crypto/mesh_noise/mesh_hpke outside kernel/src/mesh/ or userland/afri-relay/src/:"
+        echo "  names mesh_crypto/mesh_noise/mesh_hpke outside kernel/src/mesh/ or userland/{afri-relay,afri-sync,afri-pair,afri-ai-cluster}/src/:"
         echo "$hits" | sed 's/^/    /'
         bad=1
     fi
-    # Raw mesh crates may not be imported in kernel/, userland/ (except Dira M2, AfriHost SC-8b, and AfriMail SC-8c ring-3 TLS/DKIM/auth), or tools/.
+    # Raw mesh crates may not be imported in kernel/, userland/ (except Dira M2, AfriHost SC-8b, AfriMail SC-8c, AfriSync SC-3, and AfriCloud AI SC-5), or tools/.
     hits="$(cd "$root" && grep -rHnE --include='*.rs' "$RAW_CRATE_RE" kernel userland tools 2> /dev/null \
-            | grep -vE '^userland/(dira/src/tls|afri-httpd/src/tls_srv|afri-mail/src/(tls_srv|dkim|auth))\.rs:')"
+            | grep -vE '^userland/(dira/src/tls|afri-httpd/src/tls_srv|afri-mail/src/(tls_srv|dkim|auth)|afri-sync/src/main|afri-ai-cluster/src/main)\.rs:')"
     if [ -n "$hits" ]; then
-        echo "  names raw mesh crypto crates outside userland/dira/src/tls.rs, userland/afri-httpd/src/tls_srv.rs, or userland/afri-mail/src/{tls_srv,dkim,auth}.rs:"
+        echo "  names raw mesh crypto crates outside userland/dira/src/tls.rs, userland/afri-httpd/src/tls_srv.rs, userland/afri-mail/src/{tls_srv,dkim,auth}.rs, userland/afri-sync/src/main.rs, or userland/afri-ai-cluster/src/main.rs:"
         echo "$hits" | sed 's/^/    /'
         bad=1
     fi
-    # Manifests: only kernel/, mesh-noise/, mesh-hpke/, mesh-link/, userland/afri-relay/ (and excluded fuzz-host) may depend on mesh-*.
+    # Manifests: only kernel/, mesh-noise/, mesh-hpke/, mesh-link/, and userland/{afri-relay,afri-sync,afri-pair,afri-ai-cluster}/ (and excluded fuzz-host) may depend on mesh-*.
     hits="$(cd "$root" && find . -name Cargo.toml -not -path './vendor/*' -not -path './target/*' -not -path './.claude/*' \
             -not -path './build/*' -not -path './fuzz-host/Cargo.toml' -not -path './fuzz-host/fuzz/Cargo.toml' \
             -not -path './kernel/Cargo.toml' -not -path './mesh-noise/Cargo.toml' \
             -not -path './mesh-hpke/Cargo.toml' -not -path './mesh-link/Cargo.toml' \
-            -not -path './userland/afri-relay/Cargo.toml' -print0 2> /dev/null \
+            -not -path './userland/afri-relay/Cargo.toml' -not -path './userland/afri-sync/Cargo.toml' -not -path './userland/afri-pair/Cargo.toml' -not -path './userland/afri-ai-cluster/Cargo.toml' -print0 2> /dev/null \
             | xargs -0 grep -HnE "$MANIFEST_MESH_RE" 2> /dev/null)"
     if [ -n "$hits" ]; then
-        echo "  a manifest outside kernel/, mesh-*, and userland/afri-relay/ depends on mesh-crypto/mesh-noise/mesh-hpke:"
+        echo "  a manifest outside kernel/, mesh-*, and userland/{afri-relay,afri-sync,afri-pair,afri-ai-cluster}/ depends on mesh-crypto/mesh-noise/mesh-hpke:"
         echo "$hits" | sed 's/^/    /'
         bad=1
     fi
-    # Manifests: raw mesh crypto crates (and sha2) are confined to mesh-noise/, mesh-hpke/, host-only drbg-host/, and ring-3 userland/dira/, userland/afri-httpd/, and userland/afri-mail/.
+    # Manifests: raw mesh crypto crates (and sha2) are confined to mesh-noise/, mesh-hpke/, host-only drbg-host/, and ring-3 userland/dira/, userland/afri-httpd/, userland/afri-mail/, userland/afri-sync/, and userland/afri-ai-cluster/.
     hits="$(cd "$root" && find . -name Cargo.toml -not -path './vendor/*' -not -path './target/*' -not -path './.claude/*' \
             -not -path './build/*' -not -path './fuzz-host/Cargo.toml' -not -path './fuzz-host/fuzz/Cargo.toml' \
             -not -path './mesh-noise/Cargo.toml' -not -path './mesh-hpke/Cargo.toml' \
             -not -path './drbg-host/Cargo.toml' -not -path './userland/dira/Cargo.toml' \
-            -not -path './userland/afri-httpd/Cargo.toml' -not -path './userland/afri-mail/Cargo.toml' -print0 2> /dev/null \
+            -not -path './userland/afri-httpd/Cargo.toml' -not -path './userland/afri-mail/Cargo.toml' \
+            -not -path './userland/afri-sync/Cargo.toml' -not -path './userland/afri-ai-cluster/Cargo.toml' -print0 2> /dev/null \
             | xargs -0 grep -HnE "$MANIFEST_RAW_RE" 2> /dev/null)"
     if [ -n "$hits" ]; then
-        echo "  a manifest outside mesh-noise/, mesh-hpke/, drbg-host/, userland/dira/, userland/afri-httpd/, and userland/afri-mail/ depends on raw mesh crates:"
+        echo "  a manifest outside mesh-noise/, mesh-hpke/, drbg-host/, userland/dira/, userland/afri-httpd/, userland/afri-mail/, userland/afri-sync/, and userland/afri-ai-cluster/ depends on raw mesh crates:"
         echo "$hits" | sed 's/^/    /'
         bad=1
     fi
@@ -73,16 +74,22 @@ confined() { # confined <root> -> prints every violation, returns 1 if any
 selftest() {
     local d bad=0
     d="$(mktemp -d)"
-    mkdir -p "$d/kernel/src/mesh" "$d/kernel/src/pc" "$d/userland/dira/src" "$d/userland/afri-httpd/src" "$d/userland/afri-mail/src" "$d/userland/afri-mail-proto/src" "$d/userland/afri-relay/src" "$d/userland/other" "$d/tools" \
+    mkdir -p "$d/kernel/src/mesh" "$d/kernel/src/pc" "$d/userland/dira/src" "$d/userland/afri-httpd/src" "$d/userland/afri-httpd-proto/src" "$d/userland/afri-mail/src" "$d/userland/afri-mail-proto/src" "$d/userland/afri-relay/src" "$d/userland/afri-sync/src" "$d/userland/afri-sync-proto/src" "$d/userland/afri-pair/src" "$d/userland/afri-pair-proto/src" "$d/userland/afri-ai-cluster/src" "$d/userland/afri-ai-cluster-proto/src" "$d/userland/other" "$d/tools" \
              "$d/mesh-noise" "$d/mesh-hpke" "$d/mesh-link" "$d/drbg-host"
     echo 'use mesh_noise::Handshake;' > "$d/kernel/src/mesh/mod.rs"
     echo 'use mesh_noise::Handshake;' > "$d/userland/afri-relay/src/main.rs"
+    printf 'use mesh_noise::Handshake;\nuse sha2::Sha256;\n' > "$d/userland/afri-sync/src/main.rs"
+    echo 'use mesh_noise::Handshake;' > "$d/userland/afri-pair/src/main.rs"
+    printf 'use mesh_noise::Handshake;\nuse sha2::Sha256;\n' > "$d/userland/afri-ai-cluster/src/main.rs"
     echo 'use sha2::Digest;' > "$d/userland/dira/src/tls.rs"
     echo 'use ed25519_dalek::SigningKey;' > "$d/userland/afri-httpd/src/tls_srv.rs"
     echo 'use ed25519_dalek::SigningKey;' > "$d/userland/afri-mail/src/tls_srv.rs"
     echo 'use sha2::Sha256;' > "$d/userland/afri-mail/src/dkim.rs"
     echo 'use sha2::Sha256;' > "$d/userland/afri-mail/src/auth.rs"
     printf '[dependencies]\nmesh-noise = { path = "../../mesh-noise" }\n' > "$d/userland/afri-relay/Cargo.toml"
+    printf '[dependencies]\nmesh-noise = { path = "../../mesh-noise" }\nchacha20poly1305 = "=0.10.1"\nsha2 = "=0.10.9"\n' > "$d/userland/afri-sync/Cargo.toml"
+    printf '[dependencies]\nmesh-noise = { path = "../../mesh-noise" }\n' > "$d/userland/afri-pair/Cargo.toml"
+    printf '[dependencies]\nmesh-noise = { path = "../../mesh-noise" }\nsha2 = "=0.10.9"\n' > "$d/userland/afri-ai-cluster/Cargo.toml"
     printf '[dependencies]\nrustls = "=0.23.46"\ned25519-dalek = "=2.1.1"\n' > "$d/userland/afri-httpd/Cargo.toml"
     printf '[dependencies]\nrustls = "=0.23.46"\ned25519-dalek = "=2.1.1"\n' > "$d/userland/afri-mail/Cargo.toml"
     printf '[dependencies]\nmesh-crypto = { path = "../mesh-crypto" }\nmesh-noise = { path = "../mesh-noise" }\nmesh-hpke = { path = "../mesh-hpke" }\n' > "$d/kernel/Cargo.toml"
@@ -117,6 +124,30 @@ selftest() {
     echo 'use ed25519_dalek::SigningKey;' > "$d/userland/afri-mail-proto/src/lib.rs"
     if confined "$d" > /dev/null; then echo "  FAIL confinement: ed25519_dalek in afri-mail-proto not flagged"; bad=1; else echo "  ok   confinement: planted afri-mail-proto ed25519_dalek import flagged"; fi
     rm "$d/userland/afri-mail-proto/src/lib.rs"
+
+    echo 'use sha2::Sha256;' > "$d/userland/afri-sync-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: sha2 in afri-sync-proto not flagged"; bad=1; else echo "  ok   confinement: planted afri-sync-proto sha2 import flagged"; fi
+    rm "$d/userland/afri-sync-proto/src/lib.rs"
+
+    echo 'use chacha20poly1305::ChaCha20Poly1305;' > "$d/userland/afri-sync/src/sneak.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: chacha20poly1305 in afri-sync/src/sneak.rs not flagged"; bad=1; else echo "  ok   confinement: planted afri-sync non-main chacha20poly1305 import flagged"; fi
+    rm "$d/userland/afri-sync/src/sneak.rs"
+
+    echo 'use sha2::Sha256;' > "$d/userland/afri-httpd-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: sha2 in afri-httpd-proto not flagged"; bad=1; else echo "  ok   confinement: planted afri-httpd-proto sha2 import flagged"; fi
+    rm "$d/userland/afri-httpd-proto/src/lib.rs"
+
+    echo 'use mesh_noise::Handshake;' > "$d/userland/afri-pair-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: mesh_noise in afri-pair-proto not flagged"; bad=1; else echo "  ok   confinement: planted afri-pair-proto mesh_noise import flagged"; fi
+    rm "$d/userland/afri-pair-proto/src/lib.rs"
+
+    echo 'use sha2::Sha256;' > "$d/userland/afri-ai-cluster-proto/src/lib.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: sha2 in afri-ai-cluster-proto not flagged"; bad=1; else echo "  ok   confinement: planted afri-ai-cluster-proto sha2 import flagged"; fi
+    rm "$d/userland/afri-ai-cluster-proto/src/lib.rs"
+
+    echo 'use chacha20poly1305::ChaCha20Poly1305;' > "$d/userland/afri-ai-cluster/src/sneak.rs"
+    if confined "$d" > /dev/null; then echo "  FAIL confinement: chacha20poly1305 in afri-ai-cluster/src/sneak.rs not flagged"; bad=1; else echo "  ok   confinement: planted afri-ai-cluster non-main import flagged"; fi
+    rm "$d/userland/afri-ai-cluster/src/sneak.rs"
 
     mkdir -p "$d/userland/app"; printf '[dependencies]\nsha2 = "=0.10.9"\n' > "$d/userland/app/Cargo.toml"
     if confined "$d" > /dev/null; then echo "  FAIL confinement: planted sha2 manifest dep not flagged"; bad=1; else echo "  ok   confinement: planted sha2 manifest dep flagged"; fi

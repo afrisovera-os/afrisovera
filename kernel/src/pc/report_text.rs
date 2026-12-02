@@ -86,11 +86,12 @@ pub fn mask_macs(b: &mut [u8]) {
 }
 
 /// The report's whole masking, in report.rs's order: MACs to their maker half, then network names and passphrase
-/// prompts, then mail credentials and DKIM seed lines. The fuzz target report_mask runs this.
+/// prompts, then mail credentials and DKIM seed lines, then AfriCloud pairing and cluster key material. The fuzz target report_mask runs this.
 pub fn mask_all(b: &mut [u8]) {
     mask_macs(b);
     mask_wifi(b);
     mask_mail(b);
+    mask_cloud(b);
 }
 
 /// The refusal for any other address (the architect's words, 22 Nov 2026).
@@ -122,6 +123,8 @@ pub const AFRIRELAY_SAFE: [&[u8]; 4] = [b"edge", b"connector", b"seed", b"status
 pub const AFRIADMIN_SAFE: [&[u8]; 6] = [b"status", b"preview", b"confirm", b"rollback", b"seedbase", b"selftest"];
 /// The verbs of a typed `afrimail` command that never carry mailbox passwords or DKIM seeds.
 pub const AFRIMAIL_SAFE: [&[u8]; 4] = [b"status", b"serve", b"zone", b"selftest"];
+/// The verbs of a typed `africloud` command that never carry pairing codes or secret tokens.
+pub const AFRICLOUD_SAFE: [&[u8]; 4] = [b"status", b"peers", b"seed", b"selftest"];
 
 /// What separates the words of a typed line: spaces, tabs and the shell-like joiners.
 fn sep(c: u8) -> bool {
@@ -217,6 +220,13 @@ fn typed_wifi(line: &[u8]) -> Option<usize> {
             let (va, vb) = words[w + 1];
             let verb = &rest[va..vb];
             if !AFRIMAIL_SAFE.iter().any(|s| verb.eq_ignore_ascii_case(s)) {
+                return Some(p + va);
+            }
+        }
+        if rest[a..b].eq_ignore_ascii_case(b"africloud") && w + 1 < n {
+            let (va, vb) = words[w + 1];
+            let verb = &rest[va..vb];
+            if !AFRICLOUD_SAFE.iter().any(|s| verb.eq_ignore_ascii_case(s)) {
                 return Some(p + va);
             }
         }
@@ -356,6 +366,45 @@ pub fn mask_mail(b: &mut [u8]) {
             }
         } else if find_ascii_ci(line, b"afrimail").is_some()
             || find_ascii_ci(line, b"users.auth").is_some()
+        {
+            let first = line.iter().position(|&c| c == b'\'');
+            let last = line.iter().rposition(|&c| c == b'\'');
+            if let (Some(a), Some(z)) = (first, last) {
+                let stop = if z > a { i + z } else { end };
+                for c in &mut b[i + a + 1..stop] {
+                    *c = b'*';
+                }
+            }
+        }
+        i = end + 1;
+    }
+}
+
+/// Mask AfriCloud pairing codes and cluster secret tokens (`PAIR_CODE`, `CLUSTER_KEY`,
+/// `BEACON_KEY`, `node.sk`, and single-quoted payloads on `africloud`/`afri-pair` lines).
+pub fn mask_cloud(b: &mut [u8]) {
+    let mut i = 0;
+    while i < b.len() {
+        let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k);
+        let line = &b[i..end];
+        let mut mask_from: Option<usize> = None;
+        for tok in [
+            b"PAIR_CODE".as_slice(),
+            b"CLUSTER_KEY".as_slice(),
+            b"BEACON_KEY".as_slice(),
+            b"node.sk".as_slice(),
+        ] {
+            if let Some(p) = find_ascii_ci(line, tok) {
+                let after = p + tok.len();
+                mask_from = Some(mask_from.map_or(after, |cur| cur.min(after)));
+            }
+        }
+        if let Some(at) = mask_from {
+            for c in &mut b[i + at..end] {
+                *c = b'*';
+            }
+        } else if find_ascii_ci(line, b"africloud").is_some()
+            || find_ascii_ci(line, b"afri-pair").is_some()
         {
             let first = line.iter().position(|&c| c == b'\'');
             let last = line.iter().rposition(|&c| c == b'\'');

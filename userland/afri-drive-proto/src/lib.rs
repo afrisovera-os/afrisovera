@@ -361,7 +361,7 @@ pub fn canonicalize_drive_target(
         if seg.is_empty() {
             return Err(400);
         }
-        if seg == b"." || seg == b".." || seg.starts_with(b".") {
+        if seg == b"." || seg == b".." || seg == b".sync_tmp" || seg == b".tokens.db" || seg.starts_with(b".") {
             return Err(403);
         }
         if nseg >= segs.len() {
@@ -1101,7 +1101,7 @@ pub fn format_propfind_xml(
         let Some(kind) = fields.next() else { continue };
         let Some(name) = fields.next() else { continue };
         let Some(size_s) = fields.next() else { continue };
-        if name.is_empty() || name.starts_with(b".") {
+        if name.is_empty() || name == b".sync_tmp" || name == b".tokens.db" || name.starts_with(b".") {
             continue;
         }
         let is_dir = kind == b"D";

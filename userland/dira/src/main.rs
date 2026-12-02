@@ -20,6 +20,12 @@ mod html;
 mod http;
 #[path = "../../../kernel/src/dira/url.rs"]
 mod url;
+#[path = "../../../kernel/src/dira/style.rs"]
+mod style;
+#[path = "../../../kernel/src/dira/layout.rs"]
+mod layout;
+#[path = "../../../kernel/src/dira/img.rs"]
+mod img;
 // M2 (HTTPS): Dira's heap and its TLS 1.3 crypto provider (DIRA_M2_BUILD_PLAN.md)
 extern crate alloc;
 mod heap;
@@ -47,6 +53,8 @@ const SYS_TCP_SEND: u64 = 73;
 const SYS_TCP_RECV: u64 = 74;
 const SYS_TCP_CLOSE: u64 = 75;
 const SYS_DNS_A: u64 = 76;
+const SYS_CELL_DRAW: u64 = 98;
+const SYS_CELL_IMAGE: u64 = 99;
 
 const E_PERM: i64 = -1;
 const E_WOULDBLOCK: i64 = -7;
@@ -60,7 +68,12 @@ const EV_KEY: u32 = 1;
 const EV_RESIZE: u32 = 2;
 const EV_CLOSE_REQUEST: u32 = 3;
 const EV_CLOSED: u32 = 4;
+const EV_POINTER: u32 = 5;
+const EV_SCROLL: u32 = 6;
 const PAYLOAD: u32 = (1 << 28) - 1;
+const RAW_HTML_MAX: usize = 64 * 1024;
+const EXT_CSS_MAX: usize = 64 * 1024;
+const MAX_READY_IMGS: usize = 16;
 
 /// One request is at most one segment (virtio TCP_MAX_PAYLOAD).
 const REQ_MAX: usize = 512;
@@ -136,7 +149,6 @@ const MODE_TEXT: u8 = 1;
 const MODE_RIG: u8 = 2;
 const NONE_H: u8 = 0xFF;
 const NO_FILE: u32 = u32::MAX;
-const STOP_CLOSE: u32 = 1;
 const STOP_CTRLC: u32 = 2;
 
 /// What the kernel wrote at the start of the data page before Dira's first instruction (pc/dira_proc.rs, `Block`).
@@ -191,10 +203,10 @@ fn ms_now() -> u64 {
 // ------------------------------------------------------------------------------------------------ the memory --
 
 /// The one memory object: the state at its start, the stack at its end.
-const MEM: u64 = 1 << 20;
+const MEM: u64 = 2 << 20;
 /// The map area's first address: the first object mapped lands there (first fit, AFR-0001 7.6).
 const MAP_LO: u64 = USER_BASE + 0x4000_0000;
-const STATE_MAX: usize = 640 * 1024;
+const STATE_MAX: usize = 1024 * 1024;
 
 /// Rows of the wrapped page Dira can show; a longer page shows a line saying so.
 const ROWS_MAX: usize = 4096;
@@ -228,11 +240,26 @@ struct State {
     status: Buf<100>,
     typed: Buf<{ url::PATH_MAX }>,
     loc: Option<Loc>,
+    sub_resp: Resp,
     hist: [Option<Loc>; HIST],
     nhist: usize,
+    fwd: [Option<Loc>; HIST],
+    nfwd: usize,
     stop: Stop,
     stop_at: u64,
     window: bool,
+    raw_html: [u8; RAW_HTML_MAX],
+    raw_len: usize,
+    ext_css: [u8; EXT_CSS_MAX],
+    ext_css_len: usize,
+    gfx_ready_imgs: [(u16, u16, u16); MAX_READY_IMGS],
+    gfx_n_ready: usize,
+    gfx_uploaded_mask: u32,
+    doc: layout::Document,
+    gfx_scroll: u32,
+    gfx_vw: u16,
+    gfx_vh: u16,
+    gfx_dirty: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<State>() <= STATE_MAX);
@@ -285,11 +312,28 @@ extern "C" fn dira_main() -> ! {
         core::ptr::addr_of_mut!((*s).status).write(Buf::new());
         core::ptr::addr_of_mut!((*s).typed).write(Buf::new());
         core::ptr::addr_of_mut!((*s).loc).write(None);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).sub_resp), 0, 1);
+        (*s).sub_resp.reset();
         core::ptr::addr_of_mut!((*s).hist).write([None; HIST]);
         core::ptr::addr_of_mut!((*s).nhist).write(0);
+        core::ptr::addr_of_mut!((*s).fwd).write([None; HIST]);
+        core::ptr::addr_of_mut!((*s).nfwd).write(0);
         core::ptr::addr_of_mut!((*s).stop).write(Stop::No);
         core::ptr::addr_of_mut!((*s).stop_at).write(0);
         core::ptr::addr_of_mut!((*s).window).write(false);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).raw_html), 0, 1);
+        core::ptr::addr_of_mut!((*s).raw_len).write(0);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).ext_css), 0, 1);
+        core::ptr::addr_of_mut!((*s).ext_css_len).write(0);
+        core::ptr::addr_of_mut!((*s).gfx_ready_imgs).write([(0, 0, 0); MAX_READY_IMGS]);
+        core::ptr::addr_of_mut!((*s).gfx_n_ready).write(0);
+        core::ptr::addr_of_mut!((*s).gfx_uploaded_mask).write(0);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).doc), 0, 1);
+        (*s).doc.clear();
+        core::ptr::addr_of_mut!((*s).gfx_scroll).write(0);
+        core::ptr::addr_of_mut!((*s).gfx_vw).write(0);
+        core::ptr::addr_of_mut!((*s).gfx_vh).write(0);
+        core::ptr::addr_of_mut!((*s).gfx_dirty).write(true);
     }
     run();
     exit(0);
@@ -311,7 +355,8 @@ fn panic(_: &PanicInfo) -> ! {
 
 /// The heap's arena: one memory object, mapped at the first allocation (M2; the measured high-water mark is printed in
 /// Dira's diag line, and the free-heap check before an https load keeps this from running out).
-const HEAP_BYTES: u64 = 512 * 1024;
+const HEAP_BYTES: u64 = 12 * 1024 * 1024;
+const HEAP_TIERS: [u64; 4] = [HEAP_BYTES, 8 * 1024 * 1024, 4 * 1024 * 1024, 512 * 1024];
 const HEAP_SLOT_VA: u64 = DATA_VA + 4032;
 
 #[repr(C)]
@@ -326,22 +371,28 @@ unsafe fn heap_slot() -> *mut HeapSlot {
     HEAP_SLOT_VA as *mut HeapSlot
 }
 
-/// The heap, mapped on first use; None if the kernel gave no memory (then every allocation fails, plainly).
+/// The demand-paged heap (up to 12 MiB with fallback tiers), mapped on first use.
 fn heap() -> Option<&'static mut heap::Heap<'static>> {
     // SAFETY: Dira is one thread and never allocates from an interrupt; HEAP_SLOT_VA is at the top of the zeroed
-    // read-write data page, and the arena is mapped read-write for HEAP_BYTES.
+    // read-write data page, and the arena is mapped read-write for the selected tier.
     unsafe {
         let hs = &mut *heap_slot();
         if hs.heap.is_none() && !hs.failed {
-            let h = sys(SYS_VMO_CREATE, HEAP_BYTES, 0, 0, 0, 0);
-            let at = if h >= 0 { sys(SYS_VMO_MAP, h as u64, 0, HEAP_BYTES, 3, 0) } else { h };
-            if at <= 0 {
-                hs.failed = true;
-                return None;
+            for &bytes in &HEAP_TIERS {
+                let h = sys(SYS_VMO_CREATE, bytes, 0, 0, 0, 0);
+                if h < 0 {
+                    continue;
+                }
+                let at = sys(SYS_VMO_MAP, h as u64, 0, bytes, 3, 0);
+                if at > 0 {
+                    hs.base = at as usize;
+                    let mem = core::slice::from_raw_parts_mut(at as *mut u8, bytes as usize);
+                    hs.heap = Some(heap::Heap::new(mem));
+                    return hs.heap.as_mut();
+                }
             }
-            hs.base = at as usize;
-            let mem = core::slice::from_raw_parts_mut(at as *mut u8, HEAP_BYTES as usize);
-            hs.heap = Some(heap::Heap::new(mem));
+            hs.failed = true;
+            return None;
         }
         hs.heap.as_mut()
     }
@@ -594,7 +645,21 @@ fn load(start: Loc) {
                 ]),
                 Some(bytes) => {
                     s.page.reset();
-                    s.html.start(n.ends_with(b".txt"), false);
+                    let is_txt = n.ends_with(b".txt");
+                    s.raw_len = 0;
+                    if n == b"home.html" {
+                        let take = layout::START_PAGE_HTML.len().min(RAW_HTML_MAX);
+                        s.raw_html[..take].copy_from_slice(&layout::START_PAGE_HTML[..take]);
+                        s.raw_len = take;
+                    } else if is_txt {
+                        push_raw_pre(&mut s.raw_html, &mut s.raw_len, bytes);
+                        finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
+                    } else {
+                        let take = bytes.len().min(RAW_HTML_MAX);
+                        s.raw_html[..take].copy_from_slice(&bytes[..take]);
+                        s.raw_len = take;
+                    }
+                    s.html.start(is_txt, false);
                     s.html.feed(&mut s.page, bytes);
                     s.html.finish(&mut s.page);
                     page_notes();
@@ -613,6 +678,7 @@ fn load(start: Loc) {
     let mut from: Option<[u8; 4]> = None;
     let mut hops: Buf<72> = Buf::new();
     for hop in 0..=5 {
+        s.raw_len = 0;
         s.loc = Some(Loc::Net(u));
         // condition 1c (a): a secure page starts only with room for all of it, never to run out half way
         if u.https && !heap_room_for_https() {
@@ -675,7 +741,7 @@ fn load(start: Loc) {
         s.resp.reset();
         s.page.reset();
         let mut started = false;
-        let mut err: i64 = 0;
+        let mut err: i64;
         let mut tls_fail: Option<tls::TlsFail> = None;
         if u.https {
             // M2: the same dial, the same request and the same page sink, through TLS 1.3 (tls.rs)
@@ -712,13 +778,20 @@ fn load(start: Loc) {
                 }
             };
             let began = core::cell::Cell::new(false);
-            let (resp, html, page) = (&mut s.resp, &mut s.html, &mut s.page);
+            let (resp, html, page, raw_html, raw_len) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html, &mut s.raw_len);
             let sink = |bytes: &[u8]| -> bool {
                 let mut full = false;
                 let mut each = |rr: &Resp, b2: &[u8]| {
                     if !began.get() {
                         html.start(rr.kind == Kind::Text, rr.latin1);
                         began.set(true);
+                    }
+                    if rr.kind == Kind::Html {
+                        let take = b2.len().min(RAW_HTML_MAX - *raw_len);
+                        raw_html[*raw_len..*raw_len + take].copy_from_slice(&b2[..take]);
+                        *raw_len += take;
+                    } else if rr.kind == Kind::Text {
+                        push_raw_pre(raw_html, raw_len, b2);
                     }
                     html.feed(page, b2);
                     if page.cut {
@@ -759,12 +832,19 @@ fn load(start: Loc) {
                     err = r;
                     break;
                 }
-                let (resp, html, page) = (&mut s.resp, &mut s.html, &mut s.page);
+                let (resp, html, page, raw_html, raw_len) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html, &mut s.raw_len);
                 let mut full = false;
                 let mut sink = |rr: &Resp, bytes: &[u8]| {
                     if !started {
                         html.start(rr.kind == Kind::Text, rr.latin1);
                         started = true;
+                    }
+                    if rr.kind == Kind::Html && *raw_len < RAW_HTML_MAX {
+                        let take = bytes.len().min(RAW_HTML_MAX - *raw_len);
+                        raw_html[*raw_len..*raw_len + take].copy_from_slice(&bytes[..take]);
+                        *raw_len += take;
+                    } else if rr.kind == Kind::Text {
+                        push_raw_pre(raw_html, raw_len, bytes);
                     }
                     html.feed(page, bytes);
                     if page.cut {
@@ -844,6 +924,9 @@ fn load(start: Loc) {
         }
         if started {
             s.html.finish(&mut s.page);
+            if s.resp.kind == Kind::Text {
+                finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
+            }
         }
         page_notes();
         if !s.page.cut && (s.resp.cut || err == E_TOOBIG) {
@@ -1182,6 +1265,393 @@ fn draw_body(w: &Win) {
     }
 }
 
+fn push_raw_pre(dst: &mut [u8; RAW_HTML_MAX], len: &mut usize, bytes: &[u8]) {
+    if *len == 0 && RAW_HTML_MAX >= 16 {
+        dst[..5].copy_from_slice(b"<pre>");
+        *len = 5;
+    }
+    let lim = RAW_HTML_MAX.saturating_sub(6);
+    for &c in bytes {
+        let esc: &[u8] = match c {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            _ => {
+                if *len >= lim {
+                    break;
+                }
+                dst[*len] = c;
+                *len += 1;
+                continue;
+            }
+        };
+        if *len + esc.len() > lim {
+            break;
+        }
+        dst[*len..*len + esc.len()].copy_from_slice(esc);
+        *len += esc.len();
+    }
+}
+
+fn finish_raw_pre(dst: &mut [u8; RAW_HTML_MAX], len: &mut usize) {
+    if *len >= 5 && *len + 6 <= RAW_HTML_MAX && !dst[..*len].ends_with(b"</pre>") {
+        dst[*len..*len + 6].copy_from_slice(b"</pre>");
+        *len += 6;
+    }
+}
+
+fn clear_kernel_images() {
+    let s = b();
+    if s.gfx_uploaded_mask != 0 {
+        for idx in 0..32u16 {
+            if (s.gfx_uploaded_mask & (1u32 << idx)) != 0 {
+                let _ = sys(SYS_CELL_IMAGE, cell(), (idx + 1) as u64, 0, 0, 0);
+            }
+        }
+        s.gfx_uploaded_mask = 0;
+    }
+    s.ext_css_len = 0;
+    s.gfx_n_ready = 0;
+}
+
+fn draw_gfx(w: &Win) {
+    let s = b();
+    if !s.window {
+        return;
+    }
+    let sz = sys(SYS_CELL_DRAW, cell(), 0, 0, 0, 0);
+    if sz <= 0 {
+        return;
+    }
+    let vw = (sz & 0xFFFF) as u16;
+    let vh = ((sz >> 16) & 0xFFFF) as u16;
+    if vw < 120 || vh < 60 {
+        return;
+    }
+    if s.gfx_dirty || s.gfx_vw != vw {
+        s.gfx_vw = vw;
+        s.gfx_vh = vh;
+        let html_bytes: &[u8] = if s.raw_len > 0 { &s.raw_html[..s.raw_len] } else { layout::START_PAGE_HTML };
+        let css_slice = &s.ext_css[..s.ext_css_len];
+        let ready = &s.gfx_ready_imgs[..s.gfx_n_ready];
+        s.doc.parse_css_and_html(html_bytes, &[css_slice], ready, vw);
+        s.gfx_dirty = false;
+    } else {
+        s.gfx_vh = vh;
+    }
+    let mut shown = Shown::new();
+    let is_https = match &s.loc {
+        Some(Loc::Net(u)) => {
+            url::show(u, &mut shown);
+            u.https
+        }
+        Some(Loc::File(f)) => {
+            if f.get() == b"home.html" {
+                shown.push(b"dira://start");
+            } else {
+                shown.push(b"file://");
+                shown.push(f.get());
+            }
+            false
+        }
+        None => false,
+    };
+    let bar_bytes: &[u8] = if matches!(w.mode, Mode::Address) { s.typed.get() } else { shown.get() };
+    let mut stream = alloc::vec![0u8; layout::MAX_STREAM_BYTES];
+    let n = s.doc.encode_frame(bar_bytes, is_https, matches!(w.mode, Mode::Address), vw, vh, s.gfx_scroll, &mut stream);
+    if n > 0 {
+        let _ = sys(SYS_CELL_DRAW, cell(), stream.as_ptr() as u64, n as u64, 0, 0);
+    }
+}
+
+fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_bytes: usize) -> Option<alloc::vec::Vec<u8>> {
+    if block().net_h == NONE_H || raw_href.is_empty() || raw_href.starts_with(b"#") {
+        return None;
+    }
+    if raw_href.len() >= 5 && (raw_href[..5].eq_ignore_ascii_case(b"data:") || raw_href[..5].eq_ignore_ascii_case(b"javas")) {
+        return None;
+    }
+    let mut u = match base {
+        Some(b0) => match url::resolve(b0, raw_href) {
+            Ok(Some(res)) => res,
+            _ => return None,
+        },
+        None => match url::parse(raw_href) {
+            Ok(res) => res,
+            Err(_) => return None,
+        },
+    };
+    if base.is_some_and(|b0| b0.https) && !u.https {
+        return None;
+    }
+    let net = block().net_h as u64;
+    let s = b();
+    let mut from: Option<[u8; 4]> = None;
+    for _hop in 0..=3 {
+        if keys_say_stop() {
+            return None;
+        }
+        let ip = match url::ipv4(&u) {
+            Some(ip) => ip,
+            None => {
+                let host = u.host.get();
+                let r = sys(SYS_DNS_A, net, host.as_ptr() as u64, host.len() as u64, 5_000, 0);
+                if r < 0 {
+                    return None;
+                }
+                (r as u32).to_be_bytes()
+            }
+        };
+        if let Some(f) = from {
+            if !url::redirect_ok(f, ip) {
+                return None;
+            }
+        }
+        let mut req = [0u8; REQ_MAX];
+        let req_len = http::request_accept(&u, accept, &mut req)?;
+        let c = sys(SYS_TCP_DIAL, net, u32::from_be_bytes(ip) as u64, u.port as u64, 5_000, 0);
+        if c < 0 {
+            return None;
+        }
+        let conn = c as u64;
+        s.sub_resp.reset();
+        let mut out = alloc::vec::Vec::new();
+        let mut overflow = false;
+        let until = ms_now() + 8_000;
+
+        if u.https {
+            if !heap_room_for_https() {
+                sys(SYS_TCP_CLOSE, conn, 1, 0, 0, 0);
+                return None;
+            }
+            let host_s = core::str::from_utf8(u.host.get()).unwrap_or("");
+            let send = |buf: &[u8]| -> bool {
+                for ch in buf.chunks(REQ_MAX) {
+                    if sys(SYS_TCP_SEND, conn, ch.as_ptr() as u64, ch.len() as u64, 0, 0) != ch.len() as i64 {
+                        return false;
+                    }
+                }
+                true
+            };
+            let recv = |buf: &mut [u8]| -> Option<usize> {
+                loop {
+                    let want = buf.len().min(SEG);
+                    let r = sys(SYS_TCP_RECV, conn, buf.as_mut_ptr() as u64, want as u64, 50, 0);
+                    if r == E_WOULDBLOCK {
+                        if keys_say_stop() || ms_now() >= until {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if r < 0 {
+                        return None;
+                    }
+                    return Some(r as usize);
+                }
+            };
+            let resp_ref = &mut s.sub_resp;
+            let sink = |bytes: &[u8]| -> bool {
+                let mut each = |_rr: &Resp, chunk: &[u8]| {
+                    let rem = max_bytes.saturating_sub(out.len());
+                    if rem == 0 {
+                        overflow = true;
+                        return;
+                    }
+                    let take = chunk.len().min(rem);
+                    out.extend_from_slice(&chunk[..take]);
+                    if chunk.len() > take {
+                        overflow = true;
+                    }
+                };
+                resp_ref.feed_raw(bytes, &mut each) && !overflow
+            };
+            let _ = tls::https_get(host_s, &req[..req_len], send, recv, sink);
+        } else {
+            let sent = sys(SYS_TCP_SEND, conn, req.as_ptr() as u64, req_len as u64, 0, 0);
+            if sent == req_len as i64 {
+                let mut seg = [0u8; SEG];
+                loop {
+                    let r = sys(SYS_TCP_RECV, conn, seg.as_mut_ptr() as u64, SEG as u64, 50, 0);
+                    if r == 0 {
+                        break;
+                    }
+                    if r == E_WOULDBLOCK {
+                        if keys_say_stop() || ms_now() >= until {
+                            break;
+                        }
+                        continue;
+                    }
+                    if r < 0 {
+                        break;
+                    }
+                    let mut each = |_rr: &Resp, chunk: &[u8]| {
+                        let rem = max_bytes.saturating_sub(out.len());
+                        if rem == 0 {
+                            overflow = true;
+                            return;
+                        }
+                        let take = chunk.len().min(rem);
+                        out.extend_from_slice(&chunk[..take]);
+                        if chunk.len() > take {
+                            overflow = true;
+                        }
+                    };
+                    if !s.sub_resp.feed_raw(&seg[..r as usize], &mut each) || overflow {
+                        break;
+                    }
+                }
+            }
+        }
+        sys(SYS_TCP_CLOSE, conn, if overflow { 1 } else { 0 }, 0, 0, 0);
+        s.sub_resp.closed();
+
+        if s.sub_resp.redirect() {
+            let Ok(Some(next)) = url::resolve(&u, s.sub_resp.location.get()) else {
+                return None;
+            };
+            if u.https && !next.https {
+                return None;
+            }
+            from = Some(ip);
+            u = next;
+            continue;
+        }
+        if (200..300).contains(&s.sub_resp.status) && !out.is_empty() {
+            return Some(out);
+        }
+        return None;
+    }
+    None
+}
+
+fn load_graphical_assets() {
+    let s = b();
+    if !s.window || s.stop != Stop::No {
+        return;
+    }
+    let sz = sys(SYS_CELL_DRAW, cell(), 0, 0, 0, 0);
+    let vw = if sz > 0 { ((sz & 0xFFFF) as u16).max(120) } else { 640 };
+
+    let base_url = match s.loc {
+        Some(Loc::Net(u)) => Some(u),
+        _ => None,
+    };
+
+    let raw_len = s.raw_len;
+    if let Some(ref base) = base_url {
+        if raw_len > 0 {
+            let mut link_offs = [(0usize, 0usize); 4];
+            let nlinks = {
+                let html = &s.raw_html[..raw_len];
+                let mut ptrs = [&b""[..]; 4];
+                let n = layout::Document::collect_stylesheets(html, &mut ptrs);
+                let base_ptr = html.as_ptr() as usize;
+                for k in 0..n {
+                    let off = (ptrs[k].as_ptr() as usize).saturating_sub(base_ptr);
+                    link_offs[k] = (off, ptrs[k].len());
+                }
+                n
+            };
+            s.ext_css_len = 0;
+            for k in 0..nlinks {
+                if keys_say_stop() {
+                    return;
+                }
+                let (off, len) = link_offs[k];
+                let mut href_copy = alloc::vec::Vec::new();
+                href_copy.extend_from_slice(&s.raw_html[off..off + len]);
+                if let Some(css_bytes) = fetch_subresource(Some(base), &href_copy, b"text/css, */*;q=0.1", EXT_CSS_MAX) {
+                    let room = EXT_CSS_MAX.saturating_sub(s.ext_css_len);
+                    let take = css_bytes.len().min(room);
+                    s.ext_css[s.ext_css_len..s.ext_css_len + take].copy_from_slice(&css_bytes[..take]);
+                    s.ext_css_len += take;
+                    if s.ext_css_len < EXT_CSS_MAX {
+                        s.ext_css[s.ext_css_len] = b'\n';
+                        s.ext_css_len += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let html_bytes: &[u8] = if raw_len > 0 { &s.raw_html[..raw_len] } else { layout::START_PAGE_HTML };
+    s.doc.parse_css_and_html(html_bytes, &[&s.ext_css[..s.ext_css_len]], &[], vw);
+
+    let n_imgs = s.doc.nimages.min(MAX_READY_IMGS);
+    let mut live_rgbx = 0usize;
+    s.gfx_n_ready = 0;
+    for i in 0..n_imgs {
+        if keys_say_stop() {
+            break;
+        }
+        let im_id = s.doc.images[i].id;
+        let Some(src_slice) = s.doc.image_src(i) else { continue };
+        let mut src_buf = alloc::vec::Vec::new();
+        src_buf.extend_from_slice(src_slice);
+
+        let raw_img = if src_buf.len() >= 5 && src_buf[..5].eq_ignore_ascii_case(b"data:") {
+            img::decode_data_uri(&src_buf, 512 * 1024)
+        } else if let Some(ref base) = base_url {
+            fetch_subresource(Some(base), &src_buf, b"image/png, image/jpeg", 512 * 1024)
+        } else {
+            None
+        };
+        drop(src_buf);
+
+        let Some(compressed) = raw_img else { continue };
+        let decoded = img::decode(&compressed);
+        drop(compressed);
+        let Ok(dec) = decoded else { continue };
+        let px_bytes = (dec.width as usize).saturating_mul(dec.height as usize).saturating_mul(4);
+        if live_rgbx.saturating_add(px_bytes) > 8 * 1024 * 1024 {
+            continue;
+        }
+        if upload_image_strips(im_id, &dec) {
+            live_rgbx = live_rgbx.saturating_add(px_bytes);
+            if im_id >= 1 && im_id <= 32 {
+                s.gfx_uploaded_mask |= 1u32 << (im_id - 1);
+            }
+            if s.gfx_n_ready < MAX_READY_IMGS {
+                s.gfx_ready_imgs[s.gfx_n_ready] = (im_id, dec.width, dec.height);
+                s.gfx_n_ready += 1;
+            }
+        }
+    }
+    s.gfx_dirty = true;
+}
+
+/// Upload a decoded RGBX image to kernel slot `id` in <= 64 KiB strips (AFR-0001 7.10).
+fn upload_image_strips(id: u16, decoded: &img::DecodedImage) -> bool {
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        return false;
+    }
+    let row_bytes = w * 4;
+    let rows_per_strip = (65_536 / row_bytes).max(1).min(h);
+    let mut strip = alloc::vec![0u8; rows_per_strip * row_bytes];
+    let wh = (decoded.width as u64) | ((decoded.height as u64) << 16);
+    let mut row = 0usize;
+    while row < h {
+        let take = (h - row).min(rows_per_strip);
+        for r in 0..take {
+            let src = (row + r) * w;
+            let dst = r * row_bytes;
+            for c in 0..w {
+                let le = decoded.rgbx[src + c].to_le_bytes();
+                strip[dst + c * 4..dst + c * 4 + 4].copy_from_slice(&le);
+            }
+        }
+        let id_row = (id as u64) | ((row as u64) << 16);
+        let rc = sys(SYS_CELL_IMAGE, cell(), id_row, wh, strip.as_ptr() as u64, (take * row_bytes) as u64);
+        if rc < 0 {
+            return false;
+        }
+        row += take;
+    }
+    true
+}
+
 fn draw_all(w: &Win) {
     if w.cols < 10 || w.rows < 3 {
         return;
@@ -1189,23 +1659,78 @@ fn draw_all(w: &Win) {
     draw_bar(w);
     draw_body(w);
     draw_foot(w);
+    draw_gfx(w);
+}
+
+fn push_hist(stack: &mut [Option<Loc>; HIST], n: &mut usize, l: Loc) {
+    if *n == HIST {
+        stack.copy_within(1.., 0);
+        *n -= 1;
+    }
+    stack[*n] = Some(l);
+    *n += 1;
+}
+
+fn nav_back(w: &mut Win) -> bool {
+    let s = b();
+    if s.nhist == 0 {
+        set_status(&[b"nothing to go back to"]);
+        draw_foot(w);
+        return true;
+    }
+    if let Some(cur) = s.loc {
+        push_hist(&mut s.fwd, &mut s.nfwd, cur);
+    }
+    s.nhist -= 1;
+    if let Some(l) = s.hist[s.nhist].take() {
+        out(&[b"[dira] back"]);
+        return go(w, l, false);
+    }
+    true
+}
+
+fn nav_forward(w: &mut Win) -> bool {
+    let s = b();
+    if s.nfwd == 0 {
+        set_status(&[b"nothing to go forward to"]);
+        draw_foot(w);
+        return true;
+    }
+    if let Some(cur) = s.loc {
+        push_hist(&mut s.hist, &mut s.nhist, cur);
+    }
+    s.nfwd -= 1;
+    if let Some(l) = s.fwd[s.nfwd].take() {
+        out(&[b"[dira] forward"]);
+        return go(w, l, false);
+    }
+    true
+}
+
+fn nav_home(w: &mut Win) -> bool {
+    let mut name: Buf<NAME_MAX> = Buf::new();
+    name.push(b"home.html");
+    go(w, Loc::File(name), true)
 }
 
 fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
     let s = b();
     if remember {
         if let Some(cur) = s.loc {
-            if s.nhist == HIST {
-                s.hist.copy_within(1.., 0);
-                s.nhist -= 1;
-            }
-            s.hist[s.nhist] = Some(cur);
-            s.nhist += 1;
+            push_hist(&mut s.hist, &mut s.nhist, cur);
         }
+        s.fwd = [None; HIST];
+        s.nfwd = 0;
+    }
+    if s.window {
+        clear_kernel_images();
     }
     w.mode = Mode::Browse;
     s.loc = Some(to);
     s.page.reset();
+    s.raw_len = 0;
+    s.gfx_scroll = 0;
+    s.gfx_dirty = true;
     s.nrows = 0;
     w.top = 0;
     let mut shown = Shown::new();
@@ -1237,6 +1762,12 @@ fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
         Num::new(s.page.nlinks as u64).get(),
         b" links",
     ]);
+    if matches!(s.stop, Stop::Close | Stop::Quit) {
+        return false;
+    }
+    if s.window && s.stop == Stop::No {
+        load_graphical_assets();
+    }
     if matches!(s.stop, Stop::Close | Stop::Quit) {
         return false;
     }
@@ -1406,16 +1937,7 @@ fn key(w: &mut Win, k: u32) -> bool {
                     }
                 }
                 0x68 | 8 | 127 => {
-                    if s.nhist == 0 {
-                        set_status(&[b"nothing to go back to"]);
-                        draw_foot(w);
-                    } else {
-                        s.nhist -= 1;
-                        if let Some(l) = s.hist[s.nhist].take() {
-                            out(&[b"[dira] back"]);
-                            return go(w, l, false);
-                        }
-                    }
+                    return nav_back(w);
                 }
                 0x30..=0x39 => {
                     w.mode = Mode::Number;
@@ -1450,6 +1972,68 @@ fn window(target: Loc) {
         let (kind, payload) = ((ev >> 28) & 7, ev & PAYLOAD);
         match kind {
             EV_KEY => open = key(&mut w, payload),
+            EV_POINTER => {
+                let px = (payload & 0x7FF) as u16;
+                let py = ((payload >> 11) & 0x7FF) as u16;
+                let btn = ((payload >> 22) & 3) as u8;
+                let act = ((payload >> 24) & 7) as u8;
+                if act == 1 && btn == 1 {
+                    let s = b();
+                    match s.doc.hit_test(px, py, s.gfx_vw, s.gfx_vh, s.gfx_scroll) {
+                        layout::HitTarget::BackBtn => {
+                            open = nav_back(&mut w);
+                        }
+                        layout::HitTarget::ForwardBtn => {
+                            open = nav_forward(&mut w);
+                        }
+                        layout::HitTarget::ReloadBtn => {
+                            if let Some(l) = s.loc {
+                                open = go(&mut w, l, false);
+                            }
+                        }
+                        layout::HitTarget::HomeBtn => {
+                            open = nav_home(&mut w);
+                        }
+                        layout::HitTarget::UrlBar => {
+                            w.mode = Mode::Address;
+                            s.typed.clear();
+                            draw_all(&w);
+                        }
+                        layout::HitTarget::ScrollTrack(ratio) => {
+                            let body_h = s.gfx_vh.saturating_sub(layout::CHROME_H) as u32;
+                            let max_s = s.doc.doc_h.saturating_sub(body_h);
+                            s.gfx_scroll = (max_s.saturating_mul(ratio as u32)) / 1000;
+                            draw_gfx(&w);
+                        }
+                        layout::HitTarget::Link(idx) => {
+                            if let Some(href) = s.doc.href_of(idx) {
+                                let mut h: Buf<{ html::LINK_MAX }> = Buf::new();
+                                h.push(href);
+                                let resolved = match &s.loc {
+                                    Some(Loc::Net(base)) => url::resolve(base, h.get()).map(|o| o.map(Loc::Net)),
+                                    _ => parse_loc(h.get()).map(Some),
+                                };
+                                if let Ok(Some(loc)) = resolved {
+                                    open = go(&mut w, loc, true);
+                                }
+                            }
+                        }
+                        layout::HitTarget::None => {}
+                    }
+                }
+            }
+            EV_SCROLL => {
+                let notches = (payload & 0xFFFF) as u16 as i16;
+                let s = b();
+                let body_h = s.gfx_vh.saturating_sub(layout::CHROME_H) as u32;
+                let max_s = s.doc.doc_h.saturating_sub(body_h);
+                let delta = (notches as i64) * 36;
+                let next = (s.gfx_scroll as i64 + delta).clamp(0, max_s as i64) as u32;
+                if next != s.gfx_scroll {
+                    s.gfx_scroll = next;
+                    draw_gfx(&w);
+                }
+            }
             EV_RESIZE => {
                 let (c, r) = (((payload >> 14) & 0x3FFF) as usize, (payload & 0x3FFF) as usize);
                 w.cols = c.min(COLS_MAX);

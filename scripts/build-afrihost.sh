@@ -35,14 +35,14 @@ for d in mesh-crypto mesh-noise; do
     mkdir -p "$CANON/$d"
     (cd "$ROOT/$d" && tar --exclude=target -cf - .) | (cd "$CANON/$d" && tar -xf -)
 done
-for d in afri-httpd afri-httpd-proto afri-drive-proto afri-dns afri-dns-proto afri-relay afri-sni-proto afri-mail afri-mail-proto; do
+for d in afri-httpd afri-httpd-proto afri-drive-proto afri-dns afri-dns-proto afri-relay afri-sni-proto afri-mail afri-mail-proto afri-sync afri-sync-proto afri-pair afri-pair-proto afri-ai-cluster afri-ai-cluster-proto; do
     mkdir -p "$CANON/userland/$d"
     (cd "$ROOT/userland/$d" && tar --exclude=target -cf - .) | (cd "$CANON/userland/$d" && tar -xf -)
 done
 
 SOFT_CFGS="--cfg aes_force_soft --cfg polyval_force_soft --cfg poly1305_force_soft --cfg chacha20_force_soft --cfg curve25519_dalek_backend=\"serial\""
 
-for app in afri-httpd afri-dns afri-relay afri-mail; do
+for app in afri-httpd afri-dns afri-relay afri-mail afri-sync afri-pair afri-ai-cluster; do
     TDIR="$CANON/target/$app"
     LOCK_FLAG=""
     [ -f "$CANON/userland/$app/Cargo.lock" ] && LOCK_FLAG="--locked"
@@ -59,5 +59,9 @@ for app in afri-httpd afri-dns afri-relay afri-mail; do
     BYTES="$(wc -c < "$OUT/$app-x86_64.bin" | tr -d ' ')"
     HASH="$(sha256sum "$OUT/$app-x86_64.bin" | cut -d' ' -f1)"
     echo "$app: $BYTES bytes sha256=$HASH -> $OUT/$app-x86_64.bin"
-    [ "$BYTES" -le $((1024 * 1024)) ] || { echo "$app exceeds 1024 KiB cap"; exit 1; }
+    CAP_KIB=1024
+    [ "$app" = afri-sync ] && CAP_KIB=384
+    [ "$app" = afri-ai-cluster ] && CAP_KIB=384
+    [ "$app" = afri-pair ] && CAP_KIB=256
+    [ "$BYTES" -le $((CAP_KIB * 1024)) ] || { echo "$app exceeds $CAP_KIB KiB cap"; exit 1; }
 done
