@@ -143,11 +143,24 @@ fn rejects_truncated_and_bad_adler() {
 
 #[test]
 fn start_page_inline_png_data_uri_decodes() {
-    let mut doc = Box::new(dira_host::layout::Document::new());
-    doc.build_from_html(dira_host::layout::START_PAGE_HTML, 640);
-    let src = doc.image_src(0).expect("start page inline emblem");
-    let raw = img::decode_data_uri(src, 16 * 1024).expect("base64 png data URI");
+    const CREST_PNG_DATA_URI: &[u8] = b"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAmklEQVR42mM4Mc2KKogBiCWEBfCgTwf9gAi/GsIGQUwhaBYBg5BNwW8WPoMwTcFjFk6DkLWhMbCahd0gNA2YbEyzsBiEqRQrF80sdIOwKsIlgiyIYhAuZ+MRhIsjDMJlit68LDjCYxbUILjQjRVOaAjZIExZuEZqG0Q1r1EzsKkZ/dRMkNTMItTMtNQsRqhZsFGzqCW58KcKAgCDfzYDj4VESwAAAABJRU5ErkJggg==";
+    let raw = img::decode_data_uri(CREST_PNG_DATA_URI, 16 * 1024).expect("base64 png data URI");
     let dec = img::decode(&raw).expect("valid 24x24 crest PNG");
     assert_eq!((dec.width, dec.height), (24, 24));
     assert_eq!(dec.rgbx.len(), 24 * 24);
+
+    let mut doc = Box::new(dira_host::layout::Document::new());
+    doc.build_from_html(dira_host::layout::START_PAGE_HTML, 640);
+    let src = doc.image_src(0).expect("start page inline vector emblem");
+    let svg_raw = src.strip_prefix(b"data:image/svg+xml;utf8,").unwrap_or(src);
+    assert!(svg_raw.starts_with(b"<svg"), "expected inline <svg> markup");
+    let svg_dec = dira_host::svg::decode_svg_with_bg(
+        svg_raw,
+        doc.images[0].w,
+        doc.images[0].h,
+        doc.images[0].bg,
+    )
+    .expect("valid 26x26 start page vector emblem");
+    assert_eq!((svg_dec.width, svg_dec.height), (26, 26));
+    assert_eq!(svg_dec.rgbx[0] & 0x00FF_FFFF, 0x00_1D_17_14);
 }

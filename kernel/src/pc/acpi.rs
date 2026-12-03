@@ -303,6 +303,9 @@ pub fn root() -> Option<(u64, bool)> {
     unsafe { ROOT }
 }
 
+/// Maximum application processor cores tracked alongside the boot core (`MAX_CPUS >= 16`).
+pub const MAX_APS: usize = 15;
+
 /// The local-APIC id of a core other than `me`, to wake: the first one the MADT lists.
 /// Without a MADT, id 1 (QEMU's and many machines' second core); a wrong guess just means
 /// no core answers and the machine runs on one.
@@ -314,6 +317,29 @@ pub fn other_core(me: u32) -> Option<u32> {
         }
         CPUS[..NCPUS].iter().copied().find(|&id| id != me)
     }
+}
+
+/// Up to `MAX_APS` distinct local-APIC ids other than `me`, preserving MADT order.
+pub fn other_cores(me: u32) -> ([u32; MAX_APS], usize) {
+    let mut out = [0u32; MAX_APS];
+    let mut count = 0usize;
+    // SAFETY: read-only after init.
+    unsafe {
+        if !FOUND {
+            out[0] = if me != 1 { 1 } else { 0 };
+            return (out, 1);
+        }
+        for &id in &CPUS[..NCPUS] {
+            if id != me && !out[..count].contains(&id) {
+                out[count] = id;
+                count += 1;
+                if count == MAX_APS {
+                    break;
+                }
+            }
+        }
+    }
+    (out, count)
 }
 
 /// Cores the MADT lists (0 when there is no MADT).

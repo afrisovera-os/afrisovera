@@ -316,6 +316,14 @@ catalogue! {
     PichaSaved = "Saved {0}",
     CloudSvcVpn = "AfriVPN",
     AfrifindLocked = "Device locked",
+    // W18-C AfriSovera Studio IDE
+    StudioTitle = "AfriSovera Studio",
+    StudioBuildShort = "Build",
+    StudioRunShort = "Run",
+    StudioSave = "Save",
+    StudioClose = "Close",
+    StudioOutShort = "Output",
+    StudioReady = "Ready",
 }
 
 /// The text of an id in the current language (English when the language has no text for it yet).
@@ -1524,6 +1532,13 @@ static QPS: [(&str, Status); COUNT] = table(&[
     (Msg::PichaSaved, "[Šàvéd {0} ~~~]", Draft),
     (Msg::CloudSvcVpn, "[ÀfrîVPÑ ~~]", Draft),
     (Msg::AfrifindLocked, "[Dévîçé löçkéd ~~~~]", Draft),
+    (Msg::StudioTitle, "[ÀfrîŠövérà Štüdîö ~~~~~]", Draft),
+    (Msg::StudioBuildShort, "[Büîld]", Draft),
+    (Msg::StudioRunShort, "[Rüñ]", Draft),
+    (Msg::StudioSave, "[Šàvé ~]", Draft),
+    (Msg::StudioClose, "[Çlöšé ~]", Draft),
+    (Msg::StudioOutShort, "[Öütpüt]", Draft),
+    (Msg::StudioReady, "[Réàdý ~]", Draft),
 ]);
 // END qps
 

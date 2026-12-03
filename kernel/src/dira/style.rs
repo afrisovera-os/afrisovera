@@ -7,6 +7,7 @@
 
 pub const MAX_RULES: usize = 128;
 pub const MAX_SEL_LEN: usize = 48;
+pub const MAX_VARS: usize = 32;
 
 /// Display mode for a layout box.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14,6 +15,7 @@ pub enum Display {
     Block,
     Inline,
     Flex,
+    Grid,
     None,
 }
 
@@ -57,6 +59,9 @@ pub struct Style {
     pub radius: u8,
     pub width_px: u16,
     pub width_pct: u8,
+    pub width_calc_px: i16,
+    pub grid_cols: u8,
+    pub grid_min_px: u16,
     pub flex_wrap: bool,
 }
 
@@ -85,6 +90,9 @@ impl Style {
             radius: 0,
             width_px: 0,
             width_pct: 0,
+            width_calc_px: 0,
+            grid_cols: 0,
+            grid_min_px: 0,
             flex_wrap: false,
         }
     }
@@ -209,6 +217,11 @@ impl Style {
             self.pad_left = 8;
             self.pad_right = 8;
             self.radius = 6;
+            self.bold = true;
+        } else if eq_ic(tag, b"form") {
+            self.display = Display::Block;
+            self.mar_top = 6;
+            self.mar_bottom = 8;
         } else if eq_ic(tag, b"input") || eq_ic(tag, b"select") || eq_ic(tag, b"textarea") {
             self.display = Display::Inline;
             self.bg = 0xFF_FF_FF_FF;
@@ -294,13 +307,14 @@ impl Ancestor {
     }
 }
 
-/// One parsed `<style>` rule (tag, `.class`, `#id`, compound `tag.class`, or descendant `.a .b` selector).
+/// One parsed `<style>` rule (tag, `.class`, `#id`, compound `tag.class`, descendant `.a .b`, and optional `:hover`).
 #[derive(Clone, Copy)]
 pub struct Rule {
     pub sel: [u8; MAX_SEL_LEN],
     pub sel_len: u8,
     pub decls: [u8; 224],
     pub decls_len: u8,
+    pub hover_only: bool,
 }
 
 impl Rule {
@@ -310,6 +324,7 @@ impl Rule {
             sel_len: 0,
             decls: [0; 224],
             decls_len: 0,
+            hover_only: false,
         }
     }
 
@@ -322,6 +337,9 @@ impl Rule {
     }
 
     pub fn matches(&self, tag: &[u8], id: &[u8], class_list: &[u8]) -> bool {
+        if self.hover_only {
+            return false;
+        }
         let sel = trim_ascii(self.selector());
         if sel.is_empty() || sel.contains(&b':') || sel.iter().any(|b| b.is_ascii_whitespace() || *b == b'>') {
             return false;
@@ -330,6 +348,20 @@ impl Rule {
     }
 
     pub fn matches_chain(&self, tag: &[u8], id: &[u8], class_list: &[u8], ancestors: &[Ancestor]) -> bool {
+        self.matches_chain_state(tag, id, class_list, ancestors, false)
+    }
+
+    pub fn matches_chain_state(
+        &self,
+        tag: &[u8],
+        id: &[u8],
+        class_list: &[u8],
+        ancestors: &[Ancestor],
+        allow_hover: bool,
+    ) -> bool {
+        if self.hover_only != allow_hover {
+            return false;
+        }
         let sel = trim_ascii(self.selector());
         if sel.is_empty() || sel.contains(&b':') {
             return false;
@@ -412,10 +444,27 @@ fn match_compound(sel: &[u8], tag: &[u8], id: &[u8], class_list: &[u8]) -> bool 
     matched_any
 }
 
+/// A CSS custom property (`--name: value`).
+#[derive(Clone, Copy)]
+pub struct CssVar {
+    pub name: [u8; 32],
+    pub name_len: u8,
+    pub val: [u8; 64],
+    pub val_len: u8,
+}
+
+impl CssVar {
+    pub const fn empty() -> Self {
+        Self { name: [0; 32], name_len: 0, val: [0; 64], val_len: 0 }
+    }
+}
+
 /// Bounded stylesheet parsed from `<style>` blocks and external `<link rel="stylesheet">` CSS.
 pub struct Sheet {
     pub rules: [Rule; MAX_RULES],
     pub nrules: usize,
+    pub vars: [CssVar; MAX_VARS],
+    pub nvars: usize,
 }
 
 impl Sheet {
@@ -423,37 +472,102 @@ impl Sheet {
         Self {
             rules: [Rule::empty(); MAX_RULES],
             nrules: 0,
+            vars: [CssVar::empty(); MAX_VARS],
+            nvars: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.nrules = 0;
+        self.nvars = 0;
     }
 
-    /// Parse CSS rules of the form `sel1, sel2 { prop: val; ... }`, skipping comments and `@` blocks.
+    fn set_var(&mut self, name: &[u8], val: &[u8]) {
+        if name.len() < 3 || name.len() > 32 || val.is_empty() || val.len() > 64 || !name.starts_with(b"--") {
+            return;
+        }
+        for v in &mut self.vars[..self.nvars] {
+            if eq_ic(&v.name[..v.name_len as usize], name) {
+                v.val[..val.len()].copy_from_slice(val);
+                v.val_len = val.len() as u8;
+                return;
+            }
+        }
+        if self.nvars < MAX_VARS {
+            let mut cv = CssVar::empty();
+            cv.name[..name.len()].copy_from_slice(name);
+            cv.name_len = name.len() as u8;
+            cv.val[..val.len()].copy_from_slice(val);
+            cv.val_len = val.len() as u8;
+            self.vars[self.nvars] = cv;
+            self.nvars += 1;
+        }
+    }
+
+    pub fn lookup_var(&self, name: &[u8]) -> Option<&[u8]> {
+        let name = trim_ascii(name);
+        for v in &self.vars[..self.nvars] {
+            if eq_ic(&v.name[..v.name_len as usize], name) {
+                return Some(&v.val[..v.val_len as usize]);
+            }
+        }
+        None
+    }
+
+    /// Parse CSS at legacy baseline (`@` blocks skipped so single-sheet callers stay deterministic).
     pub fn parse_css(&mut self, css: &[u8]) {
+        self.parse_css_inner(css, None);
+    }
+
+    /// Parse CSS rules including `:root` custom properties, `:hover`, and `@media` blocks evaluated at `vw`.
+    pub fn parse_css_for_viewport(&mut self, css: &[u8], vw: u16) {
+        self.parse_css_inner(css, Some(vw));
+    }
+
+    fn parse_css_inner(&mut self, css: &[u8], media_vw: Option<u16>) {
         let mut i = 0usize;
         let n = css.len();
+        let mut media_stack = [true; 8];
+        let mut msp = 0usize;
         while i < n && self.nrules < MAX_RULES {
             i = skip_ws_and_comments(css, i);
             if i >= n {
                 break;
             }
+            if css[i] == b'}' {
+                if msp > 0 {
+                    msp -= 1;
+                }
+                i += 1;
+                continue;
+            }
             if css[i] == b'@' {
-                let mut depth = 0u32;
-                while i < n {
-                    if css[i] == b'{' {
-                        depth = depth.saturating_add(1);
-                    } else if css[i] == b'}' {
-                        if depth <= 1 {
-                            i += 1;
-                            break;
-                        }
-                        depth -= 1;
-                    } else if css[i] == b';' && depth == 0 {
-                        i += 1;
-                        break;
+                let at_start = i;
+                while i < n && css[i] != b'{' && css[i] != b';' {
+                    i += 1;
+                }
+                if i < n && css[i] == b'{' {
+                    let hdr = trim_ascii(&css[at_start..i]);
+                    i += 1;
+                    let is_media = media_vw.is_some() && hdr.len() >= 6 && eq_ic(&hdr[..6], b"@media");
+                    let cond_ok = if is_media { media_matches(&hdr[6..], media_vw.unwrap_or(960)) } else { false };
+                    if is_media && cond_ok && msp + 1 < media_stack.len() {
+                        msp += 1;
+                        media_stack[msp] = media_stack[msp - 1];
+                        continue;
                     }
+                    let mut depth = 1u32;
+                    while i < n && depth > 0 {
+                        if css[i] == b'{' {
+                            depth = depth.saturating_add(1);
+                        } else if css[i] == b'}' {
+                            depth -= 1;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i < n {
                     i += 1;
                 }
                 continue;
@@ -485,11 +599,24 @@ impl Sheet {
             if i < n {
                 i += 1;
             }
+            for item in body_raw.split(|&b| b == b';') {
+                let item = trim_ascii(item);
+                if item.starts_with(b"--") {
+                    if let Some(colon) = item.iter().position(|&b| b == b':') {
+                        self.set_var(trim_ascii(&item[..colon]), trim_ascii(&item[colon + 1..]));
+                    }
+                }
+            }
             for part in sel_raw.split(|&b| b == b',') {
                 if self.nrules >= MAX_RULES {
                     break;
                 }
-                let s = trim_ascii(part);
+                let mut s = trim_ascii(part);
+                let mut hover = false;
+                if s.len() > 6 && eq_ic(&s[s.len() - 6..], b":hover") {
+                    s = trim_ascii(&s[..s.len() - 6]);
+                    hover = true;
+                }
                 if s.is_empty() || s.len() > MAX_SEL_LEN || body_raw.is_empty() {
                     continue;
                 }
@@ -499,6 +626,7 @@ impl Sheet {
                 let dlen = body_raw.len().min(r.decls.len());
                 r.decls[..dlen].copy_from_slice(&body_raw[..dlen]);
                 r.decls_len = dlen as u8;
+                r.hover_only = hover;
                 self.rules[self.nrules] = r;
                 self.nrules += 1;
             }
@@ -508,7 +636,7 @@ impl Sheet {
     pub fn apply_matching(&self, tag: &[u8], id: &[u8], class_list: &[u8], out: &mut Style) {
         for r in &self.rules[..self.nrules] {
             if r.matches(tag, id, class_list) {
-                apply_declarations(r.declarations(), out);
+                apply_declarations_resolved(r.declarations(), self, out);
             }
         }
     }
@@ -523,10 +651,74 @@ impl Sheet {
     ) {
         for r in &self.rules[..self.nrules] {
             if r.matches_chain(tag, id, class_list, ancestors) {
-                apply_declarations(r.declarations(), out);
+                apply_declarations_resolved(r.declarations(), self, out);
             }
         }
     }
+
+    /// Apply `:hover` rules matching `(tag, id, class_list, ancestors)` on top of `out`.
+    pub fn apply_matching_hover(
+        &self,
+        tag: &[u8],
+        id: &[u8],
+        class_list: &[u8],
+        ancestors: &[Ancestor],
+        out: &mut Style,
+    ) -> bool {
+        let mut any = false;
+        for r in &self.rules[..self.nrules] {
+            if r.matches_chain_state(tag, id, class_list, ancestors, true) {
+                apply_declarations_resolved(r.declarations(), self, out);
+                any = true;
+            }
+        }
+        any
+    }
+}
+
+fn media_matches(cond: &[u8], vw: u16) -> bool {
+    let cond = trim_ascii(cond);
+    if cond.is_empty() {
+        return true;
+    }
+    for branch in cond.split(|&b| b == b',') {
+        let mut branch_ok = true;
+        let mut i = 0usize;
+        while i < branch.len() {
+            if branch[i] == b'(' {
+                if let Some(rel_end) = branch[i + 1..].iter().position(|&b| b == b')') {
+                    let expr = trim_ascii(&branch[i + 1..i + 1 + rel_end]);
+                    i = i + 2 + rel_end;
+                    if let Some(colon) = expr.iter().position(|&b| b == b':') {
+                        let k = trim_ascii(&expr[..colon]);
+                        let v = trim_ascii(&expr[colon + 1..]);
+                        if eq_ic(k, b"min-width") {
+                            if let Some(px) = parse_px(v) {
+                                if vw < px { branch_ok = false; }
+                            }
+                        } else if eq_ic(k, b"max-width") {
+                            if let Some(px) = parse_px(v) {
+                                if vw > px { branch_ok = false; }
+                            }
+                        } else if eq_ic(k, b"prefers-color-scheme") && eq_ic(v, b"light") {
+                            branch_ok = false;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if branch[i..].len() >= 5 && eq_ic(&branch[i..i + 5], b"print") {
+                branch_ok = false;
+                i += 5;
+                continue;
+            }
+            i += 1;
+        }
+        if branch_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Apply semicolon-separated CSS declarations (`color: #333; padding: 8px;`) onto `style`.
@@ -551,21 +743,97 @@ pub fn apply_declarations(decls: &[u8], style: &mut Style) {
     }
 }
 
+fn apply_declarations_resolved(decls: &[u8], sheet: &Sheet, style: &mut Style) {
+    let mut tmp = [0u8; 160];
+    for item in decls.split(|&b| b == b';') {
+        let item = trim_ascii(item);
+        if item.is_empty() || item.starts_with(b"--") {
+            continue;
+        }
+        let Some(colon) = item.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let prop = trim_ascii(&item[..colon]);
+        let mut val = trim_ascii(&item[colon + 1..]);
+        if let Some(bang) = val.iter().position(|&b| b == b'!') {
+            val = trim_ascii(&val[..bang]);
+        }
+        if prop.is_empty() || val.is_empty() {
+            continue;
+        }
+        if let Some(rlen) = resolve_vars_into(val, sheet, &mut tmp) {
+            apply_one(prop, trim_ascii(&tmp[..rlen]), style);
+        } else {
+            apply_one(prop, val, style);
+        }
+    }
+}
+
+fn resolve_vars_into(raw: &[u8], sheet: &Sheet, out: &mut [u8; 160]) -> Option<usize> {
+    if !raw.windows(4).any(|w| eq_ic(w, b"var(")) {
+        return None;
+    }
+    let mut n = raw.len().min(out.len());
+    out[..n].copy_from_slice(&raw[..n]);
+    for _pass in 0..4 {
+        let mut buf = [0u8; 160];
+        let mut bp = 0usize;
+        let mut i = 0usize;
+        let mut replaced = false;
+        while i < n && bp < buf.len() {
+            if i + 4 <= n && eq_ic(&out[i..i + 4], b"var(") {
+                let mut depth = 1usize;
+                let mut j = i + 4;
+                while j < n && depth > 0 {
+                    if out[j] == b'(' { depth += 1; } else if out[j] == b')' { depth -= 1; }
+                    if depth > 0 { j += 1; }
+                }
+                if depth == 0 {
+                    let inside = &out[i + 4..j];
+                    let (vname, fallback) = if let Some(comma) = inside.iter().position(|&b| b == b',') {
+                        (trim_ascii(&inside[..comma]), Some(trim_ascii(&inside[comma + 1..])))
+                    } else {
+                        (trim_ascii(inside), None)
+                    };
+                    let val = sheet.lookup_var(vname).or(fallback).unwrap_or(b"");
+                    let take = val.len().min(buf.len() - bp);
+                    buf[bp..bp + take].copy_from_slice(&val[..take]);
+                    bp += take;
+                    i = j + 1;
+                    replaced = true;
+                    continue;
+                }
+            }
+            buf[bp] = out[i];
+            bp += 1;
+            i += 1;
+        }
+        out[..bp].copy_from_slice(&buf[..bp]);
+        n = bp;
+        if !replaced {
+            break;
+        }
+    }
+    Some(n)
+}
+
 fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
     if eq_ic(prop, b"display") {
         if eq_ic(val, b"none") {
             s.display = Display::None;
-        } else if eq_ic(val, b"flex") || eq_ic(val, b"inline-flex") || eq_ic(val, b"grid") {
+        } else if eq_ic(val, b"grid") || eq_ic(val, b"inline-grid") {
+            s.display = Display::Grid;
+        } else if eq_ic(val, b"flex") || eq_ic(val, b"inline-flex") {
             s.display = Display::Flex;
-            if eq_ic(val, b"grid") {
-                s.flex_dir = FlexDir::Row;
-                s.flex_wrap = true;
-            }
         } else if eq_ic(val, b"inline") || eq_ic(val, b"inline-block") {
             s.display = Display::Inline;
         } else if eq_ic(val, b"block") {
             s.display = Display::Block;
         }
+    } else if eq_ic(prop, b"grid-template-columns") {
+        let (cols, min_px) = parse_grid_template_columns(val);
+        s.grid_cols = cols;
+        s.grid_min_px = min_px;
     } else if eq_ic(prop, b"flex-direction") {
         if eq_ic(val, b"row") || eq_ic(val, b"row-reverse") {
             s.flex_dir = FlexDir::Row;
@@ -630,12 +898,23 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
     } else if eq_ic(prop, b"text-decoration") {
         s.underline = eq_ic(val, b"underline");
     } else if eq_ic(prop, b"width") || eq_ic(prop, b"max-width") {
-        if let Some(pct) = parse_percent(val) {
+        if let Some((pct, px_adj)) = parse_calc_len(val) {
+            s.width_pct = pct.unwrap_or(0);
+            if pct.is_some() {
+                s.width_px = 0;
+                s.width_calc_px = px_adj;
+            } else {
+                s.width_px = (px_adj.max(0) as u16).min(2047);
+                s.width_calc_px = 0;
+            }
+        } else if let Some(pct) = parse_percent(val) {
             s.width_pct = pct.min(100);
             s.width_px = 0;
+            s.width_calc_px = 0;
         } else if let Some(px) = parse_px(val) {
             s.width_px = px.min(2047);
             s.width_pct = 0;
+            s.width_calc_px = 0;
         }
     } else if eq_ic(prop, b"padding") {
         let (t, r, b, l) = parse_box4(val);
@@ -659,11 +938,125 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
         if let Some(px) = parse_px(val) { s.mar_left = px.min(128); }
     } else if eq_ic(prop, b"margin-right") {
         if let Some(px) = parse_px(val) { s.mar_right = px.min(128); }
-    } else if eq_ic(prop, b"gap") || eq_ic(prop, b"grid-gap") {
+    } else if eq_ic(prop, b"gap") || eq_ic(prop, b"grid-gap") || eq_ic(prop, b"column-gap") || eq_ic(prop, b"row-gap") {
         if let Some(px) = parse_px(val) {
             s.gap = px.min(64);
         }
     }
+}
+
+fn parse_grid_template_columns(val: &[u8]) -> (u8, u16) {
+    let v = trim_ascii(val);
+    if v.len() > 8 && eq_ic(&v[..7], b"repeat(") && v.ends_with(b")") {
+        let inner = trim_ascii(&v[7..v.len() - 1]);
+        if let Some(comma) = inner.iter().position(|&b| b == b',') {
+            let left = trim_ascii(&inner[..comma]);
+            let right = trim_ascii(&inner[comma + 1..]);
+            if eq_ic(left, b"auto-fit") || eq_ic(left, b"auto-fill") {
+                if right.len() > 8 && eq_ic(&right[..7], b"minmax(") {
+                    let mm = &right[7..];
+                    let end = mm.iter().position(|&b| b == b',' || b == b')').unwrap_or(mm.len());
+                    if let Some(min_px) = parse_px(trim_ascii(&mm[..end])) {
+                        return (0, min_px.clamp(48, 600));
+                    }
+                }
+            } else if let Some(cnt) = parse_uint(left) {
+                return (cnt.clamp(1, 12) as u8, 0);
+            }
+        }
+    }
+    let mut cols = 0usize;
+    for tok in v.split(|&b| b.is_ascii_whitespace()) {
+        if !tok.is_empty() {
+            cols += 1;
+        }
+    }
+    if cols > 0 {
+        (cols.clamp(1, 12) as u8, 0)
+    } else {
+        (1, 0)
+    }
+}
+
+/// Evaluate `calc(A [+|-|*|/] B)` into `(optional_pct, px_delta)`.
+pub fn parse_calc_len(raw: &[u8]) -> Option<(Option<u8>, i16)> {
+    let s = trim_ascii(raw);
+    if s.len() < 7 || !eq_ic(&s[..5], b"calc(") || !s.ends_with(b")") {
+        return None;
+    }
+    let expr = trim_ascii(&s[5..s.len() - 1]);
+    let mut pct: i32 = 0;
+    let mut has_pct = false;
+    let mut px: i32 = 0;
+    let mut i = 0usize;
+    let mut sign: i32 = 1;
+    while i < expr.len() {
+        while i < expr.len() && expr[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= expr.len() {
+            break;
+        }
+        if expr[i] == b'+' {
+            sign = 1;
+            i += 1;
+            continue;
+        }
+        if expr[i] == b'-' {
+            sign = -1;
+            i += 1;
+            continue;
+        }
+        if expr[i] == b'*' || expr[i] == b'/' {
+            let op = expr[i];
+            i += 1;
+            while i < expr.len() && expr[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let s0 = i;
+            while i < expr.len() && !expr[i].is_ascii_whitespace() && !matches!(expr[i], b'+' | b'-' | b'*' | b'/') {
+                i += 1;
+            }
+            if let Some(d) = parse_uint(&expr[s0..i]).map(|v| v as i32) {
+                if op == b'*' {
+                    pct = pct.saturating_mul(d);
+                    px = px.saturating_mul(d);
+                } else if d > 0 {
+                    pct /= d;
+                    px /= d;
+                }
+            }
+            sign = 1;
+            continue;
+        }
+        let s0 = i;
+        while i < expr.len() && !expr[i].is_ascii_whitespace() && !matches!(expr[i], b'+' | b'-' | b'*' | b'/') {
+            i += 1;
+        }
+        let tok = &expr[s0..i];
+        if let Some(p) = parse_percent(tok) {
+            pct = pct.saturating_add(sign * p as i32);
+            has_pct = true;
+        } else if let Some(v) = parse_px(tok) {
+            px = px.saturating_add(sign * v as i32);
+        } else {
+            return None;
+        }
+        sign = 1;
+    }
+    Some((if has_pct { Some(pct.clamp(0, 100) as u8) } else { None }, px.clamp(-2048, 2048) as i16))
+}
+
+/// Evaluate a CSS length (`calc(...)`, `%`, or `px`) against a basis width in logical pixels.
+pub fn eval_calc_px(raw: &[u8], basis_px: u16) -> Option<u16> {
+    if let Some((pct, px)) = parse_calc_len(raw) {
+        let base = pct.map_or(0i32, |p| (basis_px as i32 * p as i32) / 100);
+        return Some((base + px as i32).clamp(0, 2047) as u16);
+    }
+    if let Some(pct) = parse_percent(raw) {
+        return Some(((basis_px as u32 * pct as u32) / 100).min(2047) as u16);
+    }
+    parse_px(raw)
 }
 
 fn parse_color_in_val(val: &[u8]) -> Option<u32> {

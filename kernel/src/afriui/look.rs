@@ -504,6 +504,40 @@ pub(in super::super) fn shadow_box(x: i32, y: i32, w: i32, h: i32) -> Rect {
     (x.saturating_sub(REACH), (y + DROP).saturating_sub(REACH), w.saturating_add(2 * REACH), h.saturating_add(2 * REACH))
 }
 
+/// Blurs pixels strictly inside a panel's corner shape (`clip` is in physical coordinates).
+pub(in super::super) fn blur_panel(x: i32, y: i32, w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) {
+    if !glass() || w <= 2 || h <= 2 {
+        return;
+    }
+    let (dx, dy, dw, dh) = dclip_p();
+    let clip = (
+        dx.max(0) as usize,
+        dy.max(0) as usize,
+        dx.saturating_add(dw).max(0) as usize,
+        dy.saturating_add(dh).max(0) as usize,
+    );
+    if clip.2 <= clip.0 || clip.3 <= clip.1 || x + w <= 0 || y + h <= 0 {
+        return;
+    }
+    let gx = x.max(0) as usize;
+    let gy = y.max(0) as usize;
+    let gw = (x + w - gx as i32).max(0) as usize;
+    let gh = (y + h - gy as i32).max(0) as usize;
+    let st = corners();
+    crate::canvas::blur_panel_spans(gx, gy, gw, gh, clip, &|row_rel| {
+        let j = (gy as i32 + row_rel as i32) - y;
+        if j <= 0 || j >= h - 1 {
+            return (0, 0);
+        }
+        let ((kl, jl), (kr, jr)) = corners_at(j, h, tl, tr, br, bl);
+        let l = inset(st, kl, jl) + 1;
+        let r = inset(st, kr, jr) + 1;
+        let x0 = (x + l).max(0);
+        let x1 = (x + w - r).max(x0);
+        (x0 as usize, x1 as usize)
+    });
+}
+
 /// A hash of the Round table for radius r (the suite: the same bytes on ARM and PC).
 pub(in super::super) fn round_hash(r: usize) -> u64 {
     let r = r.clamp(1, MAXR);

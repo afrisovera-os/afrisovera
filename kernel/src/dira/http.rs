@@ -3,6 +3,7 @@
 //!
 //! Pure code: no kernel calls, no `unsafe`, no allocation (host tests and fuzzing in tools/dira-host).
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use super::url::{Buf, Url, PATH_MAX};
 
@@ -14,6 +15,32 @@ pub const HDR_MAX: usize = 64 * 1024;
 pub const RAW_MAX: u64 = 4 * 1024 * 1024;
 /// The longest chunk-size line (the hex size and any extension) Dira reads.
 const CHUNK_LINE_MAX: u8 = 64;
+
+/// Content compression indicated by `Content-Encoding`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContentEncoding {
+    Identity, // first so zero-filled `.bss` equals Identity
+    Gzip,
+    Deflate,
+}
+
+/// HTTP request method.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+/// Request customization options for `request_with`.
+pub struct ReqOpts<'a> {
+    pub method: Method,
+    pub accept: &'a [u8],
+    pub allow_gzip: bool,
+    pub cookie: &'a [u8],
+    pub form_body: &'a [u8],
+    pub mask: u8,
+    pub seed: u32,
+}
 
 /// What kind of body came.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,12 +70,16 @@ pub struct Resp {
     line_cut: bool,
     have_status: bool,
     te_seen: bool,
+    allow_compressed: bool,
     pub status: u16,
     pub reason: Buf<40>,
     pub kind: Kind,
     pub ctype: Buf<48>,
     pub latin1: bool,
+    pub content_encoding: ContentEncoding,
     pub location: Buf<PATH_MAX>,
+    pub set_cookies: [Buf<256>; 8],
+    pub n_set_cookies: usize,
     length: Option<u64>,
     chunked: bool,
     chunk_left: u64,
@@ -70,12 +101,16 @@ impl Resp {
             line_cut: false,
             have_status: false,
             te_seen: false,
+            allow_compressed: false,
             status: 0,
             reason: Buf::new(),
             kind: Kind::Other,
             ctype: Buf::new(),
             latin1: false,
+            content_encoding: ContentEncoding::Identity,
             location: Buf::new(),
+            set_cookies: [Buf::new(); 8],
+            n_set_cookies: 0,
             length: None,
             chunked: false,
             chunk_left: 0,
@@ -88,6 +123,11 @@ impl Resp {
         }
     }
 
+    /// Opt in to accepting `Content-Encoding: gzip` / `deflate` for this response.
+    pub fn set_allow_compressed(&mut self, allow: bool) {
+        self.allow_compressed = allow;
+    }
+
     pub fn reset(&mut self) {
         self.state = State::Headers;
         self.hdr_len = 0;
@@ -95,12 +135,15 @@ impl Resp {
         self.line_cut = false;
         self.have_status = false;
         self.te_seen = false;
+        self.allow_compressed = false;
         self.status = 0;
         self.reason.clear();
         self.kind = Kind::Other;
         self.ctype.clear();
         self.latin1 = false;
+        self.content_encoding = ContentEncoding::Identity;
         self.location.clear();
+        self.n_set_cookies = 0;
         self.length = None;
         self.chunked = false;
         self.chunk_left = 0;
@@ -199,6 +242,8 @@ impl Resp {
                             self.location.clear();
                             self.length = None;
                             self.chunked = false;
+                            self.content_encoding = ContentEncoding::Identity;
+                            self.n_set_cookies = 0;
                             continue;
                         }
                         self.finish_headers();
@@ -364,9 +409,28 @@ impl Resp {
             }
             self.chunked = true;
         } else if eq_ci(key, b"content-encoding") {
-            if self.line_cut || !(val.is_empty() || eq_ci(val, b"identity")) {
+            if self.line_cut {
+                self.error = Some("the server compressed the page in a way Dira cannot read yet");
+                return;
+            }
+            if val.is_empty() || eq_ci(val, b"identity") {
+                self.content_encoding = ContentEncoding::Identity;
+            } else if self.allow_compressed && eq_ci(val, b"gzip") {
+                self.content_encoding = ContentEncoding::Gzip;
+            } else if self.allow_compressed && eq_ci(val, b"deflate") {
+                self.content_encoding = ContentEncoding::Deflate;
+            } else {
                 self.error = Some("the server compressed the page, and Dira cannot read compressed pages yet");
                 return;
+            }
+        } else if eq_ci(key, b"set-cookie") {
+            if !self.line_cut && self.n_set_cookies < self.set_cookies.len() {
+                let mut slot = Buf::new();
+                if slot.push(val) {
+                    let idx = self.n_set_cookies;
+                    self.set_cookies[idx] = slot;
+                    self.n_set_cookies += 1;
+                }
             }
         } else if eq_ci(key, b"location") {
             self.location.clear();
@@ -570,6 +634,171 @@ pub fn request_accept_masked(u: &Url, accept: &[u8], mask: u8, seed: u32, out: &
         && b.push(b"\r\nAccept-Language: ")
         && b.push(al)
         && b.push(b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    if !ok || b.len() > out.len() {
+        return None;
+    }
+    out[..b.len()].copy_from_slice(b.get());
+    Some(b.len())
+}
+
+/// Format an `application/x-www-form-urlencoded` body from key/value slices into `out`.
+pub fn form_urlencode(fields: &[(&[u8], &[u8])], out: &mut [u8]) -> Option<usize> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut pos = 0usize;
+    let push_enc = |dst: &mut [u8], pos: &mut usize, src: &[u8]| -> bool {
+        for &ch in src {
+            if ch == b' ' {
+                if *pos >= dst.len() {
+                    return false;
+                }
+                dst[*pos] = b'+';
+                *pos += 1;
+            } else if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'*') {
+                if *pos >= dst.len() {
+                    return false;
+                }
+                dst[*pos] = ch;
+                *pos += 1;
+            } else {
+                if *pos + 3 > dst.len() {
+                    return false;
+                }
+                dst[*pos] = b'%';
+                dst[*pos + 1] = HEX[(ch >> 4) as usize];
+                dst[*pos + 2] = HEX[(ch & 15) as usize];
+                *pos += 3;
+            }
+        }
+        true
+    };
+    for (idx, &(k, v)) in fields.iter().enumerate() {
+        if k.is_empty() {
+            continue;
+        }
+        if idx > 0 && pos > 0 {
+            if pos >= out.len() {
+                return None;
+            }
+            out[pos] = b'&';
+            pos += 1;
+        }
+        if !push_enc(out, &mut pos, k) {
+            return None;
+        }
+        if pos >= out.len() {
+            return None;
+        }
+        out[pos] = b'=';
+        pos += 1;
+        if !push_enc(out, &mut pos, v) {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+/// Dira 2.5 full HTTP/1.1 request synthesis (`GET`/`POST`, `Accept-Encoding: gzip, deflate`, `Cookie`, `AfriMask`).
+pub fn request_with(u: &Url, opts: &ReqOpts<'_>, out: &mut [u8]) -> Option<usize> {
+    let mut b: Buf<2048> = Buf::new();
+    let mut port = [0u8; 6];
+    let mut pn = 0;
+    if u.port != if u.https { 443 } else { 80 } {
+        let mut pv = u.port;
+        let mut d = [0u8; 5];
+        let mut k = 0;
+        loop {
+            d[4 - k] = b'0' + (pv % 10) as u8;
+            k += 1;
+            pv /= 10;
+            if pv == 0 {
+                break;
+            }
+        }
+        port[0] = b':';
+        port[1..1 + k].copy_from_slice(&d[5 - k..]);
+        pn = 1 + k;
+    }
+    let method_b: &[u8] = match opts.method {
+        Method::Get => b"GET ",
+        Method::Post => b"POST ",
+    };
+    let eff = match opts.mask {
+        0 => 0,
+        5 => ((opts.seed & 3) as u8) + 1,
+        m @ 1..=4 => m,
+        _ => 0,
+    };
+    let (ua, al): (&[u8], &[u8]) = if eff == 0 {
+        (b"Dira/2.5 (AfriSovera)", b"en-US,en;q=0.9")
+    } else {
+        let v = ((opts.seed >> 2) % 3) as usize;
+        let ua_s: &[u8] = match eff {
+            1 => [
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".as_slice(),
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36".as_slice(),
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".as_slice(),
+            ][v],
+            2 => [
+                b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15".as_slice(),
+                b"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15".as_slice(),
+                b"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15".as_slice(),
+            ][v],
+            3 => [
+                b"Mozilla/5.0 (iPad; CPU OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1".as_slice(),
+                b"Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1".as_slice(),
+                b"Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Mobile/15E148 Safari/604.1".as_slice(),
+            ][v],
+            _ => [
+                b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".as_slice(),
+                b"Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0".as_slice(),
+                b"Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0".as_slice(),
+            ][v],
+        };
+        let al_s: &[u8] = match (opts.seed >> 4) % 3 {
+            0 => b"en-US,en;q=0.9",
+            1 => b"en-GB,en;q=0.9",
+            _ => b"en-US,en;q=0.8",
+        };
+        (ua_s, al_s)
+    };
+
+    let enc: &[u8] = if opts.allow_gzip { b"gzip, deflate" } else { b"identity" };
+    let mut ok = b.push(method_b)
+        && b.push(u.path.get())
+        && b.push(b" HTTP/1.1\r\nHost: ")
+        && b.push(u.host.get())
+        && b.push(&port[..pn])
+        && b.push(b"\r\nUser-Agent: ")
+        && b.push(ua)
+        && b.push(b"\r\nAccept: ")
+        && b.push(opts.accept)
+        && b.push(b"\r\nAccept-Language: ")
+        && b.push(al)
+        && b.push(b"\r\nAccept-Encoding: ")
+        && b.push(enc);
+
+    if ok && !opts.cookie.is_empty() && !opts.cookie.iter().any(|&c| c == b'\r' || c == b'\n') {
+        ok = b.push(b"\r\nCookie: ") && b.push(opts.cookie);
+    }
+    if ok && opts.method == Method::Post {
+        let mut len_d = [0u8; 10];
+        let mut ln = 0usize;
+        let mut lv = opts.form_body.len();
+        loop {
+            len_d[9 - ln] = b'0' + (lv % 10) as u8;
+            ln += 1;
+            lv /= 10;
+            if lv == 0 {
+                break;
+            }
+        }
+        ok = b.push(b"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ")
+            && b.push(&len_d[10 - ln..]);
+    }
+    ok = ok && b.push(b"\r\nConnection: close\r\n\r\n");
+    if ok && opts.method == Method::Post && !opts.form_body.is_empty() {
+        ok = b.push(opts.form_body);
+    }
     if !ok || b.len() > out.len() {
         return None;
     }

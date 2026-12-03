@@ -11,10 +11,12 @@ extern crate alloc;
 #[path = "../dira/img.rs"]
 mod img;
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub const MAX_PICHA_W: usize = 512;
 pub const MAX_PICHA_H: usize = 512;
+const MAX_PREVIEW_W: usize = 160;
+const MAX_PREVIEW_H: usize = 120;
 
 pub const PALETTE: [u32; 8] = [
     0xF2_EA_DC, // 0: Shea White
@@ -33,6 +35,21 @@ static PAGES: AtomicUsize = AtomicUsize::new(0);
 static CAP_PX: AtomicUsize = AtomicUsize::new(0);
 static WIDTH: AtomicUsize = AtomicUsize::new(0);
 static HEIGHT: AtomicUsize = AtomicUsize::new(0);
+static UNDO_PA: AtomicUsize = AtomicUsize::new(0);
+static UNDO_PAGES: AtomicUsize = AtomicUsize::new(0);
+static UNDO_W: AtomicUsize = AtomicUsize::new(0);
+static UNDO_H: AtomicUsize = AtomicUsize::new(0);
+static ZOOM: AtomicU8 = AtomicU8::new(1);
+static PREV_PA: AtomicUsize = AtomicUsize::new(0);
+static PREV_PAGES: AtomicUsize = AtomicUsize::new(0);
+static PREV_W: AtomicUsize = AtomicUsize::new(0);
+static PREV_H: AtomicUsize = AtomicUsize::new(0);
+static PREV_SRC_W: AtomicUsize = AtomicUsize::new(0);
+static PREV_SRC_H: AtomicUsize = AtomicUsize::new(0);
+static PREV_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PREV_SIZE: AtomicUsize = AtomicUsize::new(0);
+static PREV_HASH: AtomicU64 = AtomicU64::new(0);
+static PREV_FAIL: AtomicBool = AtomicBool::new(false);
 static TOOL: AtomicU8 = AtomicU8::new(0); // 0=Brush, 1=Box, 2=Redact
 static COLOR: AtomicU8 = AtomicU8::new(2); // Gold default
 static GEN: AtomicU16 = AtomicU16::new(0);
@@ -62,7 +79,18 @@ pub fn current_name() -> &'static str {
     core::str::from_utf8(s).unwrap_or("picha-out.png")
 }
 
+fn free_undo() {
+    let pa = UNDO_PA.swap(0, Ordering::Relaxed);
+    let pages = UNDO_PAGES.swap(0, Ordering::Relaxed);
+    if pa != 0 && pages > 0 {
+        crate::frame::free_run(pa, pages);
+    }
+    UNDO_W.store(0, Ordering::Relaxed);
+    UNDO_H.store(0, Ordering::Relaxed);
+}
+
 fn free_buf() {
+    free_undo();
     let pa = PA.swap(0, Ordering::Relaxed);
     let pages = PAGES.swap(0, Ordering::Relaxed);
     if pa != 0 && pages > 0 {
@@ -71,6 +99,156 @@ fn free_buf() {
     CAP_PX.store(0, Ordering::Relaxed);
     WIDTH.store(0, Ordering::Relaxed);
     HEIGHT.store(0, Ordering::Relaxed);
+    ZOOM.store(1, Ordering::Relaxed);
+}
+
+fn fnv1a64(data: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    h
+}
+
+/// Free any cached Files inline thumbnail preview buffer.
+pub fn preview_clear() {
+    let pa = PREV_PA.swap(0, Ordering::Relaxed);
+    let pages = PREV_PAGES.swap(0, Ordering::Relaxed);
+    if pa != 0 && pages > 0 {
+        crate::frame::free_run(pa, pages);
+    }
+    PREV_W.store(0, Ordering::Relaxed);
+    PREV_H.store(0, Ordering::Relaxed);
+    PREV_SRC_W.store(0, Ordering::Relaxed);
+    PREV_SRC_H.store(0, Ordering::Relaxed);
+    PREV_SLOT.store(usize::MAX, Ordering::Relaxed);
+    PREV_SIZE.store(0, Ordering::Relaxed);
+    PREV_HASH.store(0, Ordering::Relaxed);
+    PREV_FAIL.store(false, Ordering::Relaxed);
+}
+
+/// Decode and cache a downsampled thumbnail (`<= 160x120`) for Files Quick-Look preview.
+pub fn preview_for(slot: usize, data: &[u8]) -> Option<(&'static [u32], usize, usize, usize, usize)> {
+    let hash = fnv1a64(data);
+    if PREV_SLOT.load(Ordering::Relaxed) == slot
+        && PREV_SIZE.load(Ordering::Relaxed) == data.len()
+        && PREV_HASH.load(Ordering::Relaxed) == hash
+    {
+        if PREV_FAIL.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pa = PREV_PA.load(Ordering::Relaxed);
+        let w = PREV_W.load(Ordering::Relaxed);
+        let h = PREV_H.load(Ordering::Relaxed);
+        let sw = PREV_SRC_W.load(Ordering::Relaxed);
+        let sh = PREV_SRC_H.load(Ordering::Relaxed);
+        if pa != 0 && w > 0 && h > 0 {
+            let ptr = crate::mem::virt_of(pa as u64).cast::<u32>();
+            // SAFETY: `pa` holds valid allocated frames covering `w * h` u32 pixels.
+            let slice = unsafe { core::slice::from_raw_parts(ptr, w * h) };
+            return Some((slice, w, h, sw, sh));
+        }
+    }
+    preview_clear();
+    PREV_SLOT.store(slot, Ordering::Relaxed);
+    PREV_SIZE.store(data.len(), Ordering::Relaxed);
+    PREV_HASH.store(hash, Ordering::Relaxed);
+    let Ok(dec) = img::decode(data) else {
+        PREV_FAIL.store(true, Ordering::Relaxed);
+        return None;
+    };
+    let sw = dec.width as usize;
+    let sh = dec.height as usize;
+    if sw == 0 || sh == 0 || dec.rgbx.len() < sw * sh {
+        PREV_FAIL.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let step = sw.div_ceil(MAX_PREVIEW_W).max(sh.div_ceil(MAX_PREVIEW_H)).max(1);
+    let tw = sw.div_ceil(step).clamp(1, MAX_PREVIEW_W);
+    let th = sh.div_ceil(step).clamp(1, MAX_PREVIEW_H);
+    let pages = (tw * th * 4).div_ceil(crate::frame::FRAME_SIZE);
+    let Some(pa) = crate::frame::alloc_run(pages, crate::frame::FRAME_SIZE) else {
+        PREV_FAIL.store(true, Ordering::Relaxed);
+        return None;
+    };
+    let ptr = crate::mem::virt_of(pa as u64).cast::<u32>();
+    // SAFETY: newly allocated `pages` contiguous frames writable via kernel linear map.
+    let dst = unsafe { core::slice::from_raw_parts_mut(ptr, tw * th) };
+    for y in 0..th {
+        let sy = (y * step).min(sh - 1);
+        for x in 0..tw {
+            let sx = (x * step).min(sw - 1);
+            dst[y * tw + x] = dec.rgbx[sy * sw + sx] & 0x00FF_FFFF;
+        }
+    }
+    PREV_PA.store(pa, Ordering::Relaxed);
+    PREV_PAGES.store(pages, Ordering::Relaxed);
+    PREV_W.store(tw, Ordering::Relaxed);
+    PREV_H.store(th, Ordering::Relaxed);
+    PREV_SRC_W.store(sw, Ordering::Relaxed);
+    PREV_SRC_H.store(sh, Ordering::Relaxed);
+    Some((dst, tw, th, sw, sh))
+}
+
+fn snapshot_undo() {
+    let pa = PA.load(Ordering::Relaxed);
+    let pages = PAGES.load(Ordering::Relaxed);
+    let w = WIDTH.load(Ordering::Relaxed);
+    let h = HEIGHT.load(Ordering::Relaxed);
+    if pa == 0 || pages == 0 || w == 0 || h == 0 {
+        return;
+    }
+    if UNDO_PA.load(Ordering::Relaxed) == 0 || UNDO_PAGES.load(Ordering::Relaxed) < pages {
+        free_undo();
+        let Some(upa) = crate::frame::alloc_run(pages, crate::frame::FRAME_SIZE) else {
+            return;
+        };
+        UNDO_PA.store(upa, Ordering::Relaxed);
+        UNDO_PAGES.store(pages, Ordering::Relaxed);
+    }
+    let upa = UNDO_PA.load(Ordering::Relaxed);
+    let src_ptr = crate::mem::virt_of(pa as u64).cast::<u32>();
+    let dst_ptr = crate::mem::virt_of(upa as u64).cast::<u32>();
+    // SAFETY: both `pa` and `upa` hold at least `w * h` u32 pixels.
+    unsafe {
+        let src = core::slice::from_raw_parts(src_ptr, w * h);
+        let dst = core::slice::from_raw_parts_mut(dst_ptr, w * h);
+        dst.copy_from_slice(src);
+    }
+    UNDO_W.store(w, Ordering::Relaxed);
+    UNDO_H.store(h, Ordering::Relaxed);
+}
+
+pub fn undo() -> bool {
+    let upa = UNDO_PA.load(Ordering::Relaxed);
+    let uw = UNDO_W.load(Ordering::Relaxed);
+    let uh = UNDO_H.load(Ordering::Relaxed);
+    let pa = PA.load(Ordering::Relaxed);
+    let cap = CAP_PX.load(Ordering::Relaxed);
+    if upa == 0 || uw == 0 || uh == 0 || pa == 0 || uw * uh > cap {
+        crate::kprintln!("[picha] nothing to undo");
+        return false;
+    }
+    let src_ptr = crate::mem::virt_of(upa as u64).cast::<u32>();
+    let dst_ptr = crate::mem::virt_of(pa as u64).cast::<u32>();
+    // SAFETY: `uw * uh <= cap` fits in both buffers.
+    unsafe {
+        let src = core::slice::from_raw_parts(src_ptr, uw * uh);
+        let dst = core::slice::from_raw_parts_mut(dst_ptr, uw * uh);
+        dst.copy_from_slice(src);
+    }
+    WIDTH.store(uw, Ordering::Relaxed);
+    HEIGHT.store(uh, Ordering::Relaxed);
+    UNDO_W.store(0, Ordering::Relaxed);
+    UNDO_H.store(0, Ordering::Relaxed);
+    touch();
+    crate::kprintln!("[picha] undone ({}x{})", uw, uh);
+    true
+}
+
+pub fn zoom() -> u8 {
+    ZOOM.load(Ordering::Relaxed).clamp(1, 2)
 }
 
 fn alloc_buf(w: usize, h: usize) -> bool {
@@ -213,7 +391,7 @@ pub fn open_file(name: &str) -> bool {
 }
 
 pub fn close() {
-    let pages = PAGES.load(Ordering::Relaxed);
+    let pages = PAGES.load(Ordering::Relaxed) + UNDO_PAGES.load(Ordering::Relaxed);
     OPEN.store(false, Ordering::Relaxed);
     free_buf();
     touch();
@@ -221,6 +399,7 @@ pub fn close() {
 }
 
 pub fn brush(cidx: u8, cx: i32, cy: i32, r: i32) -> bool {
+    snapshot_undo();
     let Some((px, w, h)) = pixels_mut() else {
         crate::kprintln!("[picha] no image open");
         return false;
@@ -246,6 +425,7 @@ pub fn brush(cidx: u8, cx: i32, cy: i32, r: i32) -> bool {
 }
 
 pub fn draw_box(cidx: u8, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    snapshot_undo();
     let Some((px, w, h)) = pixels_mut() else {
         crate::kprintln!("[picha] no image open");
         return false;
@@ -268,6 +448,7 @@ pub fn draw_box(cidx: u8, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
 }
 
 pub fn redact(rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    snapshot_undo();
     let Some((px, w, h)) = pixels_mut() else {
         crate::kprintln!("[picha] no image open");
         return false;
@@ -311,6 +492,7 @@ pub fn redact(rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
 }
 
 pub fn crop(cx: i32, cy: i32, cw_in: i32, ch_in: i32) -> bool {
+    snapshot_undo();
     let Some((px, w, h)) = pixels_mut() else {
         crate::kprintln!("[picha] no image open");
         return false;
@@ -340,6 +522,7 @@ pub fn crop(cx: i32, cy: i32, cw_in: i32, ch_in: i32) -> bool {
 }
 
 pub fn flip(horiz: bool) -> bool {
+    snapshot_undo();
     let Some((px, w, h)) = pixels_mut() else {
         crate::kprintln!("[picha] no image open");
         return false;
@@ -361,6 +544,7 @@ pub fn flip(horiz: bool) -> bool {
 }
 
 pub fn invert() -> bool {
+    snapshot_undo();
     let Some((px, _, _)) = pixels_mut() else {
         crate::kprintln!("[picha] no image open");
         return false;
@@ -519,6 +703,22 @@ pub fn cmd(rest: &str) {
                 crate::desk::notify_picha_changed();
             }
         }
+        "undo" => {
+            if undo() {
+                crate::desk::notify_picha_changed();
+            }
+        }
+        "zoom" => {
+            let nz = match it.next() {
+                Some("1") => 1,
+                Some("2") => 2,
+                _ => if zoom() == 1 { 2 } else { 1 },
+            };
+            ZOOM.store(nz, Ordering::Relaxed);
+            touch();
+            crate::kprintln!("[picha] zoom={}x", nz);
+            crate::desk::notify_picha_changed();
+        }
         "save" => {
             let _ = save(it.next());
             crate::desk::notify_picha_changed();
@@ -528,6 +728,6 @@ pub fn cmd(rest: &str) {
             crate::desk::notify_picha_changed();
         }
         "status" => status(),
-        _ => crate::kprintln!("usage: picha open|new|brush|box|redact|crop|flip|invert|save|status|close"),
+        _ => crate::kprintln!("usage: picha open|new|brush|box|redact|crop|flip|invert|undo|zoom|save|status|close"),
     }
 }

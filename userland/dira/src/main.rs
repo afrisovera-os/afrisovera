@@ -26,6 +26,12 @@ mod style;
 mod layout;
 #[path = "../../../kernel/src/dira/img.rs"]
 mod img;
+#[path = "../../../kernel/src/dira/cookie.rs"]
+mod cookie;
+#[path = "../../../kernel/src/dira/svg.rs"]
+mod svg;
+#[path = "../../../kernel/src/dira/js.rs"]
+mod js;
 // M2 (HTTPS): Dira's heap and its TLS 1.3 crypto provider (DIRA_M2_BUILD_PLAN.md)
 extern crate alloc;
 mod heap;
@@ -34,7 +40,7 @@ mod tls;
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use html::{Html, Page};
-use http::{Kind, Resp};
+use http::{ContentEncoding, Kind, Method, ReqOpts, Resp};
 use url::{Buf, Shown, Url};
 
 // ------------------------------------------------------------------------------------------- the kernel calls --
@@ -75,8 +81,12 @@ const RAW_HTML_MAX: usize = 64 * 1024;
 const EXT_CSS_MAX: usize = 64 * 1024;
 const MAX_READY_IMGS: usize = 16;
 
-/// One request is at most one segment (virtio TCP_MAX_PAYLOAD).
-const REQ_MAX: usize = 1024;
+const MAX_TABS: usize = 4;
+
+/// One HTTP/1.1 request buffer (fits cookies + short POST body, sent in <= 1024 B TCP segments).
+const REQ_MAX: usize = 2048;
+/// One wire chunk when calling SYS_TCP_SEND.
+const SEND_CHUNK: usize = 1024;
 /// One receive is at most one segment (MSS 1460).
 const SEG: usize = 1460;
 
@@ -90,6 +100,24 @@ fn sys(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
              options(nostack));
     }
     r as i64
+}
+
+fn tcp_send_all(conn: u64, buf: &[u8]) -> i64 {
+    for ch in buf.chunks(SEND_CHUNK) {
+        let mut sent = 0usize;
+        while sent < ch.len() {
+            let sub = &ch[sent..];
+            let r = sys(SYS_TCP_SEND, conn, sub.as_ptr() as u64, sub.len() as u64, 0, 0);
+            if r < 0 {
+                return r;
+            }
+            if r == 0 {
+                return -1;
+            }
+            sent = sent.saturating_add(r as usize);
+        }
+    }
+    0
 }
 
 fn exit(code: u64) -> ! {
@@ -213,7 +241,7 @@ const ROWS_MAX: usize = 4096;
 const HIST: usize = 8;
 const WAIT_MS: u64 = 30_000;
 const NAME_MAX: usize = 24;
-const COLS_MAX: usize = 120;
+const COLS_MAX: usize = 160;
 
 #[derive(Clone, Copy)]
 enum Loc {
@@ -230,6 +258,21 @@ enum Stop {
     CtrlC,
 }
 
+struct TabSlot {
+    used: bool,
+    loc: Option<Loc>,
+    top_host: Buf<128>,
+    title: Buf<36>,
+    status: Buf<100>,
+    scroll: u32,
+    hist: [Option<Loc>; HIST],
+    nhist: usize,
+    fwd: [Option<Loc>; HIST],
+    nfwd: usize,
+    cached_html: Option<alloc::vec::Vec<u8>>,
+    cached_css: Option<alloc::vec::Vec<u8>>,
+}
+
 struct State {
     page: Page,
     html: Html,
@@ -240,6 +283,7 @@ struct State {
     status: Buf<100>,
     typed: Buf<{ url::PATH_MAX }>,
     loc: Option<Loc>,
+    top_host: Buf<128>,
     sub_resp: Resp,
     hist: [Option<Loc>; HIST],
     nhist: usize,
@@ -248,6 +292,8 @@ struct State {
     stop: Stop,
     stop_at: u64,
     window: bool,
+    web2_mode: bool,
+    cookies: cookie::CookieJar,
     raw_html: [u8; RAW_HTML_MAX],
     raw_len: usize,
     ext_css: [u8; EXT_CSS_MAX],
@@ -260,6 +306,14 @@ struct State {
     gfx_vw: u16,
     gfx_vh: u16,
     gfx_dirty: bool,
+    hover_pt: Option<(u16, u16)>,
+    focused_input: Option<u8>,
+    form_vals: [Buf<128>; layout::MAX_INPUTS],
+    form_touched: u16,
+    tabs: [TabSlot; MAX_TABS],
+    active_tab: usize,
+    ntabs: usize,
+    js_rt: js::JsRuntime,
 }
 
 const _: () = assert!(core::mem::size_of::<State>() <= STATE_MAX);
@@ -305,13 +359,15 @@ extern "C" fn dira_main() -> ! {
         let s = MAP_LO as *mut State;
         core::ptr::addr_of_mut!((*s).page).write(Page::new());
         core::ptr::addr_of_mut!((*s).html).write(Html::new());
-        core::ptr::addr_of_mut!((*s).resp).write(Resp::new());
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).resp), 0, 1);
+        (*s).resp.reset();
         core::ptr::addr_of_mut!((*s).starts).write([0; ROWS_MAX]);
         core::ptr::addr_of_mut!((*s).nrows).write(0);
         core::ptr::addr_of_mut!((*s).width).write(0);
         core::ptr::addr_of_mut!((*s).status).write(Buf::new());
         core::ptr::addr_of_mut!((*s).typed).write(Buf::new());
         core::ptr::addr_of_mut!((*s).loc).write(None);
+        core::ptr::addr_of_mut!((*s).top_host).write(Buf::new());
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).sub_resp), 0, 1);
         (*s).sub_resp.reset();
         core::ptr::addr_of_mut!((*s).hist).write([None; HIST]);
@@ -321,6 +377,9 @@ extern "C" fn dira_main() -> ! {
         core::ptr::addr_of_mut!((*s).stop).write(Stop::No);
         core::ptr::addr_of_mut!((*s).stop_at).write(0);
         core::ptr::addr_of_mut!((*s).window).write(false);
+        core::ptr::addr_of_mut!((*s).web2_mode).write(false);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).cookies), 0, 1);
+        (*s).cookies = cookie::CookieJar::new();
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).raw_html), 0, 1);
         core::ptr::addr_of_mut!((*s).raw_len).write(0);
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).ext_css), 0, 1);
@@ -334,6 +393,29 @@ extern "C" fn dira_main() -> ! {
         core::ptr::addr_of_mut!((*s).gfx_vw).write(0);
         core::ptr::addr_of_mut!((*s).gfx_vh).write(0);
         core::ptr::addr_of_mut!((*s).gfx_dirty).write(true);
+        core::ptr::addr_of_mut!((*s).hover_pt).write(None);
+        core::ptr::addr_of_mut!((*s).focused_input).write(None);
+        core::ptr::addr_of_mut!((*s).form_vals).write([Buf::new(); layout::MAX_INPUTS]);
+        core::ptr::addr_of_mut!((*s).form_touched).write(0);
+        for t in 0..MAX_TABS {
+            core::ptr::addr_of_mut!((*s).tabs[t]).write(TabSlot {
+                used: t == 0,
+                loc: None,
+                top_host: Buf::new(),
+                title: Buf::new(),
+                status: Buf::new(),
+                scroll: 0,
+                hist: [None; HIST],
+                nhist: 0,
+                fwd: [None; HIST],
+                nfwd: 0,
+                cached_html: None,
+                cached_css: None,
+            });
+        }
+        core::ptr::addr_of_mut!((*s).active_tab).write(0);
+        core::ptr::addr_of_mut!((*s).ntabs).write(1);
+        core::ptr::addr_of_mut!((*s).js_rt).write(js::JsRuntime::new());
     }
     run();
     exit(0);
@@ -628,8 +710,92 @@ fn mapped_file(name: &[u8]) -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(FILE_VA as *const u8, blk.file_len as usize) })
 }
 
+fn is_image_ctype(c: &[u8]) -> bool {
+    c.eq_ignore_ascii_case(b"image/svg+xml")
+        || c.eq_ignore_ascii_case(b"image/png")
+        || c.eq_ignore_ascii_case(b"image/jpeg")
+        || c.eq_ignore_ascii_case(b"image/gif")
+        || c.eq_ignore_ascii_case(b"image/webp")
+}
+
+fn apply_js_result(res: js::JsResult, tag: &[u8]) -> bool {
+    let s = b();
+    if !res.logs.is_empty() || res.fuel_exhausted {
+        out(&[
+            b"[dira30] ",
+            tag,
+            b" logs=",
+            Num::new(res.logs.len() as u64).get(),
+            b" steps=",
+            Num::new(res.steps_used as u64).get(),
+            if res.fuel_exhausted { b" fuel=0".as_slice() } else { b" ok".as_slice() },
+        ]);
+    }
+    let mut changed = false;
+    if res.changed && !res.html.is_empty() {
+        let take = res.html.len().min(RAW_HTML_MAX);
+        s.raw_html[..take].copy_from_slice(&res.html[..take]);
+        s.raw_len = take;
+        s.page.reset();
+        s.html.start(false, s.resp.latin1);
+        s.html.feed(&mut s.page, &s.raw_html[..s.raw_len]);
+        s.html.finish(&mut s.page);
+        s.gfx_dirty = true;
+        changed = true;
+    }
+    if let Some(t) = res.title {
+        if !t.is_empty() {
+            s.page.title.clear();
+            s.page.title.push(&t[..t.len().min(html::TITLE_MAX)]);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn run_loaded_scripts() {
+    let s = b();
+    s.js_rt.reset();
+    if !s.web2_mode || s.raw_len == 0 || !js::has_script_tag(&s.raw_html[..s.raw_len]) {
+        return;
+    }
+    let src = s.raw_html[..s.raw_len].to_vec();
+    let res = js::run_page_scripts(&src, &mut s.js_rt);
+    let _ = apply_js_result(res, b"js");
+}
+
+fn run_onclick_handler(w: &mut Win, code: &[u8]) {
+    let s = b();
+    if s.raw_len == 0 || code.is_empty() {
+        return;
+    }
+    let src = s.raw_html[..s.raw_len].to_vec();
+    let res = js::run_onclick(&src, code, &mut s.js_rt);
+    if apply_js_result(res, b"onclick") {
+        rewrap(w);
+        if s.window {
+            clear_kernel_images();
+            load_graphical_assets();
+        }
+        save_active_tab();
+        draw_all(w);
+    }
+}
+
+fn enc_name(enc: ContentEncoding) -> &'static [u8] {
+    match enc {
+        ContentEncoding::Identity => b"identity",
+        ContentEncoding::Gzip => b"gzip",
+        ContentEncoding::Deflate => b"deflate",
+    }
+}
+
 /// Fetch and read a page into the buffers, following up to 5 redirects. The location shown becomes `loc`.
 fn load(start: Loc) {
+    load_req(start, Method::Get, b"");
+}
+
+fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
     let s = b();
     let t0 = ms_now();
     s.status.clear();
@@ -637,6 +803,7 @@ fn load(start: Loc) {
     let mut u = match start {
         Loc::File(name) => {
             s.loc = Some(start);
+            s.top_host.clear();
             let n = name.get();
             match mapped_file(n) {
                 None => message_page(&[
@@ -651,6 +818,8 @@ fn load(start: Loc) {
                         let take = layout::START_PAGE_HTML.len().min(RAW_HTML_MAX);
                         s.raw_html[..take].copy_from_slice(&layout::START_PAGE_HTML[..take]);
                         s.raw_len = take;
+                        s.page.title.clear();
+                        s.page.title.push(b"Dira 3.0");
                     } else if is_txt {
                         push_raw_pre(&mut s.raw_html, &mut s.raw_len, bytes);
                         finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
@@ -660,8 +829,11 @@ fn load(start: Loc) {
                         s.raw_len = take;
                     }
                     s.html.start(is_txt, false);
-                    s.html.feed(&mut s.page, bytes);
+                    s.html.feed(&mut s.page, if n == b"home.html" { b"<h1>Dira 3.0</h1><p>Start page</p>" } else { bytes });
                     s.html.finish(&mut s.page);
+                    if n != b"home.html" && !is_txt {
+                        run_loaded_scripts();
+                    }
                     page_notes();
                     let mut st: Buf<100> = Buf::new();
                     st.push(b"read from the store, ");
@@ -674,13 +846,29 @@ fn load(start: Loc) {
         }
         Loc::Net(u) => u,
     };
+    let web2 = s.web2_mode;
+    if web2 {
+        s.top_host.clear();
+        let h = u.host.get();
+        let _ = s.top_host.push(&h[..h.len().min(128)]);
+    }
     let net = block().net_h as u64;
     let mut from: Option<[u8; 4]> = None;
     let mut hops: Buf<72> = Buf::new();
+    let mut cur_method = start_method;
+    let mut owned_body = alloc::vec::Vec::new();
+    if start_method == Method::Post && !start_body.is_empty() {
+        owned_body.extend_from_slice(start_body);
+    }
+
     for hop in 0..=5 {
+        if web2 {
+            s.top_host.clear();
+            let hh = u.host.get();
+            let _ = s.top_host.push(&hh[..hh.len().min(128)]);
+        }
         s.raw_len = 0;
         s.loc = Some(Loc::Net(u));
-        // condition 1c (a): a secure page starts only with room for all of it, never to run out half way
         if u.https && !heap_room_for_https() {
             message_page(&[
                 b"There is not enough free memory to open a secure page now.",
@@ -707,7 +895,6 @@ fn load(start: Loc) {
                 }
             }
         };
-        // condition 4: a redirect never takes Dira to a more private place than the server that sent it
         if let Some(f) = from {
             if !url::redirect_ok(f, ip) {
                 let mut shown = Shown::new();
@@ -724,17 +911,42 @@ fn load(start: Loc) {
         let blk = block();
         let mask_id = blk._r1[0];
         let mask_seed = u32::from_le_bytes([blk._r1[1], blk._r1[2], blk._r1[3], blk._r1[4]]);
+        if web2 && s.cookies.sync_persona(mask_id, mask_seed) {
+            out(&[b"[dira25] cookies wiped persona=", Num::new(mask_id as u64).get()]);
+        }
+
         let mut req = [0u8; REQ_MAX];
-        let Some(n) = http::request_masked(&u, mask_id, mask_seed, &mut req) else {
-            message_page(&[b"This address is too long for Dira M1 (one request is at most 1024 bytes)."]);
-            return set_status(&[b"address too long"]);
+        let n = if web2 {
+            let mut ck = [0u8; 512];
+            let ck_len = s.cookies.write_cookie_header(s.top_host.get(), &u, true, &mut ck);
+            let opts = ReqOpts {
+                method: cur_method,
+                accept: b"text/html, text/plain;q=0.9, image/svg+xml;q=0.8",
+                allow_gzip: true,
+                cookie: &ck[..ck_len],
+                form_body: if cur_method == Method::Post { &owned_body } else { b"" },
+                mask: mask_id,
+                seed: mask_seed,
+            };
+            let Some(rn) = http::request_with(&u, &opts, &mut req) else {
+                message_page(&[b"This address or form request is too long for Dira (at most 2048 bytes)."]);
+                return set_status(&[b"address too long"]);
+            };
+            rn
+        } else {
+            let Some(rn) = http::request_masked(&u, mask_id, mask_seed, &mut req[..1024]) else {
+                message_page(&[b"This address is too long for Dira M1 (one request is at most 1024 bytes)."]);
+                return set_status(&[b"address too long"]);
+            };
+            rn
         };
+
         if hops.len() > 0 {
             hops.push(b" -> ");
         }
         ip_text(ip, &mut hops);
         let ipn = u32::from_be_bytes(ip) as u64;
-        let c = sys(SYS_TCP_DIAL, net, ipn, u.port as u64, 10_000, 0); // a real router's DHCP can take seconds
+        let c = sys(SYS_TCP_DIAL, net, ipn, u.port as u64, 10_000, 0);
         if c < 0 {
             let mut where_: Buf<16> = Buf::new();
             ip_text(ip, &mut where_);
@@ -742,24 +954,22 @@ fn load(start: Loc) {
         }
         let conn = c as u64;
         s.resp.reset();
+        s.resp.set_allow_compressed(web2);
         s.page.reset();
         let mut started = false;
-        let mut err: i64;
+        let mut err: i64 = 0;
         let mut tls_fail: Option<tls::TlsFail> = None;
+        let mut raw_body = alloc::vec::Vec::new();
+
         if u.https {
-            // M2: the same dial, the same request and the same page sink, through TLS 1.3 (tls.rs)
             let until = t0 + WAIT_MS;
             let net_err = core::cell::Cell::new(0i64);
             let host_s = core::str::from_utf8(host).unwrap_or("");
             let send = |b: &[u8]| -> bool {
-                for ch in b.chunks(REQ_MAX) {
-                    let r = sys(SYS_TCP_SEND, conn, ch.as_ptr() as u64, ch.len() as u64, 0, 0);
-                    if r != ch.len() as i64 {
-                        if r < 0 {
-                            net_err.set(r);
-                        }
-                        return false;
-                    }
+                let rc = tcp_send_all(conn, b);
+                if rc < 0 {
+                    net_err.set(rc);
+                    return false;
                 }
                 true
             };
@@ -781,15 +991,26 @@ fn load(start: Loc) {
                 }
             };
             let began = core::cell::Cell::new(false);
+            let full_flag = core::cell::Cell::new(false);
             let (resp, html, page, raw_html, raw_len) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html, &mut s.raw_len);
             let sink = |bytes: &[u8]| -> bool {
                 let mut full = false;
                 let mut each = |rr: &Resp, b2: &[u8]| {
+                    if web2 && (rr.content_encoding != ContentEncoding::Identity || rr.kind == Kind::Other) {
+                        let cap = img::MAX_INPUT_BYTES;
+                        let rem = cap.saturating_sub(raw_body.len());
+                        let take = b2.len().min(rem);
+                        raw_body.extend_from_slice(&b2[..take]);
+                        if b2.len() > take {
+                            full = true;
+                        }
+                        return;
+                    }
                     if !began.get() {
                         html.start(rr.kind == Kind::Text, rr.latin1);
                         began.set(true);
                     }
-                    if rr.kind == Kind::Html {
+                    if rr.kind == Kind::Html && *raw_len < RAW_HTML_MAX {
                         let take = b2.len().min(RAW_HTML_MAX - *raw_len);
                         raw_html[*raw_len..*raw_len + take].copy_from_slice(&b2[..take]);
                         *raw_len += take;
@@ -802,10 +1023,12 @@ fn load(start: Loc) {
                     }
                 };
                 let more = resp.feed(bytes, &mut each);
-                more && !full
+                if full {
+                    full_flag.set(true);
+                }
+                more && !full_flag.get()
             };
             if let Err(f) = tls::https_get(host_s, &req[..n], send, recv, sink) {
-                // a connection that broke mid-page goes the plain way below (what arrived stays, with the reason)
                 if f != tls::TlsFail::Network {
                     tls_fail = Some(f);
                 }
@@ -813,20 +1036,19 @@ fn load(start: Loc) {
             started = began.get();
             err = net_err.get();
         } else {
-            let sent = sys(SYS_TCP_SEND, conn, req.as_ptr() as u64, n as u64, 0, 0);
-            err = if sent < 0 { sent } else { 0 };
+            let sr = tcp_send_all(conn, &req[..n]);
+            if sr < 0 {
+                err = sr;
+            }
             let mut seg = [0u8; SEG];
             let until = t0 + WAIT_MS;
             while err == 0 {
                 let r = sys(SYS_TCP_RECV, conn, seg.as_mut_ptr() as u64, SEG as u64, 50, 0);
                 if r == 0 {
-                    break; // the server closed: the page is all here
+                    break;
                 }
                 if r == E_WOULDBLOCK {
-                    if keys_say_stop() {
-                        break;
-                    }
-                    if ms_now() >= until {
+                    if keys_say_stop() || ms_now() >= until {
                         break;
                     }
                     continue;
@@ -838,6 +1060,16 @@ fn load(start: Loc) {
                 let (resp, html, page, raw_html, raw_len) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html, &mut s.raw_len);
                 let mut full = false;
                 let mut sink = |rr: &Resp, bytes: &[u8]| {
+                    if web2 && (rr.content_encoding != ContentEncoding::Identity || rr.kind == Kind::Other) {
+                        let cap = img::MAX_INPUT_BYTES;
+                        let rem = cap.saturating_sub(raw_body.len());
+                        let take = bytes.len().min(rem);
+                        raw_body.extend_from_slice(&bytes[..take]);
+                        if bytes.len() > take {
+                            full = true;
+                        }
+                        return;
+                    }
                     if !started {
                         html.start(rr.kind == Kind::Text, rr.latin1);
                         started = true;
@@ -856,15 +1088,25 @@ fn load(start: Loc) {
                 };
                 let more = resp.feed(&seg[..r as usize], &mut sink);
                 if !more || full {
-                    break; // the answer is complete, or the page holds all it can: read no more
+                    break;
                 }
             }
         }
-        // close it at once: a page Dira stopped reading must not hold the shell (DIRA_OPEN_SLOW_CLOSE.md); a load the
-        // person stopped is reset at once (how = 1), not left waiting 200 ms on a server that says nothing
+
         let how = if s.stop != Stop::No { 1 } else { 0 };
         sys(SYS_TCP_CLOSE, conn, how, 0, 0, 0);
         s.resp.closed();
+
+        if web2 && s.resp.have_headers() {
+            for ci in 0..s.resp.n_set_cookies {
+                let sc = s.resp.set_cookies[ci].get();
+                let ok = s.cookies.store_set_cookie(s.top_host.get(), &u, sc);
+                if !ok {
+                    out(&[b"[dira25] cookie rejected on ", u.host.get()]);
+                }
+            }
+        }
+
         if let Some(f) = tls_fail {
             message_page(&[f.text()]);
             return set_status(&[b"secure page refused"]);
@@ -898,7 +1140,6 @@ fn load(start: Loc) {
                 return set_status(&[b"too many redirects"]);
             }
             match url::resolve(&u, s.resp.location.get()) {
-                // a secure page never takes Dira to a page that is not secure by itself (M2: no silent downgrade)
                 Ok(Some(next)) if u.https && !next.https => {
                     let mut shown = Shown::new();
                     url::show(&next, &mut shown);
@@ -911,6 +1152,10 @@ fn load(start: Loc) {
                     return set_status(&[b"redirect to a page that is not secure not followed"]);
                 }
                 Ok(Some(next)) => {
+                    if matches!(s.resp.status, 301 | 302 | 303) && cur_method == Method::Post {
+                        cur_method = Method::Get;
+                        owned_body.clear();
+                    }
                     from = Some(ip);
                     u = next;
                     continue;
@@ -921,15 +1166,108 @@ fn load(start: Loc) {
                 }
             }
         }
+        if web2 && s.resp.kind == Kind::Other && is_image_ctype(s.resp.ctype.get()) {
+            let enc = s.resp.content_encoding;
+            let unpacked_res = match enc {
+                ContentEncoding::Gzip => img::gunzip_bounded(&raw_body, 4 * 1024 * 1024),
+                ContentEncoding::Deflate => img::zlib_or_raw_inflate(&raw_body, 4 * 1024 * 1024),
+                ContentEncoding::Identity => Ok(core::mem::take(&mut raw_body)),
+            };
+            drop(raw_body);
+            let unpacked = match unpacked_res {
+                Ok(v) => v,
+                Err(_) => {
+                    let msg = if enc == ContentEncoding::Deflate {
+                        b"bad deflate".as_slice()
+                    } else {
+                        b"bad gzip".as_slice()
+                    };
+                    message_page(&[b"The compressed image could not be read."]);
+                    return set_status(&[msg]);
+                }
+            };
+            if svg::looks_like_svg(&unpacked) {
+                let take = unpacked.len().min(RAW_HTML_MAX);
+                s.raw_html[..take].copy_from_slice(&unpacked[..take]);
+                s.raw_len = take;
+            }
+            s.page.title.clear();
+            s.page.title.push(b"Image");
+            let mut st: Buf<100> = Buf::new();
+            st.push(Num::new(s.resp.status as u64).get());
+            st.push(b" ");
+            st.push(phrase(s.resp.status));
+            s.status = st;
+            return;
+        }
         if s.resp.kind == Kind::Other {
             message_page(&[b"This address is a file, not a page:", s.resp.ctype.get(), b"Dira M1 shows web pages and plain text."]);
             return set_status(&[b"not a page"]);
         }
-        if started {
-            s.html.finish(&mut s.page);
-            if s.resp.kind == Kind::Text {
+
+        let final_body_bytes: u64 = if web2 && s.resp.content_encoding != ContentEncoding::Identity {
+            let enc = s.resp.content_encoding;
+            let unpacked_res = match enc {
+                ContentEncoding::Gzip => img::gunzip_bounded(&raw_body, 4 * 1024 * 1024),
+                ContentEncoding::Deflate => img::zlib_or_raw_inflate(&raw_body, 4 * 1024 * 1024),
+                ContentEncoding::Identity => Ok(core::mem::take(&mut raw_body)),
+            };
+            drop(raw_body);
+            let unpacked = match unpacked_res {
+                Ok(v) => v,
+                Err(_) => {
+                    if enc == ContentEncoding::Deflate {
+                        message_page(&[b"The compressed page could not be unpacked (bad deflate stream)."]);
+                        return set_status(&[b"bad deflate"]);
+                    }
+                    message_page(&[b"The compressed page could not be unpacked (bad gzip stream)."]);
+                    return set_status(&[b"bad gzip"]);
+                }
+            };
+            s.html.start(s.resp.kind == Kind::Text, s.resp.latin1);
+            if s.resp.kind == Kind::Html {
+                let take = unpacked.len().min(RAW_HTML_MAX);
+                s.raw_html[..take].copy_from_slice(&unpacked[..take]);
+                s.raw_len = take;
+            } else if s.resp.kind == Kind::Text {
+                push_raw_pre(&mut s.raw_html, &mut s.raw_len, &unpacked);
                 finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
             }
+            s.html.feed(&mut s.page, &unpacked);
+            s.html.finish(&mut s.page);
+            let bl = unpacked.len() as u64;
+            out(&[
+                b"[dira25] load enc=",
+                enc_name(s.resp.content_encoding),
+                b" cookies=",
+                Num::new(s.cookies.count() as u64).get(),
+                b" bytes=",
+                Num::new(bl).get(),
+            ]);
+            bl
+        } else {
+            drop(raw_body);
+            if started {
+                s.html.finish(&mut s.page);
+                if s.resp.kind == Kind::Text {
+                    finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
+                }
+            }
+            if web2 {
+                out(&[
+                    b"[dira25] load enc=",
+                    enc_name(s.resp.content_encoding),
+                    b" cookies=",
+                    Num::new(s.cookies.count() as u64).get(),
+                    b" bytes=",
+                    Num::new(s.resp.body_bytes).get(),
+                ]);
+            }
+            s.resp.body_bytes
+        };
+
+        if s.resp.kind == Kind::Html {
+            run_loaded_scripts();
         }
         page_notes();
         if !s.page.cut && (s.resp.cut || err == E_TOOBIG) {
@@ -942,7 +1280,7 @@ fn load(start: Loc) {
         st.push(b" ");
         st.push(phrase(s.resp.status));
         st.push(b", ");
-        st.push(Num::new(s.resp.body_bytes).get());
+        st.push(Num::new(final_body_bytes).get());
         st.push(b" bytes in ");
         st.push(Num::new(ms_now().saturating_sub(t0)).get());
         st.push(b" ms, at ");
@@ -1095,18 +1433,26 @@ fn rig_test(arg: &[u8]) {
 
 fn run() {
     let blk = block();
-    let arg = &blk.arg[..(blk.arg_len as usize).min(512)];
-    rig_test(arg);
+    let raw_arg = &blk.arg[..(blk.arg_len as usize).min(512)];
+    rig_test(raw_arg);
+    let trimmed = raw_arg.trim_ascii();
+    let (headless_web2, arg) = if blk.mode & MODE_TEXT != 0 && trimmed.starts_with(b"web2 ") {
+        (true, trimmed[5..].trim_ascii())
+    } else {
+        (false, raw_arg)
+    };
     let target = match parse_loc(arg) {
         Ok(t) => t,
         Err(e) => return out(&[b"dira: ", e.as_bytes()]),
     };
     if blk.mode & MODE_TEXT != 0 || blk.cell_h == NONE_H {
         b().window = false;
+        b().web2_mode = headless_web2;
         load(target);
         print_page();
     } else {
         b().window = true;
+        b().web2_mode = true;
         window(target);
     }
 }
@@ -1123,6 +1469,7 @@ enum Mode {
     Browse,
     Address,
     Number,
+    FormInput(u8),
 }
 
 struct Win {
@@ -1239,6 +1586,7 @@ fn draw_foot(w: &Win) {
             r.put(b"   Enter goes, Esc cancels", A_FOOT);
         }
         Mode::Address => r.put(b" Type site (bbc.co.uk) or search words. Enter goes, Esc cancels", A_FOOT),
+        Mode::FormInput(_) => r.put(b" Type form input. Enter submits, Esc cancels", A_FOOT),
         Mode::Browse => {
             r.put(b" g:Go/Search  1-9+Enter:link  j/k:scroll  h:back  q:quit | ", A_FOOT);
             r.put(s.status.get(), A_FOOT_HOT);
@@ -1328,7 +1676,7 @@ fn draw_gfx(w: &Win) {
     }
     let vw = (sz & 0xFFFF) as u16;
     let vh = ((sz >> 16) & 0xFFFF) as u16;
-    if vw < 120 || vh < 60 {
+    if vw < 120 || vh < layout::CHROME_H + 16 {
         return;
     }
     if s.gfx_dirty || s.gfx_vw != vw {
@@ -1360,8 +1708,42 @@ fn draw_gfx(w: &Win) {
         None => false,
     };
     let bar_bytes: &[u8] = if matches!(w.mode, Mode::Address) { s.typed.get() } else { shown.get() };
+    let mut tab_titles: [&[u8]; MAX_TABS] = [b"Tab"; MAX_TABS];
+    let ntabs = s.ntabs.clamp(1, MAX_TABS);
+    for t in 0..ntabs {
+        if t == s.active_tab {
+            tab_titles[t] = if s.page.title.len() > 0 {
+                s.page.title.get()
+            } else {
+                shown.get()
+            };
+        } else if s.tabs[t].title.len() > 0 {
+            tab_titles[t] = s.tabs[t].title.get();
+        }
+    }
+    let mut fvals: [&[u8]; layout::MAX_INPUTS] = [b""; layout::MAX_INPUTS];
+    for idx in 0..s.doc.ninputs.min(layout::MAX_INPUTS) {
+        if (s.form_touched & (1u16 << idx)) != 0 {
+            fvals[idx] = s.form_vals[idx].get();
+        } else {
+            fvals[idx] = s.doc.input_val(idx);
+        }
+    }
     let mut stream = alloc::vec![0u8; layout::MAX_STREAM_BYTES];
-    let n = s.doc.encode_frame(bar_bytes, is_https, matches!(w.mode, Mode::Address), vw, vh, s.gfx_scroll, &mut stream);
+    let n = s.doc.encode_frame_full(
+        bar_bytes,
+        is_https,
+        matches!(w.mode, Mode::Address),
+        vw,
+        vh,
+        s.gfx_scroll,
+        &tab_titles[..ntabs],
+        s.active_tab,
+        s.focused_input,
+        &fvals[..s.doc.ninputs],
+        s.hover_pt,
+        &mut stream,
+    );
     if n > 0 {
         let _ = sys(SYS_CELL_DRAW, cell(), stream.as_ptr() as u64, n as u64, 0, 0);
     }
@@ -1413,14 +1795,29 @@ fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_byt
         let blk = block();
         let mask_id = blk._r1[0];
         let mask_seed = u32::from_le_bytes([blk._r1[1], blk._r1[2], blk._r1[3], blk._r1[4]]);
+        let mut ck = [0u8; 512];
+        let ck_len = s.cookies.write_cookie_header(s.top_host.get(), &u, false, &mut ck);
         let mut req = [0u8; REQ_MAX];
-        let req_len = http::request_accept_masked(&u, accept, mask_id, mask_seed, &mut req)?;
+        let req_len = http::request_with(
+            &u,
+            &ReqOpts {
+                method: Method::Get,
+                accept,
+                allow_gzip: true,
+                cookie: &ck[..ck_len],
+                form_body: b"",
+                mask: mask_id,
+                seed: mask_seed,
+            },
+            &mut req,
+        )?;
         let c = sys(SYS_TCP_DIAL, net, u32::from_be_bytes(ip) as u64, u.port as u64, 5_000, 0);
         if c < 0 {
             return None;
         }
         let conn = c as u64;
         s.sub_resp.reset();
+        s.sub_resp.set_allow_compressed(true);
         let mut out = alloc::vec::Vec::new();
         let mut overflow = false;
         let until = ms_now() + 8_000;
@@ -1432,12 +1829,7 @@ fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_byt
             }
             let host_s = core::str::from_utf8(u.host.get()).unwrap_or("");
             let send = |buf: &[u8]| -> bool {
-                for ch in buf.chunks(REQ_MAX) {
-                    if sys(SYS_TCP_SEND, conn, ch.as_ptr() as u64, ch.len() as u64, 0, 0) != ch.len() as i64 {
-                        return false;
-                    }
-                }
-                true
+                tcp_send_all(conn, buf) == 0
             };
             let recv = |buf: &mut [u8]| -> Option<usize> {
                 loop {
@@ -1473,8 +1865,10 @@ fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_byt
             };
             let _ = tls::https_get(host_s, &req[..req_len], send, recv, sink);
         } else {
-            let sent = sys(SYS_TCP_SEND, conn, req.as_ptr() as u64, req_len as u64, 0, 0);
-            if sent == req_len as i64 {
+            if tcp_send_all(conn, &req[..req_len]) < 0 {
+                overflow = true;
+            }
+            if !overflow {
                 let mut seg = [0u8; SEG];
                 loop {
                     let r = sys(SYS_TCP_RECV, conn, seg.as_mut_ptr() as u64, SEG as u64, 50, 0);
@@ -1511,6 +1905,9 @@ fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_byt
         sys(SYS_TCP_CLOSE, conn, if overflow { 1 } else { 0 }, 0, 0, 0);
         s.sub_resp.closed();
 
+        for ci in 0..s.sub_resp.n_set_cookies {
+            let _ = s.cookies.store_set_cookie(s.top_host.get(), &u, s.sub_resp.set_cookies[ci].get());
+        }
         if s.sub_resp.redirect() {
             let Ok(Some(next)) = url::resolve(&u, s.sub_resp.location.get()) else {
                 return None;
@@ -1523,7 +1920,11 @@ fn fetch_subresource(base: Option<&Url>, raw_href: &[u8], accept: &[u8], max_byt
             continue;
         }
         if (200..300).contains(&s.sub_resp.status) && !out.is_empty() {
-            return Some(out);
+            return match s.sub_resp.content_encoding {
+                ContentEncoding::Gzip => img::gunzip_bounded(&out, max_bytes).ok(),
+                ContentEncoding::Deflate => img::zlib_or_raw_inflate(&out, max_bytes).ok(),
+                ContentEncoding::Identity => Some(out),
+            };
         }
         return None;
     }
@@ -1545,7 +1946,7 @@ fn load_graphical_assets() {
 
     let raw_len = s.raw_len;
     if let Some(ref base) = base_url {
-        if raw_len > 0 {
+        if raw_len > 0 && s.ext_css_len == 0 {
             let mut link_offs = [(0usize, 0usize); 4];
             let nlinks = {
                 let html = &s.raw_html[..raw_len];
@@ -1558,7 +1959,6 @@ fn load_graphical_assets() {
                 }
                 n
             };
-            s.ext_css_len = 0;
             for k in 0..nlinks {
                 if keys_say_stop() {
                     return;
@@ -1587,26 +1987,34 @@ fn load_graphical_assets() {
     let mut live_rgbx = 0usize;
     s.gfx_n_ready = 0;
     for i in 0..n_imgs {
-        if keys_say_stop() {
-            break;
-        }
         let im_id = s.doc.images[i].id;
+        let def_w = s.doc.images[i].w.max(16);
+        let def_h = s.doc.images[i].h.max(16);
         let Some(src_slice) = s.doc.image_src(i) else { continue };
         let mut src_buf = alloc::vec::Vec::new();
         src_buf.extend_from_slice(src_slice);
 
-        let raw_img = if src_buf.len() >= 5 && src_buf[..5].eq_ignore_ascii_case(b"data:") {
+        let raw_img = if svg::looks_like_svg(&src_buf) {
+            Some(src_buf)
+        } else if src_buf.len() >= 5 && src_buf[..5].eq_ignore_ascii_case(b"data:") {
             img::decode_data_uri(&src_buf, 512 * 1024)
         } else if let Some(ref base) = base_url {
-            fetch_subresource(Some(base), &src_buf, b"image/png, image/jpeg", 512 * 1024)
+            if keys_say_stop() {
+                break;
+            }
+            fetch_subresource(Some(base), &src_buf, b"image/webp, image/png, image/jpeg, image/gif, image/svg+xml, */*;q=0.1", 512 * 1024)
         } else {
             None
         };
-        drop(src_buf);
 
-        let Some(compressed) = raw_img else { continue };
-        let decoded = img::decode(&compressed);
-        drop(compressed);
+        let Some(payload) = raw_img else { continue };
+        let svg_bg = s.doc.images[i].bg;
+        let decoded = if svg::looks_like_svg(&payload) {
+            svg::decode_svg_with_bg(&payload, def_w, def_h, svg_bg)
+        } else {
+            img::decode(&payload)
+        };
+        drop(payload);
         let Ok(dec) = decoded else { continue };
         let px_bytes = (dec.width as usize).saturating_mul(dec.height as usize).saturating_mul(4);
         if live_rgbx.saturating_add(px_bytes) > 8 * 1024 * 1024 {
@@ -1624,6 +2032,18 @@ fn load_graphical_assets() {
         }
     }
     s.gfx_dirty = true;
+    out(&[
+        b"[dira25] assets boxes=",
+        Num::new(s.doc.nboxes as u64).get(),
+        b" imgs=",
+        Num::new(s.gfx_n_ready as u64).get(),
+        b"/",
+        Num::new(n_imgs as u64).get(),
+        b" forms=",
+        Num::new(s.doc.nforms as u64).get(),
+        b" inputs=",
+        Num::new(s.doc.ninputs as u64).get(),
+    ]);
 }
 
 /// Upload a decoded RGBX image to kernel slot `id` in <= 64 KiB strips (AFR-0001 7.10).
@@ -1713,13 +2133,237 @@ fn nav_forward(w: &mut Win) -> bool {
     true
 }
 
-fn nav_home(w: &mut Win) -> bool {
+fn home_loc() -> Loc {
     let mut name: Buf<NAME_MAX> = Buf::new();
     name.push(b"home.html");
-    go(w, Loc::File(name), true)
+    Loc::File(name)
+}
+
+fn nav_home(w: &mut Win) -> bool {
+    go(w, home_loc(), true)
+}
+
+fn save_active_tab() {
+    let s = b();
+    let t = s.active_tab;
+    if t >= MAX_TABS || !s.tabs[t].used {
+        return;
+    }
+    let mut ttl: Buf<36> = Buf::new();
+    if s.page.title.len() > 0 {
+        let _ = ttl.push(&s.page.title.get()[..s.page.title.len().min(36)]);
+    } else if let Some(l) = &s.loc {
+        let mut sh = Shown::new();
+        loc_text(l, &mut sh);
+        let _ = ttl.push(&sh.get()[..sh.get().len().min(36)]);
+    }
+    let mut html_vec = alloc::vec::Vec::new();
+    if s.raw_len > 0 {
+        html_vec.extend_from_slice(&s.raw_html[..s.raw_len]);
+    }
+    let mut css_vec = alloc::vec::Vec::new();
+    if s.ext_css_len > 0 {
+        css_vec.extend_from_slice(&s.ext_css[..s.ext_css_len]);
+    }
+    s.tabs[t].loc = s.loc;
+    s.tabs[t].top_host = s.top_host;
+    s.tabs[t].title = ttl;
+    s.tabs[t].status = s.status;
+    s.tabs[t].scroll = s.gfx_scroll;
+    s.tabs[t].hist = s.hist;
+    s.tabs[t].nhist = s.nhist;
+    s.tabs[t].fwd = s.fwd;
+    s.tabs[t].nfwd = s.nfwd;
+    s.tabs[t].cached_html = if html_vec.is_empty() { None } else { Some(html_vec) };
+    s.tabs[t].cached_css = if css_vec.is_empty() { None } else { Some(css_vec) };
+}
+
+fn restore_active_tab(w: &mut Win) {
+    let s = b();
+    if s.window {
+        clear_kernel_images();
+    }
+    let t = s.active_tab;
+    s.loc = s.tabs[t].loc;
+    s.top_host = s.tabs[t].top_host;
+    s.status = s.tabs[t].status;
+    s.gfx_scroll = s.tabs[t].scroll;
+    s.hist = s.tabs[t].hist;
+    s.nhist = s.tabs[t].nhist;
+    s.fwd = s.tabs[t].fwd;
+    s.nfwd = s.tabs[t].nfwd;
+    s.focused_input = None;
+    s.form_touched = 0;
+    s.hover_pt = None;
+    s.raw_len = 0;
+    s.ext_css_len = 0;
+    w.mode = Mode::Browse;
+    w.top = 0;
+    if let Some(h) = s.tabs[t].cached_html.as_ref() {
+        let take = h.len().min(RAW_HTML_MAX);
+        s.raw_html[..take].copy_from_slice(&h[..take]);
+        s.raw_len = take;
+    }
+    if let Some(c) = s.tabs[t].cached_css.as_ref() {
+        let take = c.len().min(EXT_CSS_MAX);
+        s.ext_css[..take].copy_from_slice(&c[..take]);
+        s.ext_css_len = take;
+    }
+    s.page.reset();
+    let html_src: &[u8] = if s.raw_len > 0 { &s.raw_html[..s.raw_len] } else { layout::START_PAGE_HTML };
+    s.html.start(false, false);
+    s.html.feed(&mut s.page, html_src);
+    s.html.finish(&mut s.page);
+    if s.tabs[t].title.len() > 0 {
+        s.page.title.clear();
+        s.page.title.push(s.tabs[t].title.get());
+    }
+    rewrap(w);
+    if s.window {
+        load_graphical_assets();
+    }
+    draw_all(w);
+}
+
+fn switch_tab(w: &mut Win, idx: usize) -> bool {
+    let s = b();
+    if idx >= s.ntabs || idx == s.active_tab {
+        return true;
+    }
+    save_active_tab();
+    s.active_tab = idx;
+    restore_active_tab(w);
+    out(&[b"[dira25] tab select=", Num::new(idx as u64).get(), b" total=", Num::new(b().ntabs as u64).get()]);
+    true
+}
+
+fn new_tab(w: &mut Win, to: Loc) -> bool {
+    let s = b();
+    if s.ntabs >= MAX_TABS {
+        return true;
+    }
+    save_active_tab();
+    let idx = s.ntabs;
+    s.tabs[idx] = TabSlot {
+        used: true,
+        loc: Some(to),
+        top_host: Buf::new(),
+        title: Buf::new(),
+        status: Buf::new(),
+        scroll: 0,
+        hist: [None; HIST],
+        nhist: 0,
+        fwd: [None; HIST],
+        nfwd: 0,
+        cached_html: None,
+        cached_css: None,
+    };
+    s.ntabs += 1;
+    s.active_tab = idx;
+    s.hist = [None; HIST];
+    s.nhist = 0;
+    s.fwd = [None; HIST];
+    s.nfwd = 0;
+    let ok = go(w, to, false);
+    out(&[b"[dira25] tab new=", Num::new(idx as u64).get(), b" total=", Num::new(b().ntabs as u64).get()]);
+    ok
+}
+
+fn close_tab(w: &mut Win, idx: usize) -> bool {
+    let s = b();
+    if s.ntabs <= 1 || idx >= s.ntabs {
+        return true;
+    }
+    s.tabs[idx].cached_html = None;
+    s.tabs[idx].cached_css = None;
+    for k in idx..s.ntabs - 1 {
+        let next = core::mem::replace(&mut s.tabs[k + 1], TabSlot {
+            used: false, loc: None, top_host: Buf::new(), title: Buf::new(), status: Buf::new(), scroll: 0,
+            hist: [None; HIST], nhist: 0, fwd: [None; HIST], nfwd: 0, cached_html: None, cached_css: None,
+        });
+        s.tabs[k] = next;
+    }
+    s.tabs[s.ntabs - 1].used = false;
+    s.ntabs -= 1;
+    if s.active_tab >= s.ntabs {
+        s.active_tab = s.ntabs - 1;
+    } else if idx < s.active_tab {
+        s.active_tab -= 1;
+    }
+    restore_active_tab(w);
+    out(&[b"[dira25] tab close=", Num::new(idx as u64).get(), b" total=", Num::new(b().ntabs as u64).get()]);
+    true
+}
+
+fn submit_form(w: &mut Win, form_idx: u8) -> bool {
+    let s = b();
+    if (form_idx as usize) >= s.doc.nforms {
+        return true;
+    }
+    let is_post = s.doc.forms[form_idx as usize].is_post;
+    let action_bytes = s.doc.form_action(form_idx);
+    let mut act_buf: Buf<{ html::LINK_MAX }> = Buf::new();
+    act_buf.push(action_bytes);
+
+    let mut pairs: [(&[u8], &[u8]); layout::MAX_INPUTS] = [(b"", b""); layout::MAX_INPUTS];
+    let mut np = 0usize;
+    for idx in 0..s.doc.ninputs.min(layout::MAX_INPUTS) {
+        let inp = s.doc.inputs[idx];
+        if inp.form_idx != form_idx || inp.kind == layout::InputKind::Submit {
+            continue;
+        }
+        let k = s.doc.input_name(idx);
+        if k.is_empty() {
+            continue;
+        }
+        let v = if (s.form_touched & (1u16 << idx)) != 0 {
+            s.form_vals[idx].get()
+        } else {
+            s.doc.input_val(idx)
+        };
+        pairs[np] = (k, v);
+        np += 1;
+    }
+
+    let mut enc_buf = [0u8; 768];
+    let enc_len = http::form_urlencode(&pairs[..np], &mut enc_buf).unwrap_or(0);
+    let target = if act_buf.len() == 0 {
+        match s.loc {
+            Some(Loc::Net(u)) => Ok(Some(u)),
+            _ => Err("empty form action"),
+        }
+    } else {
+        match &s.loc {
+            Some(Loc::Net(base)) => url::resolve(base, act_buf.get()),
+            _ => url::parse(act_buf.get()).map(Some),
+        }
+    };
+    let Ok(Some(mut dest)) = target else {
+        set_status(&[b"bad form address"]);
+        draw_foot(w);
+        return true;
+    };
+    if is_post {
+        out(&[b"[dira25] submit form=", Num::new(form_idx as u64).get(), b" method=post"]);
+        go_req(w, Loc::Net(dest), true, Method::Post, &enc_buf[..enc_len])
+    } else {
+        if enc_len > 0 {
+            let p = dest.path.get();
+            let qpos = p.iter().position(|&c| c == b'?').unwrap_or(p.len());
+            dest.path.truncate(qpos);
+            let _ = dest.path.push_byte(b'?');
+            let _ = dest.path.push(&enc_buf[..enc_len]);
+        }
+        out(&[b"[dira25] submit form=", Num::new(form_idx as u64).get(), b" method=get"]);
+        go_req(w, Loc::Net(dest), true, Method::Get, b"")
+    }
 }
 
 fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
+    go_req(w, to, remember, Method::Get, b"")
+}
+
+fn go_req(w: &mut Win, to: Loc, remember: bool, method: Method, body: &[u8]) -> bool {
     let s = b();
     if remember {
         if let Some(cur) = s.loc {
@@ -1732,6 +2376,12 @@ fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
         clear_kernel_images();
     }
     w.mode = Mode::Browse;
+    s.focused_input = None;
+    s.form_touched = 0;
+    s.hover_pt = None;
+    for fv in &mut s.form_vals {
+        fv.clear();
+    }
     s.loc = Some(to);
     s.page.reset();
     s.raw_len = 0;
@@ -1743,8 +2393,8 @@ fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
     loc_text(&to, &mut shown);
     set_status(&[b"Loading ", shown.get()]);
     draw_all(w);
-    load(to);
-    if s.resp.status == 200 && s.resp.kind == Kind::Html && s.page.n < 40 && s.page.nlinks == 0 {
+    load_req(to, method, body);
+    if !s.web2_mode && s.resp.status == 200 && s.resp.kind == Kind::Html && s.page.n < 40 && s.page.nlinks == 0 {
         s.page.note(
             b"[Dira M3: this page is mainly a script or input form. Click the top bar or press g to type any site or search words, or press h to go back.]",
             html::R_DIM,
@@ -1777,6 +2427,7 @@ fn go(w: &mut Win, to: Loc, remember: bool) -> bool {
     if matches!(s.stop, Stop::Close | Stop::Quit) {
         return false;
     }
+    save_active_tab();
     draw_all(w);
     true
 }
@@ -1854,8 +2505,10 @@ fn key(w: &mut Win, k: u32) -> bool {
             if w.mode != Mode::Browse {
                 w.mode = Mode::Browse;
                 s.typed.clear();
+                s.focused_input = None;
                 draw_bar(w);
                 draw_foot(w);
+                draw_gfx(w);
             }
         }
         (2.., _) => {
@@ -1889,9 +2542,56 @@ fn key(w: &mut Win, k: u32) -> bool {
             } else if back {
                 s.typed.pop();
                 draw_bar(w);
+                draw_gfx(w);
             } else if k < 0x80 && (0x20..0x7f).contains(&c) {
                 s.typed.push_byte(c);
                 draw_bar(w);
+                draw_gfx(w);
+            }
+        }
+        Mode::FormInput(idx) => {
+            let ii = idx as usize;
+            if k == 0x09 {
+                let mut next = None;
+                let mut pos = ii + 1;
+                while pos < s.doc.ninputs.min(layout::MAX_INPUTS) {
+                    if matches!(s.doc.inputs[pos].kind, layout::InputKind::Text | layout::InputKind::Password) {
+                        next = Some(pos);
+                        break;
+                    }
+                    pos += 1;
+                }
+                if let Some(ni) = next {
+                    if (s.form_touched & (1u16 << ni)) == 0 {
+                        s.form_vals[ni].clear();
+                        let _ = s.form_vals[ni].push(s.doc.input_val(ni));
+                        s.form_touched |= 1u16 << ni;
+                    }
+                    s.focused_input = Some(ni as u8);
+                    w.mode = Mode::FormInput(ni as u8);
+                } else {
+                    s.focused_input = None;
+                    w.mode = Mode::Browse;
+                }
+                draw_foot(w);
+                draw_gfx(w);
+            } else if enter {
+                w.mode = Mode::Browse;
+                s.focused_input = None;
+                let fidx = if ii < s.doc.ninputs { s.doc.inputs[ii].form_idx } else { 0 };
+                return submit_form(w, fidx);
+            } else if back {
+                if ii < layout::MAX_INPUTS {
+                    s.form_touched |= 1u16 << ii;
+                    s.form_vals[ii].pop();
+                    draw_gfx(w);
+                }
+            } else if k < 0x80 && (0x20..0x7f).contains(&c) {
+                if ii < layout::MAX_INPUTS {
+                    s.form_touched |= 1u16 << ii;
+                    s.form_vals[ii].push_byte(c);
+                    draw_gfx(w);
+                }
             }
         }
         Mode::Number => {
@@ -1921,6 +2621,32 @@ fn key(w: &mut Win, k: u32) -> bool {
         Mode::Browse => {
             let page = w.rows.saturating_sub(3).max(1) as isize;
             match k {
+                0x09 => {
+                    for ii in 0..s.doc.ninputs.min(layout::MAX_INPUTS) {
+                        if matches!(s.doc.inputs[ii].kind, layout::InputKind::Text | layout::InputKind::Password) {
+                            if (s.form_touched & (1u16 << ii)) == 0 {
+                                s.form_vals[ii].clear();
+                                let _ = s.form_vals[ii].push(s.doc.input_val(ii));
+                                s.form_touched |= 1u16 << ii;
+                            }
+                            s.focused_input = Some(ii as u8);
+                            w.mode = Mode::FormInput(ii as u8);
+                            draw_foot(w);
+                            draw_gfx(w);
+                            break;
+                        }
+                    }
+                }
+                0x14 => return new_tab(w, home_loc()),
+                0x17 => return close_tab(w, s.active_tab),
+                0x5B => {
+                    let prev = s.active_tab.saturating_sub(1);
+                    return switch_tab(w, prev);
+                }
+                0x5D => {
+                    let next = (s.active_tab + 1).min(s.ntabs.saturating_sub(1));
+                    return switch_tab(w, next);
+                }
                 0x20 | 0x66 => return scroll(w, page),
                 0x62 => return scroll(w, -page),
                 0x6A => return scroll(w, 1),
@@ -1936,6 +2662,7 @@ fn key(w: &mut Win, k: u32) -> bool {
                     s.typed.clear();
                     draw_bar(w);
                     draw_foot(w);
+                    draw_gfx(w);
                 }
                 0x72 => {
                     if let Some(l) = s.loc {
@@ -1956,6 +2683,22 @@ fn key(w: &mut Win, k: u32) -> bool {
         }
     }
     true
+}
+
+fn pointer_hits_hover_box(s: &State, pt: Option<(u16, u16)>) -> Option<usize> {
+    let (px, py) = pt?;
+    if py < layout::CHROME_H || px >= s.gfx_vw.saturating_sub(layout::SCROLLBAR_W) {
+        return None;
+    }
+    let dy = s.gfx_scroll.saturating_add((py - layout::CHROME_H) as u32);
+    for (idx, bx) in s.doc.boxes[..s.doc.nboxes].iter().enumerate().rev() {
+        if (bx.hover_bg >> 24) != 0 || (bx.hover_fg >> 24) != 0 || (bx.hover_border >> 24) != 0 {
+            if px >= bx.x && px < bx.x.saturating_add(bx.w) && dy >= bx.y && dy < bx.y.saturating_add(bx.h as u32) {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 fn window(target: Loc) {
@@ -1983,9 +2726,18 @@ fn window(target: Loc) {
                 let py = ((payload >> 11) & 0x7FF) as u16;
                 let btn = ((payload >> 22) & 3) as u8;
                 let act = ((payload >> 24) & 7) as u8;
-                if act == 1 && btn == 1 {
+                if act == 0 {
                     let s = b();
-                    match s.doc.hit_test(px, py, s.gfx_vw, s.gfx_vh, s.gfx_scroll) {
+                    let old = pointer_hits_hover_box(s, s.hover_pt);
+                    s.hover_pt = Some((px, py));
+                    let now = pointer_hits_hover_box(s, s.hover_pt);
+                    if old != now {
+                        draw_gfx(&w);
+                    }
+                } else if act == 1 && btn == 1 {
+                    let s = b();
+                    let ntabs = s.ntabs;
+                    match s.doc.hit_test_full(px, py, s.gfx_vw, s.gfx_vh, s.gfx_scroll, ntabs) {
                         layout::HitTarget::BackBtn => {
                             open = nav_back(&mut w);
                         }
@@ -2003,7 +2755,33 @@ fn window(target: Loc) {
                         layout::HitTarget::UrlBar => {
                             w.mode = Mode::Address;
                             s.typed.clear();
+                            s.focused_input = None;
                             draw_all(&w);
+                        }
+                        layout::HitTarget::TabSelect(ti) => {
+                            open = switch_tab(&mut w, ti as usize);
+                        }
+                        layout::HitTarget::TabClose(ti) => {
+                            open = close_tab(&mut w, ti as usize);
+                        }
+                        layout::HitTarget::TabNew => {
+                            open = new_tab(&mut w, home_loc());
+                        }
+                        layout::HitTarget::FormInput(idx) => {
+                            let ii = idx as usize;
+                            if ii < layout::MAX_INPUTS {
+                                if (s.form_touched & (1u16 << ii)) == 0 {
+                                    s.form_vals[ii].clear();
+                                    let _ = s.form_vals[ii].push(s.doc.input_val(ii));
+                                    s.form_touched |= 1u16 << ii;
+                                }
+                                s.focused_input = Some(idx);
+                                w.mode = Mode::FormInput(idx);
+                                draw_gfx(&w);
+                            }
+                        }
+                        layout::HitTarget::FormSubmit(fidx) => {
+                            open = submit_form(&mut w, fidx);
                         }
                         layout::HitTarget::ScrollTrack(ratio) => {
                             let body_h = s.gfx_vh.saturating_sub(layout::CHROME_H) as u32;
@@ -2013,14 +2791,19 @@ fn window(target: Loc) {
                         }
                         layout::HitTarget::Link(idx) => {
                             if let Some(href) = s.doc.href_of(idx) {
-                                let mut h: Buf<{ html::LINK_MAX }> = Buf::new();
-                                h.push(href);
-                                let resolved = match &s.loc {
-                                    Some(Loc::Net(base)) => url::resolve(base, h.get()).map(|o| o.map(Loc::Net)),
-                                    _ => parse_loc(h.get()).map(Some),
-                                };
-                                if let Ok(Some(loc)) = resolved {
-                                    open = go(&mut w, loc, true);
+                                if let Some(js_code) = href.strip_prefix(b"@js://") {
+                                    let code_copy = js_code.to_vec();
+                                    run_onclick_handler(&mut w, &code_copy);
+                                } else {
+                                    let mut h: Buf<{ html::LINK_MAX }> = Buf::new();
+                                    h.push(href);
+                                    let resolved = match &s.loc {
+                                        Some(Loc::Net(base)) => url::resolve(base, h.get()).map(|o| o.map(Loc::Net)),
+                                        _ => parse_loc(h.get()).map(Some),
+                                    };
+                                    if let Ok(Some(loc)) = resolved {
+                                        open = go(&mut w, loc, true);
+                                    }
                                 }
                             }
                         }
@@ -2041,9 +2824,16 @@ fn window(target: Loc) {
                 }
             }
             EV_RESIZE => {
-                let (c, r) = (((payload >> 14) & 0x3FFF) as usize, (payload & 0x3FFF) as usize);
+                let (mut c, mut r) = (((payload >> 14) & 0x3FFF) as usize, (payload & 0x3FFF) as usize);
+                let g = sys(SYS_CELL_SIZE, cell(), 0, 0, 0, 0);
+                if g > 0 {
+                    let g = g as u64;
+                    c = ((g >> 14) & 0x3FFF) as usize;
+                    r = (g & 0x3FFF) as usize;
+                }
                 w.cols = c.min(COLS_MAX);
                 w.rows = r;
+                b().gfx_dirty = true;
                 rewrap(&mut w);
                 draw_all(&w);
             }
@@ -2054,5 +2844,6 @@ fn window(target: Loc) {
             _ => {}
         }
     }
+    clear_kernel_images();
     out(&[b"[dira] closed (", if b().stop == Stop::Close { &b"the close box"[..] } else { &b"q"[..] }, b")"]);
 }

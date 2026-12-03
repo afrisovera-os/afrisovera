@@ -19,18 +19,22 @@ pub const OP_BORDER: u8 = 3;
 pub const OP_TEXT: u8 = 4;
 pub const OP_IMAGE: u8 = 5;
 
-/// Graphical browser chrome dimensions (logical pixels).
-pub const CHROME_H: u16 = 38;
+/// Graphical browser chrome dimensions (logical pixels: 38 px nav bar + 22 px tab strip).
+pub const NAV_BAR_H: u16 = 38;
+pub const TAB_BAR_H: u16 = 22;
+pub const CHROME_H: u16 = NAV_BAR_H + TAB_BAR_H;
 pub const SCROLLBAR_W: u16 = 10;
 
 pub const MAX_BOXES: usize = 512;
 pub const TEXT_POOL_CAP: usize = 32 * 1024;
 pub const MAX_HITS: usize = 256;
 pub const MAX_IMG_SLOTS: usize = 32;
+pub const MAX_FORMS: usize = 8;
+pub const MAX_INPUTS: usize = 16;
 const MAX_STACK: usize = 32;
 
-/// Built-in 2026 Dira Start Page featuring inline PNG emblem and 7 clickable Speed Dials.
-pub const START_PAGE_HTML: &[u8] = br#"<style>body { background-color: #120F0D; color: #F2EADC; }.hero { background-color: #1D1714; border: 1px solid #C8963A; padding: 6px 9px; margin-bottom: 4px; border-radius: 8px; }.hero-row { display: flex; flex-direction: row; gap: 10px; }.hero-txt { width: 88%; }.hero h1 { color: #F2C14E; margin-top: 0; margin-bottom: 1px; }.sub { color: #B8A99A; margin-top: 0; margin-bottom: 0; }.sd { color: #E8DEC8; font-size: small; margin-top: 2px; margin-bottom: 4px; }.grid { display: flex; flex-direction: row; flex-wrap: wrap; gap: 5px; }.dial { background-color: #1D1714; border: 1px solid #4A3B2F; padding: 4px 5px; width: 32%; border-radius: 6px; }.dial h3 { color: #F2C14E; font-size: small; margin-top: 0; margin-bottom: 1px; }.dial p { color: #9E8F80; font-size: small; margin-top: 0; margin-bottom: 0; }.tips { background-color: #181411; border: 1px solid #352A21; padding: 4px 7px; margin-top: 5px; color: #C4B6A4; font-size: small; }.tips p { margin-top: 0; margin-bottom: 0; }</style><div class="hero"><div class="hero-row"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAmklEQVR42mM4Mc2KKogBiCWEBfCgTwf9gAi/GsIGQUwhaBYBg5BNwW8WPoMwTcFjFk6DkLWhMbCahd0gNA2YbEyzsBiEqRQrF80sdIOwKsIlgiyIYhAuZ+MRhIsjDMJlit68LDjCYxbUILjQjRVOaAjZIExZuEZqG0Q1r1EzsKkZ/dRMkNTMItTMtNQsRqhZsFGzqCW58KcKAgCDfzYDj4VESwAAAABJRU5ErkJggg==" width="24" height="24" alt="Dira"><div class="hero-txt"><h1>Dira 2.0</h1><p class="sub">TLS 1.3 &amp; CSS graphical browser</p></div></div></div><h3 class="sd">Speed Dial</h3><div class="grid"><a class="dial" href="https://lite.duckduckgo.com/lite/"><h3>DuckDuckGo</h3><p>duckduckgo.com</p></a><a class="dial" href="https://en.wikipedia.org/wiki/Main_Page"><h3>Wikipedia</h3><p>wikipedia.org</p></a><a class="dial" href="https://www.bbc.com/"><h3>BBC News</h3><p>bbc.com</p></a><a class="dial" href="https://github.com/"><h3>GitHub</h3><p>github.com</p></a><a class="dial" href="https://news.ycombinator.com/"><h3>Hacker News</h3><p>ycombinator.com</p></a><a class="dial" href="http://afrimail.local/"><h3>AfriCloud Webmail</h3><p>afrimail.local</p></a><a class="dial" href="http://afrihost.local/"><h3>AfriHost Local</h3><p>afrihost.local</p></a></div><div class="tips"><p>Click card or g: Go | &lt; &gt; Back/Fwd | H Home | R Reload</p></div>"#;
+/// Built-in Dira 3.0 Start Page showcasing JS DOM, WebP, CSS Grid, custom variables, `calc()`, `:hover`, `@media`, inline SVG, and interactive form.
+pub const START_PAGE_HTML: &[u8] = br##"<style>:root { --gold: #F2C14E; --card: #1D1714; --surface: #120F0D; --text: #F2EADC; --line: #4A3B2F; } body { background-color: var(--surface); color: var(--text); } .hero { background-color: var(--card); border: 1px solid #C8963A; padding: 3px 8px; margin-bottom: 3px; border-radius: 8px; width: calc(100% - 2px); } .hero-row { display: flex; flex-direction: row; gap: 8px; } .hero-txt { width: calc(88% - 8px); } .hero h1 { color: var(--gold); font-size: large; margin-top: 0; margin-bottom: 0; } .sub { color: #B8A99A; font-size: small; margin-top: 0; margin-bottom: 0; } .searchbar { background-color: #181411; border: 1px solid var(--line); padding: 3px 6px; margin-top: 0; margin-bottom: 3px; display: flex; flex-direction: row; gap: 6px; width: calc(100% - 2px); } .searchbar input { width: 78%; background-color: #0E0B09; color: var(--text); border: 1px solid #5E4721; padding: 2px 6px; } .searchbar button { width: calc(22% - 6px); background-color: #2A211A; color: var(--gold); border: 1px solid #C8963A; padding: 2px 8px; } .sd { color: #E8DEC8; font-size: small; margin-top: 0; margin-bottom: 2px; } .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; } .dial { background-color: var(--card); border: 1px solid var(--line); padding: 2px 5px; border-radius: 6px; } .dial:hover { background-color: #2A211A; border-color: var(--gold); } .dial h3 { color: var(--gold); font-size: small; margin-top: 0; margin-bottom: 0; } .dial p { color: #9E8F80; font-size: small; margin-top: 0; margin-bottom: 0; } .tips { background-color: #181411; border: 1px solid #352A21; padding: 2px 6px; margin-top: 3px; color: #C4B6A4; font-size: small; width: calc(100% - 2px); } .tips p { margin-top: 0; margin-bottom: 0; } @media (max-width: 380px) { .grid { grid-template-columns: repeat(2, 1fr); } }</style><div class="hero"><div class="hero-row"><svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="12" fill="#120F0D" stroke="#F2C14E" stroke-width="1.5"/><polygon points="14,5 19,14 14,23 9,14" fill="#F2C14E"/><circle cx="14" cy="14" r="2.5" fill="#120F0D"/></svg><div class="hero-txt"><h1>Dira 3.0</h1><p class="sub">JS DOM, WebP, CSS Grid, SVG, Cookies, Forms and Tabs</p></div></div></div><form class="searchbar" action="https://lite.duckduckgo.com/lite/" method="get"><input type="text" name="q" placeholder="Search the web..."><button type="submit">Search</button></form><h3 class="sd">Speed Dial</h3><div class="grid"><a class="dial" href="https://lite.duckduckgo.com/lite/"><h3>DuckDuckGo</h3><p>duckduckgo.com</p></a><a class="dial" href="https://en.wikipedia.org/wiki/Main_Page"><h3>Wikipedia</h3><p>wikipedia.org</p></a><a class="dial" href="https://www.bbc.com/"><h3>BBC News</h3><p>bbc.com</p></a><a class="dial" href="https://github.com/"><h3>GitHub</h3><p>github.com</p></a><a class="dial" href="https://news.ycombinator.com/"><h3>Hacker News</h3><p>ycombinator.com</p></a><a class="dial" href="http://afrimail.local/"><h3>AfriCloud Webmail</h3><p>afrimail.local</p></a><a class="dial" href="http://afrihost.local/"><h3>AfriHost Local</h3><p>afrihost.local</p></a></div><div class="tips"><p>Click card or g: Go | Ctrl+T Tab | &lt; &gt; Back/Fwd | H Home | R Reload</p></div>"##;
 
 /// What a pointer click in the Dira graphical window hit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +45,11 @@ pub enum HitTarget {
     ReloadBtn,
     HomeBtn,
     UrlBar,
+    TabSelect(u8),
+    TabClose(u8),
+    TabNew,
+    FormInput(u8),
+    FormSubmit(u8),
     ScrollTrack(u16), // target ratio 0..=1000
     Link(u16),        // index into Doc::hits / href pool
 }
@@ -52,10 +61,15 @@ pub struct LayoutBox {
     pub w: u16,
     pub h: u16,
     pub style: Style,
+    pub hover_fg: u32,
+    pub hover_bg: u32,
+    pub hover_border: u32,
     pub text_off: u32,
     pub text_len: u16,
-    pub link_idx: u16, // 0xFFFF = none
-    pub img_id: u16,   // 0 = none, 1..=32 = image slot
+    pub link_idx: u16,   // 0xFFFF = none
+    pub input_idx: u16,  // 0xFFFF = none
+    pub submit_form: u16,// 0xFFFF = none
+    pub img_id: u16,     // 0 = none, 1..=32 = image slot
     pub img_w: u16,
     pub img_h: u16,
     pub is_hr: bool,
@@ -69,13 +83,76 @@ impl LayoutBox {
             w: 0,
             h: 0,
             style: Style::default_body(),
+            hover_fg: 0,
+            hover_bg: 0,
+            hover_border: 0,
             text_off: 0,
             text_len: 0,
             link_idx: 0xFFFF,
+            input_idx: 0xFFFF,
+            submit_form: 0xFFFF,
             img_id: 0,
             img_w: 0,
             img_h: 0,
             is_hr: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputKind {
+    Text,
+    Password,
+    Hidden,
+    Submit,
+}
+
+#[derive(Clone, Copy)]
+pub struct FormDef {
+    pub action_off: u32,
+    pub action_len: u16,
+    pub is_post: bool,
+}
+
+impl FormDef {
+    const fn empty() -> Self {
+        Self { action_off: 0, action_len: 0, is_post: false }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct InputDef {
+    pub form_idx: u8,
+    pub kind: InputKind,
+    pub name_off: u32,
+    pub name_len: u16,
+    pub val_off: u32,
+    pub val_len: u16,
+    pub ph_off: u32,
+    pub ph_len: u16,
+    pub box_idx: u16,
+    pub x: u16,
+    pub y: u32,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl InputDef {
+    const fn empty() -> Self {
+        Self {
+            form_idx: 0,
+            kind: InputKind::Text,
+            name_off: 0,
+            name_len: 0,
+            val_off: 0,
+            val_len: 0,
+            ph_off: 0,
+            ph_len: 0,
+            box_idx: 0xFFFF,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
         }
     }
 }
@@ -104,11 +181,12 @@ pub struct ImageRef {
     pub w: u16,
     pub h: u16,
     pub loaded: bool,
+    pub bg: u32,
 }
 
 impl ImageRef {
     const fn empty() -> Self {
-        Self { id: 0, src_off: 0, src_len: 0, w: 0, h: 0, loaded: false }
+        Self { id: 0, src_off: 0, src_len: 0, w: 0, h: 0, loaded: false, bg: 0x00_FF_FF_FF }
     }
 }
 
@@ -118,6 +196,7 @@ struct StackFrame {
     anc: Ancestor,
     inner_x: u16,
     inner_w: u16,
+    paint_bg: u32,
     box_idx: Option<usize>,
     start_y: u32,
     flex_row: bool,
@@ -128,7 +207,12 @@ struct StackFrame {
     flex_cell_w: u16,
     is_tr: bool,
     tr_box_start: usize,
+    grid_cols: u8,
+    grid_col: u8,
+    grid_row_start: usize,
+    is_form: bool,
     link_idx: Option<u16>,
+    submit_form: Option<u8>,
     tag_is_a: bool,
     tag_is_li: bool,
 }
@@ -140,6 +224,7 @@ impl StackFrame {
             anc: Ancestor::empty(),
             inner_x: 8,
             inner_w: 600,
+            paint_bg: 0xFF_FF_FF_FF,
             box_idx: None,
             start_y: 0,
             flex_row: false,
@@ -150,7 +235,12 @@ impl StackFrame {
             flex_cell_w: 0,
             is_tr: false,
             tr_box_start: 0,
+            grid_cols: 0,
+            grid_col: 0,
+            grid_row_start: 0,
+            is_form: false,
             link_idx: None,
+            submit_form: None,
             tag_is_a: false,
             tag_is_li: false,
         }
@@ -167,6 +257,10 @@ pub struct Document {
     pub nhits: usize,
     pub images: [ImageRef; MAX_IMG_SLOTS],
     pub nimages: usize,
+    pub forms: [FormDef; MAX_FORMS],
+    pub nforms: usize,
+    pub inputs: [InputDef; MAX_INPUTS],
+    pub ninputs: usize,
     pub sheet: Sheet,
     pub doc_h: u32,
     pub viewport_w: u16,
@@ -184,6 +278,10 @@ impl Document {
             nhits: 0,
             images: [ImageRef::empty(); MAX_IMG_SLOTS],
             nimages: 0,
+            forms: [FormDef::empty(); MAX_FORMS],
+            nforms: 0,
+            inputs: [InputDef::empty(); MAX_INPUTS],
+            ninputs: 0,
             sheet: Sheet::new(),
             doc_h: 0,
             viewport_w: 640,
@@ -196,9 +294,42 @@ impl Document {
         self.pool_len = 0;
         self.nhits = 0;
         self.nimages = 0;
+        self.nforms = 0;
+        self.ninputs = 0;
         self.sheet.clear();
         self.doc_h = 0;
         self.bg_color = 0xFF_FA_F8_F5;
+    }
+
+    pub fn form_action(&self, form_idx: u8) -> &[u8] {
+        let i = form_idx as usize;
+        if i >= self.nforms {
+            return b"";
+        }
+        let f = self.forms[i];
+        let s = f.action_off as usize;
+        self.pool.get(s..s.saturating_add(f.action_len as usize)).unwrap_or(b"")
+    }
+
+    pub fn input_name(&self, idx: usize) -> &[u8] {
+        if idx >= self.ninputs { return b""; }
+        let inp = self.inputs[idx];
+        let s = inp.name_off as usize;
+        self.pool.get(s..s.saturating_add(inp.name_len as usize)).unwrap_or(b"")
+    }
+
+    pub fn input_val(&self, idx: usize) -> &[u8] {
+        if idx >= self.ninputs { return b""; }
+        let inp = self.inputs[idx];
+        let s = inp.val_off as usize;
+        self.pool.get(s..s.saturating_add(inp.val_len as usize)).unwrap_or(b"")
+    }
+
+    pub fn input_placeholder(&self, idx: usize) -> &[u8] {
+        if idx >= self.ninputs { return b""; }
+        let inp = self.inputs[idx];
+        let s = inp.ph_off as usize;
+        self.pool.get(s..s.saturating_add(inp.ph_len as usize)).unwrap_or(b"")
     }
 
     pub fn href_of(&self, idx: u16) -> Option<&[u8]> {
@@ -284,6 +415,23 @@ impl Document {
         Some((off, take as u16))
     }
 
+    fn push_pool_pair(&mut self, prefix: &[u8], body: &[u8]) -> Option<(u32, u16)> {
+        if body.is_empty() {
+            return None;
+        }
+        let total = prefix.len().checked_add(body.len())?.min(u16::MAX as usize);
+        let end = self.pool_len.checked_add(total)?;
+        if end > TEXT_POOL_CAP || total <= prefix.len() {
+            return None;
+        }
+        let off = self.pool_len as u32;
+        let btake = total - prefix.len();
+        self.pool[self.pool_len..self.pool_len + prefix.len()].copy_from_slice(prefix);
+        self.pool[self.pool_len + prefix.len()..end].copy_from_slice(&body[..btake]);
+        self.pool_len = end;
+        Some((off, total as u16))
+    }
+
     /// Collect up to 4 `<link rel="stylesheet" href="...">` URLs from `html`.
     pub fn collect_stylesheets<'a>(html: &'a [u8], out: &mut [&'a [u8]; 4]) -> usize {
         let mut count = 0usize;
@@ -343,7 +491,7 @@ impl Document {
         let content_w = vw.saturating_sub(SCROLLBAR_W + 16).max(80);
 
         for css in extra_css {
-            self.sheet.parse_css(css);
+            self.sheet.parse_css_for_viewport(css, vw);
         }
 
         // Pass 1: extract `<style>...</style>` CSS rules while skipping comments and `<script>`.
@@ -361,10 +509,10 @@ impl Document {
                     if style::eq_ic(tname, b"style") && inside.last() != Some(&b'/') {
                         let css_start = gt + 1;
                         if let Some((end_tag, after_tag)) = find_close_tag(html, css_start, b"style") {
-                            self.sheet.parse_css(&html[css_start..end_tag]);
+                            self.sheet.parse_css_for_viewport(&html[css_start..end_tag], vw);
                             i = after_tag;
                         } else {
-                            self.sheet.parse_css(&html[css_start..n]);
+                            self.sheet.parse_css_for_viewport(&html[css_start..n], vw);
                             i = n;
                         }
                         continue;
@@ -392,12 +540,14 @@ impl Document {
         stack[0].anc = Ancestor::from_slices(b"body", b"", b"");
         stack[0].inner_x = 8;
         stack[0].inner_w = content_w;
+        stack[0].paint_bg = self.bg_color;
         stack[0].start_y = 10;
 
         let mut depth: usize = 0;
         let mut cur_y: u32 = 10;
         let mut skip_depth: usize = 0;
         let mut active_href: Option<(u32, u16)> = None;
+        let mut active_form: Option<u8> = None;
         let mut ancs = [Ancestor::empty(); MAX_STACK];
 
         i = 0;
@@ -411,6 +561,7 @@ impl Document {
                     i = (i + 3).min(n);
                     continue;
                 }
+                let tag_open = i;
                 let Some(gt) = find_byte(html, i + 1, b'>') else {
                     break;
                 };
@@ -432,7 +583,18 @@ impl Document {
                         if closing.tag_is_a {
                             active_href = None;
                         }
+                        if closing.is_form {
+                            active_form = None;
+                        }
                         if closing.flex_row && closing.flex_line_h > 0 {
+                            if closing.grid_cols > 0 && closing.grid_row_start < self.nboxes {
+                                let rh = closing.flex_line_h;
+                                for b in &mut self.boxes[closing.grid_row_start..self.nboxes] {
+                                    if b.y == closing.flex_line_y && b.h < rh && ((b.style.bg >> 24) != 0 || b.style.border_w > 0) {
+                                        b.h = rh;
+                                    }
+                                }
+                            }
                             cur_y = closing.flex_line_y.saturating_add(closing.flex_line_h as u32);
                         }
                         if closing.is_tr && closing.tr_box_start < self.nboxes {
@@ -466,6 +628,17 @@ impl Document {
                             });
                             parent.flex_line_h = parent.flex_line_h.max(item_h);
                             parent.flex_x = parent.flex_x.saturating_add(item_w).saturating_add(parent.flex_gap);
+                            if parent.grid_cols > 0 {
+                                parent.grid_col = parent.grid_col.saturating_add(1);
+                                if parent.grid_col >= parent.grid_cols {
+                                    let rh = parent.flex_line_h;
+                                    for b in &mut self.boxes[parent.grid_row_start..self.nboxes] {
+                                        if b.y == parent.flex_line_y && b.h < rh && ((b.style.bg >> 24) != 0 || b.style.border_w > 0) {
+                                            b.h = rh;
+                                        }
+                                    }
+                                }
+                            }
                             cur_y = parent.flex_line_y;
                         } else {
                             cur_y = box_end_y;
@@ -482,6 +655,12 @@ impl Document {
                     continue;
                 }
                 if skip_depth > 0 {
+                    if style::eq_ic(tname, b"svg") && inside.last() != Some(&b'/') {
+                        if let Some((_, after_tag)) = find_close_tag(html, i, b"svg") {
+                            i = after_tag;
+                        }
+                        continue;
+                    }
                     if is_hidden_container(tname) && inside.last() != Some(&b'/') {
                         skip_depth += 1;
                     }
@@ -490,6 +669,70 @@ impl Document {
                 if is_hidden_container(tname) {
                     if inside.last() != Some(&b'/') {
                         skip_depth += 1;
+                    }
+                    continue;
+                }
+                if style::eq_ic(tname, b"svg") {
+                    let parent = &mut stack[depth];
+                    let avail_w = parent.inner_w.max(24);
+                    let svg_bg = (if (parent.paint_bg >> 24) != 0 { parent.paint_bg } else { self.bg_color }) & 0x00FF_FFFF;
+                    let raw_svg = if inside.last() == Some(&b'/') {
+                        &html[tag_open..i]
+                    } else if let Some((_, after_tag)) = find_close_tag(html, i, b"svg") {
+                        let slice = &html[tag_open..after_tag];
+                        i = after_tag;
+                        slice
+                    } else {
+                        &html[tag_open..i]
+                    };
+                    let (vb_w, vb_h) = parse_svg_viewbox_dims(inside);
+                    let mut final_w = attr_val(inside, b"width").and_then(style::parse_px).or(vb_w).unwrap_or(32).clamp(16, avail_w);
+                    let mut final_h = attr_val(inside, b"height").and_then(style::parse_px).or(vb_h).unwrap_or(32).clamp(16, 360);
+                    let mut img_id = 0u16;
+                    let mut loaded = false;
+                    if self.nimages < MAX_IMG_SLOTS && self.nboxes < MAX_BOXES {
+                        if let Some((off, len)) = self.push_pool(raw_svg) {
+                            img_id = (self.nimages + 1) as u16;
+                            for &(rid, rw, rh) in ready_imgs {
+                                if rid == img_id && rw > 0 && rh > 0 {
+                                    final_w = rw.min(avail_w);
+                                    final_h = rh.min(480);
+                                    loaded = true;
+                                    break;
+                                }
+                            }
+                            self.images[self.nimages] = ImageRef {
+                                id: img_id,
+                                src_off: off,
+                                src_len: len,
+                                w: final_w,
+                                h: final_h,
+                                loaded,
+                                bg: svg_bg,
+                            };
+                            self.nimages += 1;
+                        }
+                    }
+                    if self.nboxes < MAX_BOXES {
+                        let place_x = if parent.flex_row { parent.flex_x } else { parent.inner_x };
+                        let place_y = if parent.flex_row { parent.flex_line_y } else { cur_y.saturating_add(4) };
+                        let mut b = LayoutBox::empty();
+                        b.x = place_x;
+                        b.y = place_y;
+                        b.w = final_w;
+                        b.h = final_h;
+                        b.img_id = img_id;
+                        b.img_w = final_w;
+                        b.img_h = final_h;
+                        b.style.bg = 0xFF00_0000 | svg_bg;
+                        self.boxes[self.nboxes] = b;
+                        self.nboxes += 1;
+                        if parent.flex_row {
+                            parent.flex_line_h = parent.flex_line_h.max(final_h);
+                            parent.flex_x = parent.flex_x.saturating_add(final_w).saturating_add(parent.flex_gap);
+                        } else {
+                            cur_y = place_y.saturating_add(final_h as u32 + 6);
+                        }
                     }
                     continue;
                 }
@@ -543,6 +786,7 @@ impl Document {
                                     w: final_w,
                                     h: final_h,
                                     loaded,
+                                    bg: self.bg_color & 0x00FF_FFFF,
                                 };
                                 self.nimages += 1;
                             }
@@ -587,6 +831,8 @@ impl Document {
                 let id_a = attr_val(inside, b"id").unwrap_or(b"");
                 let cls_a = attr_val(inside, b"class").unwrap_or(b"");
                 self.sheet.apply_matching_with_ancestors(tname, id_a, cls_a, &ancs[..=depth], &mut st);
+                let mut h_st = st;
+                let has_hover = self.sheet.apply_matching_hover(tname, id_a, cls_a, &ancs[..=depth], &mut h_st);
                 if let Some(inline_css) = attr_val(inside, b"style") {
                     style::apply_declarations(inline_css, &mut st);
                 }
@@ -596,9 +842,40 @@ impl Document {
 
                 let mut opened_link_idx: Option<u16> = None;
                 let tag_is_a = style::eq_ic(tname, b"a");
+                let oc_attr = attr_val(inside, b"onclick");
+                let tag_is_form = style::eq_ic(tname, b"form");
+                if tag_is_form && self.nforms < MAX_FORMS {
+                    let act = attr_val(inside, b"action").unwrap_or(b"");
+                    let (aoff, alen) = self.push_pool(act).unwrap_or((0, 0));
+                    let is_post = attr_val(inside, b"method").map_or(false, |m| style::eq_ic(m, b"post"));
+                    let fidx = self.nforms as u8;
+                    self.forms[self.nforms] = FormDef { action_off: aoff, action_len: alen, is_post };
+                    self.nforms += 1;
+                    active_form = Some(fidx);
+                }
+                let tag_is_button = style::eq_ic(tname, b"button");
+                let button_is_submit = tag_is_button
+                    && !attr_val(inside, b"type").map_or(false, |t| style::eq_ic(t, b"button") || style::eq_ic(t, b"reset"));
+                let mut js_click = false;
                 if tag_is_a {
                     if let Some(href) = attr_val(inside, b"href") {
-                        active_href = self.push_pool(href);
+                        if href.len() > 11 && href[..11].eq_ignore_ascii_case(b"javascript:") {
+                            active_href = self.push_pool_pair(b"@js://", &href[11..]);
+                            js_click = active_href.is_some();
+                        } else if (href == b"#" || href.is_empty()) && oc_attr.is_some() {
+                            active_href = oc_attr.and_then(|oc| self.push_pool_pair(b"@js://", oc));
+                            js_click = active_href.is_some();
+                        } else {
+                            active_href = self.push_pool(href);
+                        }
+                    } else if let Some(oc) = oc_attr {
+                        active_href = self.push_pool_pair(b"@js://", oc);
+                        js_click = active_href.is_some();
+                    }
+                } else if let Some(oc) = oc_attr {
+                    if !button_is_submit {
+                        active_href = self.push_pool_pair(b"@js://", oc);
+                        js_click = active_href.is_some();
                     }
                 }
 
@@ -620,29 +897,41 @@ impl Document {
 
                 if parent.flex_row {
                     let gap = parent.flex_gap;
-                    let desired = if st.width_pct > 0 {
-                        ((parent.inner_w as u32 * st.width_pct as u32) / 100)
-                            .saturating_sub(if st.width_pct < 90 { gap as u32 / 2 } else { 0 })
-                            .max(60) as u16
+                    let right_lim = parent.inner_x.saturating_add(parent.inner_w);
+                    let rem_w = right_lim.saturating_sub(parent.flex_x);
+                    let desired = if parent.grid_cols > 0 {
+                        parent.flex_cell_w
+                    } else if st.width_pct > 0 {
+                        let base = (parent.inner_w as i32 * st.width_pct as i32) / 100 + st.width_calc_px as i32;
+                        base.saturating_sub(if st.width_calc_px == 0 && st.width_pct < 90 { gap as i32 / 2 } else { 0 })
+                            .clamp(48, parent.inner_w as i32) as u16
                     } else if st.width_px > 0 {
                         st.width_px.min(parent.inner_w)
                     } else if parent.flex_cell_w > 0 {
                         parent.flex_cell_w
+                    } else if !parent.style.flex_wrap && parent.flex_x > parent.inner_x {
+                        rem_w.max(24)
                     } else {
                         ((parent.inner_w.saturating_sub(gap)) / 2).max(80)
                     };
                     box_w = desired.min(parent.inner_w);
-                    let right_lim = parent.inner_x.saturating_add(parent.inner_w);
-                    if parent.style.flex_wrap && parent.flex_x > parent.inner_x && parent.flex_x.saturating_add(box_w) > right_lim {
+                    let wrap_grid = parent.grid_cols > 0 && parent.grid_col >= parent.grid_cols;
+                    let wrap_flex = parent.style.flex_wrap && parent.flex_x > parent.inner_x && parent.flex_x.saturating_add(box_w) > right_lim;
+                    if wrap_grid || (parent.grid_cols == 0 && wrap_flex) {
                         parent.flex_line_y = parent.flex_line_y.saturating_add(parent.flex_line_h as u32 + gap as u32);
                         parent.flex_x = parent.inner_x;
                         parent.flex_line_h = 0;
+                        parent.grid_col = 0;
+                        parent.grid_row_start = self.nboxes;
+                    } else if parent.grid_cols == 0 && !parent.style.flex_wrap && parent.flex_x > parent.inner_x && rem_w >= 24 {
+                        box_w = box_w.min(rem_w);
                     }
                     box_x = parent.flex_x;
                     cur_y = parent.flex_line_y;
                 } else {
                     if st.width_pct > 0 {
-                        box_w = ((parent.inner_w as u32 * st.width_pct as u32) / 100).max(40).min(parent.inner_w as u32) as u16;
+                        let base = (parent.inner_w as i32 * st.width_pct as i32) / 100 + st.width_calc_px as i32;
+                        box_w = base.clamp(40, parent.inner_w as i32) as u16;
                     } else if st.width_px > 0 {
                         box_w = st.width_px.min(parent.inner_w);
                     }
@@ -660,22 +949,74 @@ impl Document {
                 }
 
                 if style::eq_ic(tname, b"input") {
-                    let lbl = attr_val(inside, b"value").or_else(|| attr_val(inside, b"placeholder")).unwrap_or(b"");
+                    let typ = attr_val(inside, b"type").unwrap_or(b"text");
+                    let ikind = if style::eq_ic(typ, b"hidden") {
+                        InputKind::Hidden
+                    } else if style::eq_ic(typ, b"submit") {
+                        InputKind::Submit
+                    } else if style::eq_ic(typ, b"password") {
+                        InputKind::Password
+                    } else {
+                        InputKind::Text
+                    };
+                    let fidx = active_form.unwrap_or(0);
+                    let iname = attr_val(inside, b"name").unwrap_or(b"");
+                    let ival = attr_val(inside, b"value").unwrap_or(b"");
+                    let iph = attr_val(inside, b"placeholder").unwrap_or(b"");
+                    let (noff, nlen) = self.push_pool(iname).unwrap_or((0, 0));
+                    let (voff, vlen) = self.push_pool(ival).unwrap_or((0, 0));
+                    let (poff, plen) = self.push_pool(iph).unwrap_or((0, 0));
+
+                    if ikind == InputKind::Hidden {
+                        if self.ninputs < MAX_INPUTS {
+                            self.inputs[self.ninputs] = InputDef {
+                                form_idx: fidx,
+                                kind: ikind,
+                                name_off: noff, name_len: nlen,
+                                val_off: voff, val_len: vlen,
+                                ph_off: poff, ph_len: plen,
+                                box_idx: 0xFFFF,
+                                x: 0, y: 0, w: 0, h: 0,
+                            };
+                            self.ninputs += 1;
+                        }
+                        continue;
+                    }
+
+                    let lbl: &[u8] = if !ival.is_empty() { ival } else if !iph.is_empty() { iph } else if ikind == InputKind::Submit { b"Submit".as_slice() } else { b"".as_slice() };
                     if self.nboxes < MAX_BOXES {
+                        let bi = self.nboxes;
                         let mut b = LayoutBox::empty();
                         b.x = box_x;
                         b.y = cur_y;
-                        b.w = box_w.min(280);
+                        b.w = if st.width_pct > 0 || st.width_px > 0 { box_w } else if ikind == InputKind::Submit { box_w.min(140) } else { box_w.min(280) };
                         b.h = (st.cap_px as u16).saturating_add(st.pad_top + st.pad_bottom + 6);
                         b.style = st;
+                        if ikind == InputKind::Submit {
+                            b.submit_form = fidx as u16;
+                        } else if self.ninputs < MAX_INPUTS {
+                            b.input_idx = self.ninputs as u16;
+                        }
                         if !lbl.is_empty() {
                             if let Some((off, len)) = self.push_pool(lbl) {
                                 b.text_off = off;
                                 b.text_len = len;
                             }
                         }
-                        self.boxes[self.nboxes] = b;
+                        self.boxes[bi] = b;
                         self.nboxes += 1;
+                        if self.ninputs < MAX_INPUTS {
+                            self.inputs[self.ninputs] = InputDef {
+                                form_idx: fidx,
+                                kind: ikind,
+                                name_off: noff, name_len: nlen,
+                                val_off: voff, val_len: vlen,
+                                ph_off: poff, ph_len: plen,
+                                box_idx: bi as u16,
+                                x: b.x, y: b.y, w: b.w, h: b.h,
+                            };
+                            self.ninputs += 1;
+                        }
                         if parent.flex_row {
                             parent.flex_line_h = parent.flex_line_h.max(b.h);
                             parent.flex_x = parent.flex_x.saturating_add(b.w).saturating_add(parent.flex_gap);
@@ -696,7 +1037,9 @@ impl Document {
                     || st.pad_left > 0
                     || st.pad_right > 0
                     || st.pad_bottom > 0
-                    || (parent.flex_row && !style::eq_ic(tname, b"span"));
+                    || (parent.flex_row && !style::eq_ic(tname, b"span"))
+                    || tag_is_button
+                    || js_click;
 
                 let mut box_idx = None;
                 let start_y = cur_y;
@@ -708,6 +1051,27 @@ impl Document {
                     cb.w = box_w;
                     cb.h = (st.pad_top + st.pad_bottom + 14).max(1);
                     cb.style = st;
+                    if has_hover {
+                        cb.hover_fg = h_st.fg;
+                        cb.hover_bg = h_st.bg;
+                        cb.hover_border = h_st.border_col;
+                    }
+                    if button_is_submit && active_form.is_some() {
+                        let fidx = active_form.unwrap();
+                        cb.submit_form = fidx as u16;
+                        if self.ninputs < MAX_INPUTS {
+                            self.inputs[self.ninputs] = InputDef {
+                                form_idx: fidx,
+                                kind: InputKind::Submit,
+                                name_off: 0, name_len: 0,
+                                val_off: 0, val_len: 0,
+                                ph_off: 0, ph_len: 0,
+                                box_idx: bi as u16,
+                                x: cb.x, y: cb.y, w: cb.w, h: cb.h,
+                            };
+                            self.ninputs += 1;
+                        }
+                    }
                     if let Some((hoff, hlen)) = active_href {
                         if let Some(existing) = parent.link_idx {
                             cb.link_idx = existing;
@@ -737,8 +1101,25 @@ impl Document {
                 let inner_w = box_w.saturating_sub(pad_trim_w).max(24);
                 cur_y = cur_y.saturating_add(st.pad_top as u32 + st.border_w as u32);
 
-                let is_flex_row = st.display == Display::Flex && st.flex_dir == FlexDir::Row;
-                let flex_cell_w = if is_flex_row {
+                let is_grid = st.display == Display::Grid;
+                let grid_cols: u8 = if is_grid {
+                    if st.grid_cols > 0 {
+                        st.grid_cols.clamp(1, 8)
+                    } else if st.grid_min_px > 0 {
+                        let g = st.gap;
+                        ((inner_w.saturating_add(g)) / (st.grid_min_px.saturating_add(g).max(48))).clamp(1, 8) as u8
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+                let is_flex_row = is_grid || (st.display == Display::Flex && st.flex_dir == FlexDir::Row);
+                let flex_cell_w = if is_grid {
+                    let g = st.gap;
+                    let gaps = g.saturating_mul((grid_cols as u16).saturating_sub(1));
+                    (inner_w.saturating_sub(gaps) / (grid_cols as u16).max(1)).max(40)
+                } else if is_flex_row {
                     let cols = count_row_children(&html[i..], tname);
                     if cols > 0 {
                         let gap = st.gap;
@@ -751,17 +1132,19 @@ impl Document {
                     0
                 };
 
-                let inherited_link = if tag_is_a {
+                let inherited_link = if tag_is_a || js_click {
                     opened_link_idx
                 } else {
                     opened_link_idx.or(stack[depth].link_idx)
                 };
+                let inherited_bg = if (st.bg >> 24) != 0 { st.bg } else { stack[depth].paint_bg };
                 depth += 1;
                 stack[depth] = StackFrame {
                     style: st,
                     anc: Ancestor::from_slices(tname, id_a, cls_a),
                     inner_x,
                     inner_w,
+                    paint_bg: inherited_bg,
                     box_idx,
                     start_y,
                     flex_row: is_flex_row,
@@ -772,8 +1155,13 @@ impl Document {
                     flex_cell_w,
                     is_tr: style::eq_ic(tname, b"tr"),
                     tr_box_start: self.nboxes,
+                    grid_cols,
+                    grid_col: 0,
+                    grid_row_start: self.nboxes,
+                    is_form: tag_is_form,
                     link_idx: inherited_link,
-                    tag_is_a,
+                    submit_form: if button_is_submit { active_form } else { None },
+                    tag_is_a: tag_is_a || js_click,
                     tag_is_li: style::eq_ic(tname, b"li"),
                 };
                 continue;
@@ -811,19 +1199,22 @@ impl Document {
 
             let (avail_x, avail_w) = if frame.flex_row {
                 let gap = frame.flex_gap;
-                let est = (clen as u16).saturating_mul(char_w).saturating_add(st.pad_left + st.pad_right + 12);
-                let w = if frame.flex_cell_w > 0 { frame.flex_cell_w } else { est.min(frame.inner_w / 2).max(48) };
-                if frame.style.flex_wrap && frame.flex_x > frame.inner_x && frame.flex_x.saturating_add(w) > frame.inner_x + frame.inner_w {
+                let right_lim = frame.inner_x.saturating_add(frame.inner_w);
+                let est = (clen as u16).saturating_mul(char_w).saturating_add(st.pad_left.saturating_add(st.pad_right).saturating_add(12));
+                let mut w = if frame.flex_cell_w > 0 { frame.flex_cell_w } else { est.min(frame.inner_w / 2).max(48) };
+                if frame.style.flex_wrap && frame.flex_x > frame.inner_x && frame.flex_x.saturating_add(w) > right_lim {
                     frame.flex_line_y = frame.flex_line_y.saturating_add(frame.flex_line_h as u32 + gap as u32);
                     frame.flex_x = frame.inner_x;
                     frame.flex_line_h = 0;
+                } else if frame.grid_cols == 0 && !frame.style.flex_wrap && frame.flex_x > frame.inner_x {
+                    w = w.min(right_lim.saturating_sub(frame.flex_x).max(24));
                 }
                 (frame.flex_x, w)
             } else {
                 (frame.inner_x, frame.inner_w)
             };
 
-            let chars_per_line = (avail_w / char_w).max(6) as usize;
+            let chars_per_line = ((avail_w.saturating_sub(6)) / char_w).max(4) as usize;
             let mut pos = 0usize;
             while pos < text_slice.len() && self.nboxes < MAX_BOXES {
                 let rem = text_slice.len() - pos;
@@ -903,11 +1294,25 @@ impl Document {
             depth -= 1;
         }
         self.doc_h = cur_y.saturating_add(18);
+        for inp in &mut self.inputs[..self.ninputs] {
+            if (inp.box_idx as usize) < self.nboxes {
+                let b = self.boxes[inp.box_idx as usize];
+                inp.x = b.x;
+                inp.y = b.y;
+                inp.w = b.w;
+                inp.h = b.h;
+            }
+        }
     }
 
-    /// Hit-test a logical content coordinate `(px, py)` inside viewport `(vw, vh)` at `scroll_y`.
+    /// Hit-test a logical coordinate against single-tab chrome (`1` tab) and document elements.
     pub fn hit_test(&self, px: u16, py: u16, vw: u16, vh: u16, scroll_y: u32) -> HitTarget {
-        if py < CHROME_H {
+        self.hit_test_full(px, py, vw, vh, scroll_y, 1)
+    }
+
+    /// Hit-test a logical coordinate across the Dira 2.5 nav bar, tab strip, scrollbar, forms, and links.
+    pub fn hit_test_full(&self, px: u16, py: u16, vw: u16, vh: u16, scroll_y: u32, tab_count: usize) -> HitTarget {
+        if py < NAV_BAR_H {
             if (6..32).contains(&px) {
                 return HitTarget::BackBtn;
             }
@@ -925,6 +1330,26 @@ impl Document {
             }
             return HitTarget::None;
         }
+        if py < CHROME_H {
+            let ntabs = tab_count.clamp(1, 4);
+            let tab_w = ((vw.saturating_sub(36)) / ntabs as u16).clamp(80, 170);
+            for i in 0..ntabs {
+                let tx = 6u16.saturating_add((i as u16).saturating_mul(tab_w + 4));
+                if px >= tx && px < tx + tab_w {
+                    if ntabs > 1 && px >= tx + tab_w.saturating_sub(18) {
+                        return HitTarget::TabClose(i as u8);
+                    }
+                    return HitTarget::TabSelect(i as u8);
+                }
+            }
+            if ntabs < 4 {
+                let plus_x = 6u16.saturating_add((ntabs as u16).saturating_mul(tab_w + 4));
+                if px >= plus_x && px < plus_x + 22 {
+                    return HitTarget::TabNew;
+                }
+            }
+            return HitTarget::None;
+        }
         if px >= vw.saturating_sub(SCROLLBAR_W) && vh > CHROME_H {
             let track_h = (vh - CHROME_H) as u32;
             let rel = (py - CHROME_H) as u32;
@@ -932,6 +1357,18 @@ impl Document {
             return HitTarget::ScrollTrack(ratio);
         }
         let doc_y = scroll_y.saturating_add((py - CHROME_H) as u32);
+        for (idx, inp) in self.inputs[..self.ninputs].iter().enumerate().rev() {
+            if inp.kind == InputKind::Hidden {
+                continue;
+            }
+            if px >= inp.x && px < inp.x.saturating_add(inp.w) && doc_y >= inp.y && doc_y < inp.y.saturating_add(inp.h as u32) {
+                return match inp.kind {
+                    InputKind::Submit => HitTarget::FormSubmit(inp.form_idx),
+                    InputKind::Text | InputKind::Password => HitTarget::FormInput(idx as u8),
+                    InputKind::Hidden => HitTarget::None,
+                };
+            }
+        }
         for idx in (0..self.nhits).rev() {
             let h = self.hits[idx];
             if px >= h.x && px < h.x.saturating_add(h.w) && doc_y >= h.y && doc_y < h.y.saturating_add(h.h as u32) {
@@ -941,8 +1378,7 @@ impl Document {
         HitTarget::None
     }
 
-    /// Encode the current graphical browser frame into an AFR-0001 Section 7.10 `SYS_CELL_DRAW` byte stream.
-    /// Returns bytes written (always 4-byte aligned and <= `out.len().min(MAX_STREAM_BYTES)`).
+    /// Single-tab wrapper for `encode_frame_full` preserving the existing host/fuzzer API.
     pub fn encode_frame(
         &self,
         url_bar: &[u8],
@@ -953,14 +1389,34 @@ impl Document {
         scroll_y: u32,
         out: &mut [u8],
     ) -> usize {
+        self.encode_frame_full(url_bar, is_https, url_editing, vw, vh, scroll_y, &[b"Dira 2.5"], 0, None, &[], None, out)
+    }
+
+    /// Encode the complete Dira 2.5 frame (`NAV_BAR_H` + `TAB_BAR_H` + interactive forms + `:hover`) into `SYS_CELL_DRAW`.
+    pub fn encode_frame_full(
+        &self,
+        url_bar: &[u8],
+        is_https: bool,
+        url_editing: bool,
+        vw: u16,
+        vh: u16,
+        scroll_y: u32,
+        tab_titles: &[&[u8]],
+        active_tab: usize,
+        focused_input: Option<u8>,
+        input_vals: &[&[u8]],
+        hover_pt: Option<(u16, u16)>,
+        out: &mut [u8],
+    ) -> usize {
         let mut enc = Encoder::new(out);
 
         // 1. Page background fill
         enc.clip(0, 0, vw, vh);
         enc.fill(0, 0, vw, vh, self.bg_color);
 
-        // 2. Top graphical chrome bar (Back, Forward, Reload, Home, URL Omnibox + Malachite HTTPS pill)
+        // 2. Top nav bar (0..NAV_BAR_H) and compact tab bar (NAV_BAR_H..CHROME_H)
         enc.fill(0, 0, vw, CHROME_H, 0xFF_16_12_10);
+        enc.fill(0, NAV_BAR_H.saturating_sub(1), vw, 1, 0xFF_2A_22_1C);
         enc.fill(0, CHROME_H.saturating_sub(1), vw, 1, 0xFF_3A_2F_26);
 
         let nav_btns: &[(u16, &[u8], u32)] = &[
@@ -1008,6 +1464,38 @@ impl Document {
             enc.text(url_x, 14, 0, 11, 0xFF_F2_C1_4E, b"_");
         }
 
+        // Tab strip row (y = NAV_BAR_H..CHROME_H)
+        let ntabs = tab_titles.len().clamp(1, 4);
+        let tab_w = ((vw.saturating_sub(36)) / ntabs as u16).clamp(80, 170);
+        for i in 0..ntabs {
+            let tx = 6u16.saturating_add((i as u16).saturating_mul(tab_w + 4));
+            let is_act = i == active_tab;
+            let tbg = if is_act { 0xFF_2A_21_1A } else { 0xFF_1B_16_13 };
+            let tbd = if is_act { 0xFF_C8_96_3A } else { 0xFF_3A_2F_26 };
+            let tfg = if is_act { 0xFF_F2_C1_4E } else { 0xFF_B8_A9_9A };
+            enc.fill(tx, NAV_BAR_H + 2, tab_w, TAB_BAR_H - 4, tbg);
+            enc.border(tx, NAV_BAR_H + 2, tab_w, TAB_BAR_H - 4, 1, tbd);
+            let title = tab_titles.get(i).copied().unwrap_or(b"Tab");
+            let max_tc = ((tab_w.saturating_sub(24)) / 6).max(3) as usize;
+            let shown_t = if title.is_empty() {
+                b"Tab".as_slice()
+            } else if title.len() > max_tc {
+                &title[..max_tc]
+            } else {
+                title
+            };
+            enc.text(tx + 6, NAV_BAR_H + 6, 0, 9, tfg, shown_t);
+            if ntabs > 1 {
+                enc.text(tx + tab_w.saturating_sub(12), NAV_BAR_H + 6, 0, 9, 0xFF_9E_8F_80, b"x");
+            }
+        }
+        if ntabs < 4 {
+            let px = 6u16.saturating_add((ntabs as u16).saturating_mul(tab_w + 4));
+            enc.fill(px, NAV_BAR_H + 2, 22, TAB_BAR_H - 4, 0xFF_25_1E_19);
+            enc.border(px, NAV_BAR_H + 2, 22, TAB_BAR_H - 4, 1, 0xFF_4A_3B_2F);
+            enc.text(px + 7, NAV_BAR_H + 6, 0, 10, 0xFF_F2_C1_4E, b"+");
+        }
+
         // 3. Clipped page viewport
         let body_h = vh.saturating_sub(CHROME_H);
         if body_h == 0 {
@@ -1018,6 +1506,13 @@ impl Document {
 
         let vis_top = scroll_y;
         let vis_bot = scroll_y.saturating_add(body_h as u32);
+        let hover_doc = hover_pt.and_then(|(hx, hy)| {
+            if hy >= CHROME_H && hx < body_w {
+                Some((hx, scroll_y.saturating_add((hy - CHROME_H) as u32)))
+            } else {
+                None
+            }
+        });
 
         for bx in &self.boxes[..self.nboxes] {
             let box_bot = bx.y.saturating_add(bx.h as u32);
@@ -1038,24 +1533,38 @@ impl Document {
                 enc.fill(bx.x, vtop, bx.w, 1, bx.style.fg);
                 continue;
             }
-            if (bx.style.bg >> 24) != 0 {
-                enc.fill(bx.x, vtop, bx.w, vh_vis, bx.style.bg);
+            let is_hov = hover_doc.is_some_and(|(hx, hy)| {
+                hx >= bx.x && hx < bx.x.saturating_add(bx.w) && hy >= bx.y && hy < bx.y.saturating_add(bx.h as u32)
+            });
+            let draw_bg = if is_hov && (bx.hover_bg >> 24) != 0 { bx.hover_bg } else { bx.style.bg };
+            let is_inp_focused = bx.input_idx != 0xFFFF && focused_input == Some(bx.input_idx as u8);
+            let draw_bd = if is_inp_focused {
+                0xFF_F2_C1_4E
+            } else if is_hov && (bx.hover_border >> 24) != 0 {
+                bx.hover_border
+            } else {
+                bx.style.border_col
+            };
+            let draw_fg = if is_hov && (bx.hover_fg >> 24) != 0 { bx.hover_fg } else { bx.style.fg };
+
+            if (draw_bg >> 24) != 0 {
+                enc.fill(bx.x, vtop, bx.w, vh_vis, draw_bg);
             }
-            if bx.style.border_w > 0 && (bx.style.border_col >> 24) != 0 {
+            if bx.style.border_w > 0 && (draw_bd >> 24) != 0 {
                 let th = bx.style.border_w as u16;
                 if top_raw >= CHROME_H as i64 && bot_raw <= vh as i64 {
-                    enc.border(bx.x, vtop, bx.w, vh_vis, bx.style.border_w, bx.style.border_col);
+                    enc.border(bx.x, vtop, bx.w, vh_vis, bx.style.border_w, draw_bd);
                 } else {
                     if top_raw >= CHROME_H as i64 {
-                        enc.fill(bx.x, vtop, bx.w, th.min(vh_vis), bx.style.border_col);
+                        enc.fill(bx.x, vtop, bx.w, th.min(vh_vis), draw_bd);
                     }
                     if bot_raw <= vh as i64 {
                         let bh = th.min(vh_vis);
-                        enc.fill(bx.x, (vy1 as u16).saturating_sub(bh), bx.w, bh, bx.style.border_col);
+                        enc.fill(bx.x, (vy1 as u16).saturating_sub(bh), bx.w, bh, draw_bd);
                     }
-                    enc.fill(bx.x, vtop, th.min(bx.w), vh_vis, bx.style.border_col);
+                    enc.fill(bx.x, vtop, th.min(bx.w), vh_vis, draw_bd);
                     if bx.w > th {
-                        enc.fill(bx.x + bx.w - th, vtop, th, vh_vis, bx.style.border_col);
+                        enc.fill(bx.x.saturating_add(bx.w).saturating_sub(th), vtop, th, vh_vis, draw_bd);
                     }
                 }
             }
@@ -1073,10 +1582,31 @@ impl Document {
                     continue;
                 }
             }
-            if bx.text_len > 0 && top_raw >= CHROME_H as i64 {
+            let live_txt: Option<&[u8]> = if bx.input_idx != 0xFFFF {
+                let ii = bx.input_idx as usize;
+                let v = input_vals.get(ii).copied().unwrap_or(b"");
+                if !v.is_empty() { Some(v) } else if is_inp_focused { Some(b"_") } else { None }
+            } else {
+                None
+            };
+            let txt: &[u8] = if let Some(lt) = live_txt {
+                if bx.input_idx != 0xFFFF
+                    && (bx.input_idx as usize) < self.ninputs
+                    && self.inputs[bx.input_idx as usize].kind == InputKind::Password
+                    && lt != b"_"
+                {
+                    b"********"
+                } else {
+                    lt
+                }
+            } else if bx.text_len > 0 {
                 let s = bx.text_off as usize;
                 let e = s.saturating_add(bx.text_len as usize).min(self.pool_len);
-                let txt = &self.pool[s..e];
+                &self.pool[s..e]
+            } else {
+                b""
+            };
+            if !txt.is_empty() && top_raw >= CHROME_H as i64 {
                 let est = (txt.len() as u16).saturating_mul(((bx.style.cap_px as u16 * 5) / 8).max(6));
                 let tx = match bx.style.text_align {
                     TextAlign::Left => bx.x.saturating_add(bx.style.pad_left),
@@ -1084,10 +1614,10 @@ impl Document {
                     TextAlign::Right => bx.x.saturating_add(bx.w.saturating_sub(est).saturating_sub(bx.style.pad_right)),
                 };
                 let ty = vtop.saturating_add(bx.style.pad_top).saturating_add(2);
-                enc.text(tx, ty, 0, bx.style.cap_px, bx.style.fg, txt);
+                enc.text(tx, ty, 0, bx.style.cap_px, draw_fg, txt);
                 if bx.style.underline {
                     let uw = est.min(bx.w);
-                    enc.fill(tx, ty.saturating_add(bx.style.cap_px as u16 + 1), uw, 1, bx.style.fg);
+                    enc.fill(tx, ty.saturating_add(bx.style.cap_px as u16 + 1), uw, 1, draw_fg);
                 }
             }
         }
@@ -1114,7 +1644,26 @@ fn is_hidden_container(tname: &[u8]) -> bool {
         || style::eq_ic(tname, b"head")
         || style::eq_ic(tname, b"template")
         || style::eq_ic(tname, b"noscript")
-        || style::eq_ic(tname, b"svg")
+}
+
+fn parse_svg_viewbox_dims(inside: &[u8]) -> (Option<u16>, Option<u16>) {
+    let Some(vb) = attr_val(inside, b"viewBox") else {
+        return (None, None);
+    };
+    let mut vals = [0u16; 4];
+    let mut n = 0usize;
+    for tok in vb.split(|&b| b.is_ascii_whitespace() || b == b',') {
+        let tok = style::trim_ascii(tok);
+        if tok.is_empty() { continue; }
+        if let Some(px) = style::parse_px(tok) {
+            if n < 4 { vals[n] = px; n += 1; }
+        }
+    }
+    if n == 4 && vals[2] > 0 && vals[3] > 0 {
+        (Some(vals[2]), Some(vals[3]))
+    } else {
+        (None, None)
+    }
 }
 
 /// Bounded single-pass lookahead to count direct child items inside a `<tr>` or flex row.

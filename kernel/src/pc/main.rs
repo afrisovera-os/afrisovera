@@ -39,6 +39,8 @@ mod qemu;
 mod shims;
 mod smp;
 mod stackinfo;
+#[path = "../watchdog.rs"]
+pub mod watchdog;
 // C2 step 0: virt_of, phys_of and the one MMIO door; their callers come in steps 1a to 1h
 #[allow(dead_code)]
 mod mem;
@@ -258,6 +260,7 @@ mod afrilink; // AfriLink SC-11a multi-WAN failover & Starlink satellite profile
 mod afriadmin; // SC-9 Deterministic Preview-and-Confirm server admin engine
 mod afrirec; // W17-D bounded tile-RLE screen recorder
 mod picha; // W17-D image viewer & pixel editor
+mod studio; // W18-C AfriSovera Studio code editor & sandboxed IDE
 mod vpn_proto; // W17-E frozen Wire/SOCKS5/HTTP-CONNECT/Mask parser & policy
 mod afrivpn; // W17-E pluggable VPN, leak kill-switch & AfriMask privacy shield
 mod afrifind; // W17-E opt-in Ed25519 lock & secret wipe

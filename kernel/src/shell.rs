@@ -60,7 +60,7 @@ fn prompt_getc(len: &mut usize) -> Result<u8, &'static str> {
             AT_PROMPT.store(false, Relaxed);
             return Err(line);
         }
-        if crate::desk::wifi_typing_active() {
+        if crate::desk::wifi_typing_active() || crate::desk::studio_typing_active() {
             crate::uart::note_idle_wfi();
             crate::cpu::wfi();
             continue;
@@ -7943,6 +7943,9 @@ pub(crate) fn exec(line: &str) { if paged(line) { return; } pc_intercept!(line);
         }
         "tasks" => {
             crate::desk::tasks_cmd(rest);
+        }
+        "studio" => {
+            crate::desk::studio_cmd(rest);
         }
         "caps" => {
             crate::kprintln!("Capabilities: authority is an unforgeable token the kernel grants.");

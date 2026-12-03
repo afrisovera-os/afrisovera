@@ -12,6 +12,10 @@ pub mod style;
 pub mod layout;
 #[path = "../../kernel/src/dira/img.rs"]
 pub mod img;
+#[path = "../../kernel/src/dira/cookie.rs"]
+pub mod cookie;
+#[path = "../../kernel/src/dira/svg.rs"]
+pub mod svg;
 /// Dira's heap (M2): userland/dira/src/heap.rs, unchanged; tests/heap.rs runs it against a model.
 #[path = "../../userland/dira/src/heap.rs"]
 pub mod heap;

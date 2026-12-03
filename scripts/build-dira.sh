@@ -39,18 +39,27 @@ if [ -d "$ROOT/vendor" ]; then
     cp -a "$ROOT/vendor" "$CANON/vendor"
 fi
 (cd "$ROOT/userland/dira" && tar --exclude=target -cf - .) | (cd "$CANON/userland/dira" && tar -xf -)
-for f in url.rs http.rs html.rs style.rs layout.rs img.rs; do
+for f in url.rs http.rs html.rs style.rs layout.rs img.rs cookie.rs svg.rs js.rs; do
     cp "$ROOT/kernel/src/dira/$f" "$CANON/kernel/src/dira/$f"
 done
 LOCK_FLAG=""
 [ -f "$CANON/userland/dira/Cargo.lock" ] && LOCK_FLAG="--locked"
 SOFT_CFGS="--cfg aes_force_soft --cfg polyval_force_soft --cfg poly1305_force_soft --cfg chacha20_force_soft --cfg curve25519_dalek_backend=\"serial\""
+CANON_REAL="$(cd "$CANON" && pwd -P)"
+SYSROOT_REAL="$(cd "$SYSROOT" && pwd -P)"
+EXTRA_REMAP=""
+if [ "$CANON_REAL" != "$CANON" ]; then
+    EXTRA_REMAP="$EXTRA_REMAP --remap-path-prefix=$CANON_REAL/home=~ --remap-path-prefix=$CANON_REAL=."
+fi
+if [ "$SYSROOT_REAL" != "$SYSROOT" ]; then
+    EXTRA_REMAP="$EXTRA_REMAP --remap-path-prefix=$SYSROOT_REAL/lib/rustlib/src/rust=/rustc"
+fi
 (
     cd "$CANON/userland/dira"
     HOME="$CANON/home" \
     CARGO_BUILD_JOBS=1 \
     CARGO_TARGET_DIR="$CANON/target" \
-    RUSTFLAGS="$SOFT_CFGS -C link-arg=--apply-dynamic-relocs -C link-arg=--threads=1 --remap-path-prefix=$CANON/home=~ --remap-path-prefix=$CANON=. --remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc --remap-path-prefix=/rustc/$RUST_COMMIT=/rustc" \
+    RUSTFLAGS="$SOFT_CFGS -C link-arg=--apply-dynamic-relocs -C link-arg=--threads=1 --remap-path-prefix=$CANON/home=~ --remap-path-prefix=$CANON=. --remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc --remap-path-prefix=/rustc/$RUST_COMMIT=/rustc$EXTRA_REMAP" \
         cargo +"$TC" build $LOCK_FLAG --target x86_64-unknown-none -q
 )
 ELF="$CANON/target/x86_64-unknown-none/debug/dira"
@@ -58,7 +67,7 @@ ELF="$CANON/target/x86_64-unknown-none/debug/dira"
 BYTES="$(wc -c < "$OUT/dira-x86_64.bin" | tr -d ' ')"
 HASH="$(sha256sum "$OUT/dira-x86_64.bin" | cut -d' ' -f1)"
 SRC="$(cat userland/dira/Cargo.toml userland/dira/Cargo.lock userland/dira/build.rs userland/dira/linker-x86_64.ld userland/dira/src/main.rs userland/dira/src/heap.rs userland/dira/src/tls.rs \
-    kernel/src/dira/url.rs kernel/src/dira/http.rs kernel/src/dira/html.rs kernel/src/dira/style.rs kernel/src/dira/layout.rs kernel/src/dira/img.rs | sha256sum | cut -d' ' -f1)"
+    kernel/src/dira/url.rs kernel/src/dira/http.rs kernel/src/dira/html.rs kernel/src/dira/style.rs kernel/src/dira/layout.rs kernel/src/dira/img.rs kernel/src/dira/cookie.rs kernel/src/dira/svg.rs kernel/src/dira/js.rs | sha256sum | cut -d' ' -f1)"
 RUSTC="$(rustc +"$TC" -V)"
 {
     echo "// Written by scripts/build-dira.sh: do not edit. Suite dira-bin rebuilds the program and compares."
@@ -68,7 +77,7 @@ RUSTC="$(rustc +"$TC" -V)"
     echo '];'
     echo "/// The program's size in bytes."
     echo "pub const DIRA_BYTES: usize = $BYTES;"
-    echo "/// SHA-256 of the source it was built from (userland/dira and the six parsers in kernel/src/dira)."
+    echo "/// SHA-256 of the source it was built from (userland/dira and the eight parsers in kernel/src/dira)."
     echo "pub const DIRA_SOURCE: &str = \"$SRC\";"
     echo "/// The toolchain that built it."
     echo "pub const DIRA_TOOLCHAIN: &str = \"$RUSTC\";"

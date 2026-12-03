@@ -12,7 +12,7 @@
 //! shared framebuffer underneath is never written, so every redraw puts back what it covered.
 
 use core::ptr::{addr_of_mut, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 const W: usize = crate::framebuffer::WIDTH;
 const H: usize = crate::framebuffer::HEIGHT;
@@ -699,12 +699,14 @@ pub fn flush() {
 
 /// The next desktop copy is whole (after a switch from the console or a new UI scale).
 static FULL: AtomicBool = AtomicBool::new(true);
-/// Where the pointer was drawn by the last desktop copy (its rows are put back next time).
-static mut LAST_PTR: Option<(usize, usize)> = None;
-/// The arrow's dot size when it was last drawn (section 29: about the desk's scale on the screen's own pixels).
-static mut LAST_DOT: usize = 1;
+/// Bounding box `(x0, y0, x1, y1)` of the pointer drawn by the last desktop copy.
+static mut LAST_PTR_RECT: Option<(usize, usize, usize, usize)> = None;
+/// Last pointer `(px, py, dot, kind)` drawn by desktop copy.
+static mut LAST_PTR_STATE: Option<(usize, usize, usize, u8)> = None;
 /// The desktop copy's time in microseconds: the last one and the worst one (`desk perf`).
 static mut COPY_US: (u64, u64) = (0, 0);
+/// Cumulative canvas pixels copied to GOP across desktop presents (`desk cursor`).
+static COPY_PIXELS: AtomicU64 = AtomicU64::new(0);
 
 /// (last, worst) desktop copy time in microseconds, and the redraw count, for `desk perf`.
 pub fn copy_perf() -> (u64, u64, u64, u64) {
@@ -712,66 +714,126 @@ pub fn copy_perf() -> (u64, u64, u64, u64) {
     unsafe { (COPY_US.0, COPY_US.1, PRESENTS, COPY_ROWS) }
 }
 
+/// Cumulative canvas pixels copied to GOP across desktop presents.
+pub fn copy_pixels() -> u64 {
+    COPY_PIXELS.load(Ordering::Relaxed)
+}
+
 /// Canvas rows the last desktop copy moved to the screen (`desk perf`).
 static mut COPY_ROWS: u64 = 0;
 
+/// Returns `(rows, gw, gh, hx, hy)` for cursor kind `0..=3` (Arrow, ResizeH, ResizeV, ResizeDiag).
+fn cursor_glyph(kind: u8) -> (&'static [&'static [u8]], usize, usize, isize, isize) {
+    match kind {
+        1 => (&RESIZE_H, 15, 9, 7, 4),
+        2 => (&RESIZE_V, 9, 15, 4, 7),
+        3 => (&RESIZE_DIAG, 13, 13, 6, 6),
+        _ => (&ARROW_16, 11, 16, 0, 0),
+    }
+}
+
+/// Physical bounding box `(x0, y0, x1, y1)` of cursor `kind` at `(px, py)` scaled by `dot`, clamped to `vw x vh`.
+fn cursor_bbox(kind: u8, px: usize, py: usize, dot: usize, vw: usize, vh: usize) -> Option<(usize, usize, usize, usize)> {
+    let (_, gw, gh, hx, hy) = cursor_glyph(kind);
+    let x0 = (px as isize - hx * dot as isize).max(0) as usize;
+    let y0 = (py as isize - hy * dot as isize).max(0) as usize;
+    let x1 = ((px as isize + (gw as isize - hx) * dot as isize).max(0) as usize).min(vw);
+    let y1 = ((py as isize + (gh as isize - hy) * dot as isize).max(0) as usize).min(vh);
+    if x1 > x0 && y1 > y0 { Some((x0, y0, x1, y1)) } else { None }
+}
+
+fn rect_overlaps(a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
 /// `present` while the desktop is shown: its canvas (kernel/src/pc/canvas.rs), the screen's
-/// own size over a whole-number UI scale, centred (it fills the screen but for the few pixels
-/// a non-dividing scale leaves), then the pointer at that scale. Only the rows the desktop
-/// drew since the last copy, and the rows under the pointer's old and new place, are copied.
+/// own size over a whole-number UI scale, centred, then the pointer at that scale. Only changed
+/// 2D rectangles and old/new pointer boxes are copied to GOP.
 /// SAFETY: as `present`; the canvas is width() x height() pixels, a row width() long.
 unsafe fn present_canvas(g: Gop) {
     let t0 = crate::timer::cycles();
     let (cw, ch, s) = (crate::canvas::width(), crate::canvas::height(), crate::canvas::scale());
     let (dw, dh) = ((cw * s).min(g.w).min(LINE_MAX), (ch * s).min(g.h));
-    let (vw, vh) = (dw / s, dh / s); // the canvas pixels that fit
+    let (vw, vh) = (dw / s, dh / s);
     let (ox, oy) = ((g.w - vw * s) / 2, (g.h - vh * s) / 2);
-    // the pointer moves in logical pixels (section 29): its place on the canvas, and its arrow's dot size
     let ptr = crate::xhci::pointer().map(|(x, y)| (crate::canvas::to_phys(x), crate::canvas::to_phys(y)));
     let dot = if s == 1 { (crate::canvas::q() + 2) / 4 } else { 1 };
-    // the rows drawn (up to canvas::NSPAN spans, architect's N4) and the pointer's old and new rows
-    let mut drawn = [(0, 0); crate::canvas::NSPAN];
-    let n = crate::canvas::take_damage(&mut drawn);
-    let mut spans: [(usize, usize); crate::canvas::NSPAN + 2] = [(0, 0); crate::canvas::NSPAN + 2];
-    if FULL.swap(false, Ordering::Relaxed) {
-        spans[0] = (0, vh);
+    let kind = crate::canvas::cursor_kind();
+    let cur_state = ptr.map(|(x, y)| (x, y, dot, kind));
+    let cur_rect = ptr.and_then(|(x, y)| cursor_bbox(kind, x, y, dot, vw, vh));
+    let ptr_changed = LAST_PTR_STATE != cur_state;
+
+    let mut drawn = [(0, 0, 0, 0); crate::canvas::NRECT];
+    let n = crate::canvas::take_damage_rects(&mut drawn);
+    let mut blits: [(usize, usize, usize, usize); crate::canvas::NRECT + 2] = [(0, 0, 0, 0); crate::canvas::NRECT + 2];
+    let mut nb = 0usize;
+    let whole = FULL.swap(false, Ordering::Relaxed);
+    if whole {
+        blits[0] = (0, 0, vw, vh);
+        nb = 1;
     } else {
-        spans[..n].copy_from_slice(&drawn[..n]);
-        if let Some((_, y)) = LAST_PTR {
-            spans[n] = (y, y + ARROW.len() * LAST_DOT);
-        }
-        if let Some((_, y)) = ptr {
-            spans[n + 1] = (y, y + ARROW.len() * dot);
+        blits[..n].copy_from_slice(&drawn[..n]);
+        nb = n;
+        if ptr_changed {
+            if let Some(old_r) = LAST_PTR_RECT {
+                blits[nb] = old_r;
+                nb += 1;
+            }
         }
     }
-    let mut rows = 0;
-    for &(a, b) in spans.iter() {
-        let b = b.min(vh);
-        if b > a {
-            copy_rows(g, (ox, oy, vw, s, cw), a, b);
-            rows += (b - a) as u64;
+
+    let mut rows = 0u64;
+    let mut pixels = 0u64;
+    let mut cursor_dirty = whole || ptr_changed;
+    for &(ax0, ay0, ax1, ay1) in blits[..nb].iter() {
+        let (x0, y0) = (ax0.min(vw), ay0.min(vh));
+        let (x1, y1) = (ax1.min(vw), ay1.min(vh));
+        if x1 > x0 && y1 > y0 {
+            copy_rect(g, (ox, oy, s, cw), x0, y0, x1, y1);
+            rows += (y1 - y0) as u64;
+            pixels += ((x1 - x0) * (y1 - y0)) as u64;
+            if let Some(cr) = cur_rect {
+                if rect_overlaps((x0, y0, x1, y1), cr) {
+                    cursor_dirty = true;
+                }
+            }
         }
     }
     COPY_ROWS = rows;
-    LAST_PTR = ptr;
-    LAST_DOT = dot;
-    if let Some((px, py)) = ptr {
-        let dst = g.base as *mut u32;
-        for (r, row) in ARROW.iter().enumerate() {
-            for (c, &b) in row.iter().enumerate() {
-                if b == b'.' {
-                    continue;
-                }
-                let v = if b == b'#' { 0 } else { POINTER_FILL };
-                for dy in 0..dot {
-                    for dx in 0..dot {
-                        let (x, y) = (px + c * dot + dx, py + r * dot + dy);
-                        if x >= vw || y >= vh {
+    if pixels > 0 {
+        COPY_PIXELS.fetch_add(pixels, Ordering::Relaxed);
+    }
+    LAST_PTR_RECT = cur_rect;
+    LAST_PTR_STATE = cur_state;
+
+    if cursor_dirty {
+        if let Some((px, py)) = ptr {
+            let dst = g.base as *mut u32;
+            let (bitmap, _, _, hx, hy) = cursor_glyph(kind);
+            let bx0 = px as isize - hx * dot as isize;
+            let by0 = py as isize - hy * dot as isize;
+            for (r, row) in bitmap.iter().enumerate() {
+                for (c, &b) in row.iter().enumerate() {
+                    if b == b'.' {
+                        continue;
+                    }
+                    let v = if b == b'#' { 0 } else { POINTER_FILL };
+                    for dy in 0..dot {
+                        let iy = by0 + (r * dot + dy) as isize;
+                        if iy < 0 || iy >= vh as isize {
                             continue;
                         }
-                        for sy in 0..s {
-                            for sx in 0..s {
-                                write_volatile(dst.add((oy + y * s + sy) * g.stride + ox + x * s + sx), v);
+                        let y = iy as usize;
+                        for dx in 0..dot {
+                            let ix = bx0 + (c * dot + dx) as isize;
+                            if ix < 0 || ix >= vw as isize {
+                                continue;
+                            }
+                            let x = ix as usize;
+                            for sy in 0..s {
+                                for sx in 0..s {
+                                    write_volatile(dst.add((oy + y * s + sy) * g.stride + ox + x * s + sx), v);
+                                }
                             }
                         }
                     }
@@ -784,40 +846,106 @@ unsafe fn present_canvas(g: Gop) {
     COPY_US = (us, COPY_US.1.max(us));
 }
 
-/// Copy canvas rows [y0, y1) to the screen at the UI scale.
-/// SAFETY: as `present_canvas`; (ox, oy, vw, s, cw) as it worked them out.
-unsafe fn copy_rows(g: Gop, (ox, oy, vw, s, cw): (usize, usize, usize, usize, usize), y0: usize, y1: usize) {
+/// Copy canvas rectangle `[x0..x1) x [y0..y1)` to the screen at UI scale `s`.
+/// SAFETY: as `present_canvas`; `x0 <= x1 <= vw`, `y0 <= y1 <= vh`.
+unsafe fn copy_rect(g: Gop, (ox, oy, s, cw): (usize, usize, usize, usize), x0: usize, y0: usize, x1: usize, y1: usize) {
     let src = crate::canvas::pixels();
-    if !crate::canvas::ready() {
+    if !crate::canvas::ready() || x1 <= x0 || y1 <= y0 {
         return;
     }
+    let rw = x1 - x0;
     let dst = g.base as *mut u32;
     for y in y0..y1 {
-        let row = src.add(y * cw);
+        let row = src.add(y * cw + x0);
         let line: *const u32 = if s == 1 && g.bgr {
             row
         } else {
             let l = addr_of_mut!(LINE) as *mut u32;
-            for x in 0..vw {
-                let p = *row.add(x);
+            for dx in 0..rw {
+                let p = *row.add(dx);
                 let v = if g.bgr { p } else { (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16) & 0xFF };
                 for sx in 0..s {
-                    *l.add(x * s + sx) = v;
+                    *l.add(dx * s + sx) = v;
                 }
             }
             l
         };
+        let sx_out = ox + x0 * s;
         for sy in 0..s {
-            core::ptr::copy_nonoverlapping(line, dst.add((oy + y * s + sy) * g.stride + ox), vw * s);
+            core::ptr::copy_nonoverlapping(line, dst.add((oy + y * s + sy) * g.stride + sx_out), rw * s);
         }
     }
 }
 
-/// The pointer: an arrow 8 pixels wide, 12 tall, its tip at (px, py) of the console,
-/// white with a black outline ('#' outline, 'o' fill), clipped to the console.
+/// The pointer (console path): an arrow 8 pixels wide, 12 tall.
 const ARROW: [&[u8; 8]; 12] = [
     b"#.......", b"##......", b"#o#.....", b"#oo#....", b"#ooo#...", b"#oooo#..",
     b"#ooooo#.", b"#oooooo#", b"#ooo####", b"#oo#....", b"#o#.....", b"##......",
+];
+/// Crisp desktop arrow pointer (11x16, hotspot 0,0).
+const ARROW_16: [&[u8]; 16] = [
+    b"#..........",
+    b"##.........",
+    b"#o#........",
+    b"#oo#.......",
+    b"#ooo#......",
+    b"#oooo#.....",
+    b"#ooooo#....",
+    b"#oooooo#...",
+    b"#ooooooo#..",
+    b"#oooooooo#.",
+    b"#ooooo#####",
+    b"#ooo#o#....",
+    b"#oo#.#o#...",
+    b"#o#..#o#...",
+    b"##....##...",
+    b"......##...",
+];
+/// Horizontal edge resize cursor (15x9, centered hotspot 7,4).
+const RESIZE_H: [&[u8]; 9] = [
+    b"...#.......#...",
+    b"..##.......##..",
+    b".#o#.......#o#.",
+    b"#oo#########oo#",
+    b"#ooooooooooooo#",
+    b"#oo#########oo#",
+    b".#o#.......#o#.",
+    b"..##.......##..",
+    b"...#.......#...",
+];
+/// Vertical edge resize cursor (9x15, centered hotspot 4,7).
+const RESIZE_V: [&[u8]; 15] = [
+    b"....#....",
+    b"...#o#...",
+    b"..#ooo#..",
+    b".#ooooo#.",
+    b"###ooo###",
+    b"..#ooo#..",
+    b"..#ooo#..",
+    b"..#ooo#..",
+    b"..#ooo#..",
+    b"..#ooo#..",
+    b"###ooo###",
+    b".#ooooo#.",
+    b"..#ooo#..",
+    b"...#o#...",
+    b"....#....",
+];
+/// Diagonal corner resize cursor (13x13, centered hotspot 6,6).
+const RESIZE_DIAG: [&[u8]; 13] = [
+    b"######.......",
+    b"#oooo#.......",
+    b"#ooo#........",
+    b"#oo#o#.......",
+    b"#o#.#o#......",
+    b"##...#o#.....",
+    b"......#o#....",
+    b".....#o#...##",
+    b"......#o#.#o#",
+    b".......#o#oo#",
+    b"........#ooo#",
+    b".......#oooo#",
+    b".......######",
 ];
 pub const POINTER_FILL: u32 = 0x00FF_FFFF;
 

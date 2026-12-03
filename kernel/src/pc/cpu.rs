@@ -712,10 +712,10 @@ extern "sysv64" fn pc_trap(f: &mut TrapFrame) {
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
-        // core 1's own timer drives its two threads (smp.rs); the rest is the boot core's
-        TIMER_VECTOR if crate::smp::on_core1() => {
+        // AP cores handle their own LAPIC timer ticks (`core 1` demo then shared AP pool); the rest is BSP.
+        TIMER_VECTOR if crate::smp::on_ap() => {
             lapic_eoi();
-            crate::smp::core1_tick(f);
+            crate::smp::ap_tick(f);
         }
         TIMER_VECTOR => {
             TICKS.fetch_add(1, Ordering::Relaxed);
@@ -751,7 +751,7 @@ extern "sysv64" fn pc_trap(f: &mut TrapFrame) {
         }
         // Daraja (AFR-0001 7.7): an entry by the `syscall` instruction (syscall_entry), boot core only
         SYSCALL_INSN_VECTOR => {
-            if crate::smp::on_core1() {
+            if crate::smp::on_ap() {
                 crate::uart::emergency_print(format_args!(
                     "\n[pc] syscall_entry ran on core 1, whose scratch slot it does not own (AFR-0001 7.7); halted\n"
                 ));

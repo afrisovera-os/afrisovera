@@ -967,7 +967,9 @@ fn body(r: &mut R, d: &Decl, fidx: usize, rep: &mut Report) -> Res<()> {
             0x51..=0x5A => bin(&mut v, I64, I32)?,
             0x5B | 0x5D | 0x5E => bin(&mut v, F32, I32)?,
             0x61 | 0x63 | 0x64 => bin(&mut v, F64, I32)?,
+            0x67..=0x69 => un(&mut v, I32, I32)?,
             0x6A..=0x78 => bin(&mut v, I32, I32)?,
+            0x79..=0x7B => un(&mut v, I64, I64)?,
             0x7C..=0x8A => bin(&mut v, I64, I64)?,
             0x92..=0x95 => bin(&mut v, F32, F32)?,
             0xA0..=0xA3 => bin(&mut v, F64, F64)?,
@@ -978,7 +980,7 @@ fn body(r: &mut R, d: &Decl, fidx: usize, rep: &mut Report) -> Res<()> {
             0xB2 => un(&mut v, I32, F32)?,
             0xB7 => un(&mut v, I32, F64)?,
             // The rest of WebAssembly 1.0's numeric instructions: valid, but Nia does not run them.
-            0x5C | 0x5F | 0x60 | 0x62 | 0x65 | 0x66..=0x69 | 0x79..=0x7B | 0x8B..=0x91 | 0x96..=0x9F | 0xA4..=0xA6
+            0x5C | 0x5F | 0x60 | 0x62 | 0x65 | 0x66 | 0x8B..=0x91 | 0x96..=0x9F | 0xA4..=0xA6
             | 0xA9 | 0xAB | 0xAE..=0xB1 | 0xB3..=0xB6 | 0xB8..=0xBF => {
                 return lim("an instruction Nia does not run");
             }

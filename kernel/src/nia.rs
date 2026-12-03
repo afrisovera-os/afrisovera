@@ -19,6 +19,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 // The load-time validator (Nia speed step 2a). A submodule, so the kernels and fuzz-host all compile the one file.
 #[path = "nia_check.rs"]
 pub mod check;
+// Pre-decoded fast bytecode execution engine (Wave 18 W18-C).
+#[path = "nia_bc.rs"]
+pub mod bc;
+// On-OS Nia Script / WAT -> WASM 1.0 compiler for AfriSovera Studio (Wave 18 W18-C).
+#[path = "nia_wat.rs"]
+pub mod wat;
 
 // Types and defined functions per module (16 each until claude/nia-a1a3, OS_REQUESTS item 10 A1). Module keeps
 // them in narrow element types (u8 type index, u32 code offset and length, u16 counts), each stored through a
@@ -374,7 +380,33 @@ macro_rules! run_line {
 /// usual sinks, or, while its run is private (A8's mark), the private console only (security-model.md section 12:
 /// uart.rs keeps it out of `report` and any wire to another machine). File-call lines use `run_line!` above; the
 /// kernel's own lines about the run (DENIED, TRAP, timings) stay ordinary prints.
+#[cfg(feature = "pc")]
+static mut STUDIO_OUT: Option<*mut alloc::vec::Vec<u8>> = None;
+
 fn app_text(args: core::fmt::Arguments) {
+    #[cfg(feature = "pc")]
+    // SAFETY: single-threaded interpreter; STUDIO_OUT is live only during `run_studio_sandbox`.
+    unsafe {
+        if let Some(v) = STUDIO_OUT {
+            use core::fmt::Write;
+            let buf = &mut *v;
+            if buf.len() < 4096 {
+                struct CapSink<'b>(&'b mut alloc::vec::Vec<u8>);
+                impl<'b> Write for CapSink<'b> {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        let rem = 4096usize.saturating_sub(self.0.len());
+                        let mut take = s.as_bytes().len().min(rem);
+                        while take > 0 && !s.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        self.0.extend_from_slice(&s.as_bytes()[..take]);
+                        Ok(())
+                    }
+                }
+                let _ = CapSink(buf).write_fmt(args);
+            }
+        }
+    }
     if app_private() {
         // SAFETY: single-threaded interpreter; the name is set at the run's start and read only here.
         let name = unsafe { &(&*core::ptr::addr_of!(RUN_NAME))[..RUN_NLEN] };
@@ -416,6 +448,29 @@ static mut GATE_OUT: Option<*mut alloc::vec::Vec<u8>> = None;
 static mut GATE_DEADLINE_NS: u64 = 0;
 #[cfg(feature = "pc")]
 static mut GATE_TIMED_OUT: bool = false;
+
+fn gate_active() -> bool {
+    #[cfg(feature = "pc")]
+    // SAFETY: single-threaded interpreter; active only during gated sandbox runs.
+    unsafe { GATE_DEADLINE_NS != 0 }
+    #[cfg(not(feature = "pc"))]
+    {
+        false
+    }
+}
+
+/// Check the active sandbox deadline (`#[cfg(feature = "pc")]`), trapping on timeout.
+fn gate_deadline_check() -> Result<(), &'static str> {
+    #[cfg(feature = "pc")]
+    // SAFETY: single-threaded interpreter; active only while `GATE_DEADLINE_NS != 0`.
+    unsafe {
+        if GATE_DEADLINE_NS != 0 && crate::timer::monotonic_ns() >= GATE_DEADLINE_NS {
+            GATE_TIMED_OUT = true;
+            return Err("gate timeout");
+        }
+    }
+    Ok(())
+}
 
 /// Host `putc(byte)`: assemble UTF-8 and print each character as soon as it is complete.
 fn putc_byte(b: u8) {
@@ -563,17 +618,15 @@ fn keyq_pop() -> Option<u32> {
 /// desk tick and one console read per POLL_EVERY.
 fn loop_poll() -> Result<(), &'static str> {
     cell_forced_check()?;
-    #[cfg(feature = "pc")]
-    // SAFETY: single-threaded interpreter; checked every 1024 back-edges during `run_gate_cell`.
-    unsafe {
-        if GATE_DEADLINE_NS != 0 {
-            if (LOOP_BRANCHES & 1023) == 0 && crate::timer::monotonic_ns() >= GATE_DEADLINE_NS {
-                GATE_TIMED_OUT = true;
-                return Err("gate timeout");
+    if gate_active() {
+        // SAFETY: single-threaded interpreter; checked every 1024 back-edges during gated runs.
+        unsafe {
+            if (LOOP_BRANCHES & 1023) == 0 {
+                gate_deadline_check()?;
             }
             LOOP_BRANCHES = LOOP_BRANCHES.wrapping_add(1);
-            return Ok(());
         }
+        return Ok(());
     }
     // SAFETY: single-threaded interpreter; a plain counter.
     unsafe {
@@ -733,6 +786,7 @@ const SLEEP_MAX_MS: u64 = 10_000;
 /// interrupts are masked or not (a wfi version on the 10 ms tick is a later item). Returns the milliseconds
 /// slept, measured on the same counter.
 fn host_sleep_ms(ms: i32) -> Result<i32, &'static str> {
+    gate_deadline_check()?;
     let ms = (ms as u32 as u64).min(SLEEP_MAX_MS);
     let hz = crate::timer::hz().max(1);
     let target = ms * hz / 1000; // the deadline, once, in counter units (at most 1e4 * ~5e9, fits in u64)
@@ -740,14 +794,20 @@ fn host_sleep_ms(ms: i32) -> Result<i32, &'static str> {
     let t0 = crate::timer::cycles();
     let mut last = t0;
     let mut elapsed = 0u64;
+    let gated = gate_active();
     while elapsed < target {
         let now = crate::timer::cycles();
         elapsed = now.wrapping_sub(t0);
         if now.wrapping_sub(last) >= step {
             last = now;
-            cell_desk_pump()?;
+            gate_deadline_check()?;
+            if !gated {
+                cell_desk_pump()?;
+            }
             console_key()?;
-            audio_pump(); // at most one chunk a millisecond step: the app's own wait moves its sound (N-A1a)
+            if !gated {
+                audio_pump(); // at most one chunk a millisecond step: the app's own wait moves its sound (N-A1a)
+            }
         }
         core::hint::spin_loop();
     }
@@ -3026,6 +3086,10 @@ pub fn block_ends_for_test(code: &[u8], from: usize) -> (Option<usize>, usize) {
 pub fn memo_reset_for_test() {
     memo_reset();
 }
+pub fn set_memo_on_for_test(on: bool) {
+    // SAFETY: test harness holds LOCK.
+    unsafe { MEMO_ON = on };
+}
 
 /// `matching(code, from)`, from the memo when it has it.
 fn block_ends(code: &[u8], from: usize) -> (Option<usize>, usize) {
@@ -3160,6 +3224,8 @@ struct Module<'a> {
     asked: u32,
     /// the app's `afri.memory` cap in bytes; None with no section (the whole 64 KiB, as before)
     mem_cap: Option<usize>,
+    /// True when `check::validate` accepted this module, unlocking fast pre-decoded bytecode execution.
+    valid_ok: bool,
     // WASM functions active now (Nia guard). A fresh Module per run_app, so it
     // starts at 0 for every app; `invoke` brings it back down on every way out.
     depth: Cell<usize>,
@@ -3728,10 +3794,9 @@ fn bench_once(bytes: &[u8]) -> Result<u64, &'static str> {
     putc_reset();
     keyq_reset();
     let m = parse(bytes, CAP_PRINT, Kind::Bundled)?;
-    let mut st = Stack::new();
     let f = crate::timer::hz();
     let t0 = crate::timer::cycles();
-    let r = m.invoke(m.run_index, &mut st);
+    let r = m.run_entry();
     let t1 = crate::timer::cycles();
     finish_putc();
     r?;
@@ -4396,7 +4461,7 @@ fn guard_cases() {
     let at = unsafe { *addr_of_mut!(NIA_SP_AT) };
     let (bottom, top) = shell_stack();
     let (first, deepest) = (at[1], at[MAX_CALL_DEPTH]);
-    if first != 0 && deepest != 0 && first > deepest {
+    if first != 0 && deepest != 0 && first >= deepest {
         crate::kprintln!(
             "[fuzz] nia stack: {} bytes per call level, depth {} at {} KiB below the top, {} KiB left above the stack bottom",
             (first - deepest) / (MAX_CALL_DEPTH - 1),
@@ -4862,10 +4927,9 @@ pub fn run_gate_cell(bytes: &[u8], timeout_ms: u64, out: &mut alloc::vec::Vec<u8
     }
     let res = match parse(bytes, CAP_V0, Kind::Unverified) {
         Ok(m) => {
-            let mut st = Stack::new();
             let cap = m.mem_cap.unwrap_or(MEM_SIZE);
             set_mem_cap(cap);
-            let r = m.invoke(m.run_index, &mut st);
+            let r = m.run_entry();
             set_mem_cap(MEM_SIZE);
             r.map_err(|_| ())
         }
@@ -4894,6 +4958,66 @@ pub fn run_gate_cell(bytes: &[u8], timeout_ms: u64, out: &mut alloc::vec::Vec<u8
     }
 }
 
+/// Bounded sandbox runner for AfriSovera Studio (`Kind::Unverified`, `CAP_SIDELOAD`, `timeout_ms` deadline).
+#[cfg(feature = "pc")]
+pub fn run_studio_sandbox(bytes: &[u8], timeout_ms: u64, out: &mut alloc::vec::Vec<u8>) -> Result<u64, &'static str> {
+    if APP_RUNNING.swap(true, Ordering::Relaxed) {
+        return Err("another app is already running");
+    }
+    set_app_name("studio");
+    set_app_signed(false);
+    opened_app_ended();
+    out.clear();
+    putc_reset();
+    keyq_reset();
+    set_last_stop(None);
+    // SAFETY: single-threaded interpreter; `out` lives for this function call and is cleared on exit.
+    unsafe {
+        LOOP_BRANCHES = 0;
+        STUDIO_OUT = Some(out as *mut alloc::vec::Vec<u8>);
+        GATE_DEADLINE_NS = crate::timer::monotonic_ns().saturating_add(timeout_ms.clamp(10, 5000) * 1_000_000);
+        GATE_TIMED_OUT = false;
+    }
+    let f = crate::timer::hz();
+    let t0 = crate::timer::cycles();
+    let res = match parse(bytes, CAP_SIDELOAD, Kind::Unverified) {
+        Ok(m) => {
+            let cap = m.mem_cap.unwrap_or(MEM_SIZE);
+            set_mem_cap(cap);
+            let r = m.run_entry();
+            set_mem_cap(MEM_SIZE);
+            set_last_stop(r.err().map(|e| (e, cap)));
+            audio_app_ended(if r.is_ok() { "the app returned" } else { "the app stopped" }, r.is_ok());
+            stream_app_ended();
+            crate::desk::cell_app_ended();
+            finish_putc();
+            r
+        }
+        Err(e) => Err(e),
+    };
+    let t1 = crate::timer::cycles();
+    // SAFETY: clear pointers/flags and wipe WASM memory + globals before returning.
+    let timed_out = unsafe {
+        let t = GATE_TIMED_OUT;
+        STUDIO_OUT = None;
+        GATE_DEADLINE_NS = 0;
+        GATE_TIMED_OUT = false;
+        crate::drbg::wipe(&mut *addr_of_mut!(WASM_MEM));
+        for g in (*addr_of_mut!(WASM_GLOBALS)).iter_mut() {
+            *g = 0;
+        }
+        t
+    };
+    opened_app_ended();
+    set_app_signed(false);
+    APP_RUNNING.store(false, Ordering::Relaxed);
+    if timed_out {
+        return Err("studio run time budget exceeded");
+    }
+    res?;
+    Ok(if f > 0 { t1.wrapping_sub(t0).saturating_mul(1_000_000) / f } else { 0 })
+}
+
 fn run_app_body(label: &str, bytes: &[u8], caps: u32, from_file: bool, kind: Kind) {
     crate::kprintln!();
     crate::kprintln!("[nia] === {} ===", label);
@@ -4916,10 +5040,9 @@ fn run_app_body(label: &str, bytes: &[u8], caps: u32, from_file: bool, kind: Kin
                 crate::kprintln!("[nia] memory cap: {} KiB (afri.memory)", cap / 1024);
             }
             crate::kprintln!("[nia] executing 'run' in the sandbox...");
-            let mut st = Stack::new();
             let cap = m.mem_cap.unwrap_or(MEM_SIZE);
             set_mem_cap(cap); // every access past it TRAPs; back to the whole page on every way out
-            let r = m.invoke(m.run_index, &mut st);
+            let r = m.run_entry();
             set_mem_cap(MEM_SIZE);
             set_last_stop(r.err().map(|e| (e, cap)));
             // The sound stream closes on every way out (N-A1a): a clean return plays out what is queued, anything
@@ -4957,11 +5080,15 @@ fn parse(m: &[u8], caps: u32, app_kind: Kind) -> Result<Module<'_>, &'static str
         }
     }
     memo_reset(); // no block-end memo from an earlier app (claude/nia-fast)
-    // Nia speed step 2a, report only: the validator's verdict is printed and nothing is refused yet. It refuses
-    // once it has been fuzzed against wasmparser, in the same round as nia.py's check (NIA_STEP2_PLAN.md).
-    if let Err(f) = check::validate(m) {
-        crate::kprintln!("[nia] check (report only): {}", f);
-    }
+    // Nia speed step 2a, report only: valid modules unlock `nia_bc`; invalid/limit modules still
+    // print the check report line and run via the byte interpreter (NIA_STEP2_PLAN.md).
+    let valid_ok = match check::validate(m) {
+        Ok(_) => true,
+        Err(f) => {
+            crate::kprintln!("[nia] check (report only): {}", f);
+            false
+        }
+    };
     let mut md = Module {
         bytes: m,
         types: [(0, 0); MAX_TYPES],
@@ -4979,6 +5106,7 @@ fn parse(m: &[u8], caps: u32, app_kind: Kind) -> Result<Module<'_>, &'static str
         kind: app_kind,
         asked: 0,
         mem_cap: None,
+        valid_ok,
         depth: Cell::new(0),
     };
     // Code bodies seen (section 10). Must equal the function count (section 3).
@@ -5301,8 +5429,96 @@ fn parse(m: &[u8], caps: u32, app_kind: Kind) -> Result<Module<'_>, &'static str
     Ok(md)
 }
 
+struct BcHost<'a, 'b> {
+    m: &'b Module<'a>,
+}
+
+impl<'a, 'b> bc::HostEnv for BcHost<'a, 'b> {
+    fn mem(&self) -> (&[u8], usize) {
+        // SAFETY: single-threaded interpreter; MEM_CAP <= MEM_SIZE.
+        let cap = MEM_CAP.load(Ordering::Relaxed);
+        let mem = unsafe { &(&*core::ptr::addr_of!(WASM_MEM))[..MEM_SIZE] };
+        (mem, cap)
+    }
+
+    fn mem_mut(&mut self) -> (&mut [u8], usize) {
+        // SAFETY: single-threaded interpreter; MEM_CAP <= MEM_SIZE.
+        let cap = MEM_CAP.load(Ordering::Relaxed);
+        let mem = unsafe { &mut *addr_of_mut!(WASM_MEM) };
+        (&mut mem[..MEM_SIZE], cap)
+    }
+
+    fn globals_mut(&mut self) -> &mut [i64; MAX_GLOBALS] {
+        // SAFETY: single-threaded interpreter.
+        unsafe { &mut *addr_of_mut!(WASM_GLOBALS) }
+    }
+
+    fn loop_poll(&self) -> Result<(), &'static str> {
+        loop_poll()
+    }
+
+    #[inline(never)]
+    fn note_depth(&self, depth: usize) {
+        self.m.depth.set(depth);
+        let probe = 0usize;
+        note_sp(depth, (&probe as *const usize) as usize);
+    }
+
+    fn return_depth(&self, depth: usize) {
+        self.m.depth.set(depth);
+    }
+
+    fn call_host(&mut self, fidx: usize, args: &[i64], res: &mut Option<i64>, depth: usize) -> Result<(), &'static str> {
+        self.m.depth.set(depth);
+        let (_nr, val) = self.m.host_call_args(fidx, args)?;
+        *res = val;
+        Ok(())
+    }
+}
+
 impl<'a> Module<'a> {
+    fn run_entry(&self) -> Result<(), &'static str> {
+        if memo_on() && self.valid_ok {
+            if let Ok(cm) = bc::CompiledModule::compile(
+                self.bytes,
+                &self.code_off,
+                &self.code_len,
+                self.nfuncs,
+                self.import_count,
+                &self.types,
+                self.ntypes,
+                &self.func_type,
+                &self.import_type,
+            ) {
+                let mut host = BcHost { m: self };
+                let r = cm.exec(self.run_index, &mut host);
+                self.depth.set(0);
+                return r;
+            }
+        }
+        let mut st = Stack::new();
+        self.invoke(self.run_index, &mut st)
+    }
+
     fn host_call(&self, fidx: usize, caller: &mut Stack) -> Result<(), &'static str> {
+        let ti = if fidx < MAX_IMPORTS { self.import_type[fidx] } else { 0 };
+        if ti >= MAX_TYPES {
+            return Err("bad type index");
+        }
+        let np = usize::from(self.types[ti].0);
+        let mut args = [0i64; 8];
+        for k in (0..np.min(8)).rev() {
+            args[k] = caller.pop_i64();
+        }
+        caller.check()?; // never run a host function on missing arguments
+        let (nr, res) = self.host_call_args(fidx, &args[..np.min(8)])?;
+        if nr > 0 {
+            caller.push(res.unwrap_or(0) as i32);
+        }
+        Ok(())
+    }
+
+    fn host_call_args(&self, fidx: usize, args: &[i64]) -> Result<(u16, Option<i64>), &'static str> {
         let host = if fidx < MAX_IMPORTS { self.import_host[fidx] } else { HOST_UNKNOWN };
         // A host function that may print closes an open putc line first. The quiet ones (time, getkey, random,
         // pollkey, sleep_ms) print nothing, so a prompt written with putc stays on its line while the app waits for
@@ -5311,31 +5527,31 @@ impl<'a> Module<'a> {
             putc_break();
         }
 
-        // print64(i64) takes a single 64-bit argument, so it must pop the full
-        // i64 value (the generic arg loop below pops i32 cells). Handle it here.
-        if host == HOST_PRINTQ {
-            if (self.caps & CAP_PRINT) == 0 {
-                crate::kprintln!("    [nia] DENIED: app called host 'print64' without the capability");
-                return Err("capability denied");
-            }
-            let v = caller.pop_i64();
-            caller.check()?;
-            let mut buf = [0u8; 24];
-            let n = fmt_i64(v, &mut buf);
-            app_text(format_args!("    [wasm app] print64({})\n", core::str::from_utf8(&buf[..n]).unwrap_or("?")));
-            return Ok(());
-        }
-
         let ti = if fidx < MAX_IMPORTS { self.import_type[fidx] } else { 0 };
         if ti >= MAX_TYPES {
             return Err("bad type index");
         }
         let (np, nr) = (usize::from(self.types[ti].0), usize::from(self.types[ti].1));
-        let mut a = [0i32; 8];
-        for k in (0..np.min(8)).rev() {
-            a[k] = caller.pop();
+        if args.len() < np.min(8) {
+            return Err("value stack overflow or underflow");
         }
-        caller.check()?; // never run a host function on missing arguments
+
+        // print64(i64) reads its first full 64-bit argument while honoring declared Wasm signature arity.
+        if host == HOST_PRINTQ {
+            if (self.caps & CAP_PRINT) == 0 {
+                crate::kprintln!("    [nia] DENIED: app called host 'print64' without the capability");
+                return Err("capability denied");
+            }
+            let v = *args.first().ok_or("value stack overflow or underflow")?;
+            let mut buf = [0u8; 24];
+            let n = fmt_i64(v, &mut buf);
+            app_text(format_args!("    [wasm app] print64({})\n", core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+            return Ok((nr as u16, None));
+        }
+        let mut a = [0i32; 8];
+        for k in 0..np.min(8) {
+            a[k] = args[k] as i32;
+        }
 
         let (req, name): (u32, &str) = match host {
             HOST_PRINT => (CAP_PRINT, "print"),
@@ -5421,12 +5637,16 @@ impl<'a> Module<'a> {
                 } else {
                     // A4: the console's bytes go through console_key (Ctrl+C stops the app there, before decoding)
                     // and the decoder; getkey returns the next key code.
+                    let gated = gate_active();
                     let k = loop {
+                        gate_deadline_check()?;
                         cell_forced_check()?;
                         if let Some(k) = keyq_pop() {
                             break k;
                         }
-                        console_key()?;
+                        if !gated {
+                            console_key()?;
+                        }
                         core::hint::spin_loop();
                     };
                     result = Some(k as i32);
@@ -5538,10 +5758,7 @@ impl<'a> Module<'a> {
             }
             _ => {}
         }
-        if nr > 0 {
-            caller.push(result.unwrap_or(0));
-        }
-        Ok(())
+        Ok((nr as u16, result.map(i64::from)))
     }
 
     fn invoke(&self, fidx: usize, caller: &mut Stack) -> Result<(), &'static str> {
@@ -5943,6 +6160,26 @@ impl<'a> Module<'a> {
                     st.push((v == 0) as i32);
                     pc += 1;
                 }
+                0x67..=0x69 => {
+                    let v = st.pop() as u32;
+                    let r = match op {
+                        0x67 => v.leading_zeros() as i32,
+                        0x68 => v.trailing_zeros() as i32,
+                        _ => v.count_ones() as i32,
+                    };
+                    st.push(r);
+                    pc += 1;
+                }
+                0x79..=0x7B => {
+                    let v = st.pop_i64() as u64;
+                    let r = match op {
+                        0x79 => v.leading_zeros() as i64,
+                        0x7A => v.trailing_zeros() as i64,
+                        _ => v.count_ones() as i64,
+                    };
+                    st.push_i64(r);
+                    pc += 1;
+                }
                 0x51..=0x5A => {
                     // i64 comparisons: pop two i64, push an i32 boolean.
                     let b = st.pop_i64();
@@ -6180,11 +6417,11 @@ impl<'a> Module<'a> {
                     pc += 1;
                 }
                 0x1B => {
-                    // select: pop cond, b, a; push cond != 0 ? a : b
+                    // select: pop cond, b, a; push cond != 0 ? a : b (preserve full 64-bit i64/f64 cell).
                     let cond = st.pop();
-                    let b = st.pop();
-                    let a = st.pop();
-                    st.push(if cond != 0 { a } else { b });
+                    let b = st.pop_i64();
+                    let a = st.pop_i64();
+                    st.push_i64(if cond != 0 { a } else { b });
                     pc += 1;
                 }
                 other => {

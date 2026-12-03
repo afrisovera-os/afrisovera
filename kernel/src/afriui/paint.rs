@@ -61,7 +61,7 @@ fn text_kind() -> shape::Text {
 }
 
 /// Measure or draw prose inside `f` (notices).
-fn prose<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn prose<R>(f: impl FnOnce() -> R) -> R {
     PROSE.store(true, core::sync::atomic::Ordering::Relaxed);
     let r = f();
     PROSE.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -310,6 +310,12 @@ fn cut(x: i32, y: i32, w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32, c: u3
 fn cut_a(x: i32, y: i32, w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32, c: u32, a: u8) {
     let (x, y, w, h) = pbox(x, y, w, h);
     look::shape(x, y, w, h, sz(tl), sz(tr), sz(br), sz(bl), c, a);
+}
+
+/// Softly blurs the pixels behind a translucent panel strictly inside its shape boundaries.
+fn blur_cut(x: i32, y: i32, w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) {
+    let (x, y, w, h) = pbox(x, y, w, h);
+    look::blur_panel(x, y, w, h, sz(tl), sz(tr), sz(br), sz(bl));
 }
 
 /// The one-pixel outline of a shape. The hard style is drawn exactly as before step 2.
@@ -705,7 +711,7 @@ fn cover(x: i32, y: i32, w: usize, h: usize, cov: &[u8], c: u32, gamma: &[u8; 25
 
 /// One pixel of colour c at alpha a (1 to 254), clipped as `rect` clips (the box redrawn, the screen, an app's window
 /// and its cut corner): the edge pixels of corners and outlines, without `cover`'s slices.
-fn mix1(x: i32, y: i32, a: u8, c: u32) {
+pub(super) fn mix1(x: i32, y: i32, a: u8, c: u32) {
     if one() {
         return mix_1x(x, y, a, c);
     }
@@ -925,7 +931,7 @@ pub(super) fn anyway_w(l: lang::Lang, ts: i32) -> i32 {
 
 /// The longest start of `s` (whole characters) that fits in `room` pixels with ".." after it; (s, false) when all
 /// of `s` fits, and an empty start when not even ".." would.
-fn fit(s: &[u8], room: i32, ts: i32) -> (&[u8], bool) {
+pub(super) fn fit(s: &[u8], room: i32, ts: i32) -> (&[u8], bool) {
     if text_w(s, ts) <= room {
         return (s, false);
     }
@@ -1036,6 +1042,10 @@ fn mono(x: i32, y: i32, s: &[u8], c: u32, cols: usize) {
 }
 
 fn monument(cx: i32, top: i32, h: i32, c_top: u32, c_bot: u32) {
+    if !one() {
+        flagship::monument_aa(cx, top, h, c_top, c_bot);
+        return;
+    }
     for t in 0..h {
         let f = t * 100 / h.max(1);
         let outer = (6 + (128 * f * f) / 10000 + (30 * f) / 100) * h / 288;
@@ -1143,6 +1153,10 @@ fn icon(app: Option<App>, x: i32, y: i32, s: i32) {
             rect(x + u(4), y + u(12), u(20), u(1).max(1), 0xE8_A8_52); // fold highlight
         }
         Some(App::Terminal) => {
+            if !one() {
+                flagship::icon_terminal_aa(x, y, s);
+                return;
+            }
             chip(x, y, s, s, r, CHARCOAL);
             rect(x + u(3), y + u(4), u(22), u(1).max(1), LINE);
             // ">" then "_"
@@ -1298,6 +1312,13 @@ fn spine() {
     }
     let (dx, dy, ds) = dock_tile(NTILES + 1);
     dira_icon(dx, dy, ds);
+    #[cfg(target_arch = "x86_64")]
+    if !lying() {
+        let (sx, sy, ss) = dock_tile(NTILES + 2);
+        if sy + ss + 4 < H() - 190 {
+            studio_icon(sx, sy, ss, super::studio_snap().0);
+        }
+    }
 
     // the foot, bottom up: clock, bell, power, network
     let mid = body / 2;
@@ -2152,7 +2173,7 @@ fn cell_glyph(cx: i32, y: i32, ch: u8, c: u32) {
     }
 }
 
-fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
+fn files_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
     let s = st();
     let split = files_split(a);
     let foot = y + files_foot_y(a); // the status line's row
@@ -2162,13 +2183,19 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
     }
     text(x + 10, y + 6, lang::t(lang::Msg::FilesName), DIM, 1);
     let sz = lang::t(lang::Msg::FilesSize);
-    text(x + split - 10 - text_w(sz, 1).max(34), y + 6, sz, DIM, 1);
-    rect(x + split, y, 1, foot - y, LINE);
-    let mut row = 0;
-    for i in 0..crate::vfs::MAX_FILES {
-        if !file_listed(i) {
-            continue;
+    let sz_x = x + split - 10 - text_w(sz, 1).max(34);
+    text(sz_x, y + 6, sz, if super::files_sort_size() { GOLD } else { DIM }, 1);
+    if super::files_sort_size() {
+        for d in 0..3 {
+            rect(sz_x - 8 + d, y + 8 + d, 5 - 2 * d, 1, GOLD);
         }
+    }
+    rect(x + split, y, 1, foot - y, LINE);
+    let mut order = [0usize; crate::vfs::MAX_FILES];
+    let total = super::files_ordered(&mut order);
+    let top = super::files_top().min(total);
+    let mut row = 0;
+    for &i in &order[top..total] {
         let left = file_left_over(i);
         let rh = file_row_h();
         let ry = y + 22 + row * rh;
@@ -2238,7 +2265,7 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
                     text(bx + (bw - text_w(t, 1)) / 2, by + (bh - 8) / 2, t, if lit { GOLD_PALE } else { TEXT }, 1);
                 }
             }
-            let rule = y + if s.touch { 50 } else { 38 };
+            let rule = y + if s.touch || pw < 195 { 54 } else { 38 };
             rect(px + 10, rule, pw - 20, 1, LINE);
             // the text below starts 10 px under the rule, as it did under the old one
             let shift = rule - 32 - y;
@@ -2278,7 +2305,68 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
                     }
                 }
             } else {
-                text(px + 10, y + 42, lang::t(lang::Msg::FilesBinary), TEXT, 1);
+                #[cfg(target_arch = "x86_64")]
+                let drew_img = {
+                    let nb = name.as_bytes();
+                    let is_img = nb.len() >= 4
+                        && (nb[nb.len() - 4..].eq_ignore_ascii_case(b".png")
+                            || nb[nb.len() - 4..].eq_ignore_ascii_case(b".gif")
+                            || nb[nb.len() - 4..].eq_ignore_ascii_case(b".jpg")
+                            || (nb.len() >= 5 && nb[nb.len() - 5..].eq_ignore_ascii_case(b".jpeg")));
+                    if is_img {
+                        let full = crate::vfs::read_full(name).unwrap_or(data);
+                        if let Some((img_px, tw, th, ow, oh)) = crate::picha::preview_for(i, full) {
+                            let max_w = (pw - 20).max(24);
+                            let max_h = (y + h - (y + 56)).max(24);
+                            let (mut dw, mut dh) = (tw as i32, th as i32);
+                            if dw > max_w {
+                                dh = (dh * max_w / dw.max(1)).max(1);
+                                dw = max_w;
+                            }
+                            if dh > max_h {
+                                dw = (dw * max_h / dh.max(1)).max(1);
+                                dh = max_h;
+                            }
+                            let ox = px + (pw - dw) / 2;
+                            let oy = y + 40;
+                            cut_frame(ox - 1, oy - 1, dw + 2, dh + 2, 0, 0, 0, 0, LINE);
+                            for dy in 0..dh {
+                                let sy = ((dy as usize * th) / dh.max(1) as usize).min(th - 1);
+                                let row = &img_px[sy * tw..(sy + 1) * tw];
+                                let mut dx = 0i32;
+                                while dx < dw {
+                                    let sx0 = ((dx as usize * tw) / dw.max(1) as usize).min(tw - 1);
+                                    let col = row[sx0] & 0x00FF_FFFF;
+                                    let mut end = dx + 1;
+                                    while end < dw {
+                                        let sx1 = ((end as usize * tw) / dw.max(1) as usize).min(tw - 1);
+                                        if (row[sx1] & 0x00FF_FFFF) != col {
+                                            break;
+                                        }
+                                        end += 1;
+                                    }
+                                    rect(ox + dx, oy + dy, end - dx, 1, col);
+                                    dx = end;
+                                }
+                            }
+                            let mut dl = Line::new();
+                            dl.f(lang::Msg::SetPixels, &[lang::Arg::N(ow as u64), lang::Arg::N(oh as u64)]);
+                            let (cap, _) = prose(|| fit(dl.get(), (pw - 12).max(20), 1));
+                            let cx_cap = px + (pw - prose(|| text_w(cap, 1))).max(0) / 2;
+                            prose(|| text(cx_cap, oy + dh + 5, cap, DIM, 1));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let drew_img = false;
+                if !drew_img {
+                    text(px + 10, y + 42, lang::t(lang::Msg::FilesBinary), TEXT, 1);
+                }
             }
         }
         _ => {
@@ -2290,8 +2378,10 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
 
 fn terminal_app(x: i32, y: i32, w: i32, h: i32) {
     rect(x, y, w, h, TERM_BG);
-    let cols = ((w - 16) / 6).max(1) as usize;
     let rows = ((h - 12) / 13).max(1) as usize;
+    let total_nd = super::term_non_desk_count();
+    let has_sb = total_nd > rows;
+    let cols = ((w - if has_sb { 22 } else { 16 }) / 6).max(1) as usize;
     // the newest lines that are not desktop log lines, bottom up, from the view (afriui.md section 28)
     let view = term_view();
     let mut shown = [0usize; 128];
@@ -2314,13 +2404,22 @@ fn terminal_app(x: i32, y: i32, w: i32, h: i32) {
             mono(x + 8, yy, &line[..11], GOLD, cols);
             mono(x + 8 + 12 * 6, yy, &line[11.min(line.len())..], TEXT, cols.saturating_sub(12));
         } else {
-            mono(x + 8, yy, line, TERM_TEXT, cols);
+            flagship::mono_ansi(x + 8, yy, line, TERM_TEXT, cols);
         }
         if j == 0 && view == 0 {
             // the cursor after the line being typed
             let cx = x + 8 + (line.len().min(cols) as i32) * 6;
             rect(cx + 1, yy, 5, face::CAP, GOLD);
         }
+    }
+    if has_sb {
+        let track_h = (h - 8).max(4);
+        rect(x + w - 6, y + 4, 3, track_h, SURFACE2);
+        let th_sb = (track_h * rows as i32 / total_nd.max(1) as i32).clamp(10.min(track_h), track_h);
+        let max_v = total_nd.saturating_sub(rows);
+        let clamped_v = view.min(max_v);
+        let thumb_y = y + 4 + ((track_h - th_sb) * (max_v - clamped_v) as i32) / max_v.max(1) as i32;
+        rect(x + w - 6, thumb_y, 3, th_sb, if view > 0 { GOLD } else { DIM });
     }
     if view > 0 {
         // scrolled back: say how far, and how to come back, at the top right
@@ -2750,14 +2849,43 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
         note_uptime(a, y + (pw_y + 72).max(250));
         return;
     }
-    head(y + 6, lang::t(lang::Msg::SetDisplay));
+    let two_col = super::settings_two_col(w);
+    let col_w = if two_col { super::settings_col_w(w) } else { w - 28 };
+    let sw_x = x + 14 + col_w - 36;
+    let head_w = |hx: i32, hw: i32, yy: i32, t: &[u8]| {
+        text(hx, yy, t, GOLD_DEEP, 1);
+        let rw_line = (hw - text_w(t, 1) - 12).max(0);
+        if rw_line > 0 {
+            rect(hx + text_w(t, 1) + 6, yy + 4, rw_line, 1, LINE);
+        }
+    };
+    let label_fit = |yy: i32, t: &[u8], lim: i32| {
+        if two_col {
+            let (lf, _) = fit(t, lim.max(24), 1);
+            text(x + 14, yy, lf, TEXT, 1);
+        } else {
+            label(yy, t);
+        }
+    };
+    if two_col {
+        rect(x + 21 + col_w, y + 6, 1, (h - 14).max(1), LINE);
+        head_w(x + 14, col_w, y + 6, lang::t(lang::Msg::SetDisplay));
+    } else {
+        head(y + 6, lang::t(lang::Msg::SetDisplay));
+    }
     let rows = settings_rows();
+    let rows2 = super::settings_rows_2col();
+    let r_input = if two_col { rows2[0] } else { rows[0] };
+    let r_wall = if two_col { rows2[1] } else { rows[1] };
+    let r_clk = if two_col { rows2[2] } else { rows[2] };
+    let r_mot = if two_col { rows2[3] } else { rows[3] };
+    let r_lang = if two_col { rows2[4] } else { rows[4] };
     let mut l = Line::new();
     l.f(lang::Msg::SetPixels, &[lang::Arg::N(W() as u64), lang::Arg::N(H() as u64)]);
     text(x + 14, y + 17, l.get(), DIM, 1);
-    label(y + 31, lang::t(lang::Msg::SetScale));
+    label_fit(y + if two_col { 29 } else { 31 }, lang::t(lang::Msg::SetScale), col_w);
     let cur_scale = super::screen_ui_choice();
-    let scale_rects = super::scale_pill_rects(w);
+    let scale_rects = if two_col { super::scale_pill_rects_2col() } else { super::scale_pill_rects(w) };
     let scale_choices: [(u8, Option<&[u8]>); 5] = [
         (0, None),
         (1, Some(b"1x")),
@@ -2777,41 +2905,47 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
     // input profile: a two-part switch
     // the language: its own name on a chip (a click moves to the next), and an ochre "draft" mark while any of its
     // strings is a machine draft not yet checked by a fluent speaker (LANGUAGES_PLAN.md)
-    label(y + rows[4] + 5, lang::t(lang::Msg::SetLanguage));
     let lx = x + settings_seg_x(a);
+    let cur = lang::current();
+    let has_draft = lang::counts(cur).1 > 0;
+    let draft_dw = if has_draft { text_w(lang::t(lang::Msg::SetDraft), 1) + 10 } else { 0 };
+    let lang_lim = lx - (x + 14) - if has_draft { draft_dw + 12 } else { 6 };
+    label_fit(y + r_lang + 5, lang::t(lang::Msg::SetLanguage), lang_lim);
     // one chip with the current language's own name and a down chevron; gold under the pointer or while its list
     // is open; a click or Enter opens the list (the designer's spec, 14 Nov)
-    let cur = lang::current();
     let hot = s.lang_hover || s.lang_list;
-    chip(lx, y + rows[4], 128, 20, 4, if hot { GOLD_DEEP } else { SURFACE2 });
+    chip(lx, y + r_lang, 128, 20, 4, if hot { GOLD_DEEP } else { SURFACE2 });
     let own = cur.own_name().as_bytes();
     let (shown, cut_) = fit(own, 128 - 10 - 7 - 14, 1);
-    let end = text(lx + 10, y + rows[4] + 6, shown, if hot { NIGHT } else { TEXT }, 1);
+    let end = text(lx + 10, y + r_lang + 6, shown, if hot { NIGHT } else { TEXT }, 1);
     if cut_ {
-        text(end + 1, y + rows[4] + 6, b"..", if hot { NIGHT } else { DIM }, 1);
+        text(end + 1, y + r_lang + 6, b"..", if hot { NIGHT } else { DIM }, 1);
     }
-    let (vx, vy, vc) = (lx + 128 - 10 - 7, y + rows[4] + 8, if hot { NIGHT } else { DIM });
+    let (vx, vy, vc) = (lx + 128 - 10 - 7, y + r_lang + 8, if hot { NIGHT } else { DIM });
     for k in 0..4 {
         rect(vx + k, vy + k, 7 - 2 * k, 1, vc);
     }
-    if lang::counts(cur).1 > 0 {
+    if has_draft {
         let d = lang::t(lang::Msg::SetDraft);
-        let dw = text_w(d, 1) + 10;
-        chip(lx - dw - 6, y + rows[4] + 3, dw, 14, 2, OCHRE);
-        text(lx - dw - 1, y + rows[4] + 6, d, TERM_BG, 1);
+        chip(lx - draft_dw - 6, y + r_lang + 3, draft_dw, 14, 2, OCHRE);
+        text(lx - draft_dw - 1, y + r_lang + 6, d, TERM_BG, 1);
     }
-    label(y + rows[0] + 5, lang::t(lang::Msg::SetInput));
     let sx = x + settings_seg_x(a);
-    chip(sx, y + rows[0], 128, 20, 4, SURFACE2);
+    label_fit(y + r_input + 5, lang::t(lang::Msg::SetInput), sx - (x + 14) - 6);
+    chip(sx, y + r_input, 128, 20, 4, SURFACE2);
     let on = if s.touch { 64 } else { 0 };
-    chip(sx + on + 2, y + rows[0] + 2, 60, 16, 3, GOLD_DARK);
-    cut_frame(sx + on + 2, y + rows[0] + 2, 60, 16, 3, 3, 3, 3, GOLD);
-    text(sx + 10, y + rows[0] + 6, lang::t(lang::Msg::SetPointer), if s.touch { DIM } else { GOLD_PALE }, 1);
-    text(sx + 64 + 14, y + rows[0] + 6, lang::t(lang::Msg::SetTouch), if s.touch { GOLD_PALE } else { DIM }, 1);
+    chip(sx + on + 2, y + r_input + 2, 60, 16, 3, GOLD_DARK);
+    cut_frame(sx + on + 2, y + r_input + 2, 60, 16, 3, 3, 3, 3, GOLD);
+    text(sx + 10, y + r_input + 6, lang::t(lang::Msg::SetPointer), if s.touch { DIM } else { GOLD_PALE }, 1);
+    text(sx + 64 + 14, y + r_input + 6, lang::t(lang::Msg::SetTouch), if s.touch { GOLD_PALE } else { DIM }, 1);
 
-    head(y + 90, lang::t(lang::Msg::SetDesktop));
-    label(y + 103, lang::t(lang::Msg::SetLook));
-    let look_rects = super::look_pill_rects(w);
+    if two_col {
+        head_w(x + 14, col_w, y + 112, lang::t(lang::Msg::SetDesktop));
+    } else {
+        head(y + 90, lang::t(lang::Msg::SetDesktop));
+    }
+    label_fit(y + if two_col { 125 } else { 103 }, lang::t(lang::Msg::SetLook), col_w);
+    let look_rects = if two_col { super::look_pill_rects_2col() } else { super::look_pill_rects(w) };
     let look_items = [
         (lang::Msg::SetLookCut, look::corners() == look::Corners::Cut),
         (lang::Msg::SetLookRound, look::corners() == look::Corners::Round),
@@ -2825,33 +2959,38 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
         let (lf, _) = fit(lbl, (lw_p - 4).max(16), 1);
         text(x + lx_p + (lw_p - text_w(lf, 1)) / 2, y + ly_p + 4, lf, tc, 1);
     }
-    label(y + rows[1] + 2, lang::t(lang::Msg::SetWallpaper));
-    switch(x + w - 50, y + rows[1], s.wallpaper);
-    label(y + rows[2] + 2, lang::t(lang::Msg::SetClock24));
-    switch(x + w - 50, y + rows[2], s.clock24);
-    label(y + rows[3] + 2, lang::t(lang::Msg::SetMotion));
-    switch(x + w - 50, y + rows[3], s.motion);
+    label_fit(y + r_wall + 2, lang::t(lang::Msg::SetWallpaper), col_w - 44);
+    switch(sw_x, y + r_wall, s.wallpaper);
+    label_fit(y + r_clk + 2, lang::t(lang::Msg::SetClock24), col_w - 44);
+    switch(sw_x, y + r_clk, s.clock24);
+    label_fit(y + r_mot + 2, lang::t(lang::Msg::SetMotion), col_w - 44);
+    switch(sw_x, y + r_mot, s.motion);
 
+    let rx = if two_col { x + 28 + col_w } else { x + 14 };
+    let ny0 = if two_col { y + 6 } else { y + 179 };
+    let sy0 = if two_col { y + 68 } else { y + 216 };
     let ip = crate::virtio::dhcp_ip();
     if super::wifi_present() {
         let nw_lbl = lang::t(lang::Msg::SetNetwork);
-        text(x + 14, y + 179, nw_lbl, GOLD_DEEP, 1);
+        text(rx, ny0, nw_lbl, GOLD_DEEP, 1);
         let nw_w = text_w(nw_lbl, 1);
-        let line_w = (w - 156 - nw_w).max(0);
+        let line_w = if two_col { (col_w - nw_w - 8).max(0) } else { (w - 156 - nw_w).max(0) };
         if line_w > 0 {
-            rect(x + 14 + nw_w + 6, y + 183, line_w, 1, LINE);
+            rect(rx + nw_w + 6, ny0 + 4, line_w, 1, LINE);
         }
-        chip(x + w - 144, y + 175, 62, 18, 4, GOLD_DARK);
-        cut_frame(x + w - 144, y + 175, 62, 18, 4, 4, 4, 4, GOLD);
+        let (scan_x, wifi_x, btn_y) = if two_col { (rx, rx + 68, ny0 + 14) } else { (x + w - 144, x + w - 76, y + 175) };
+        chip(scan_x, btn_y, 62, 18, 4, GOLD_DARK);
+        cut_frame(scan_x, btn_y, 62, 18, 4, 4, 4, 4, GOLD);
         let scan_lbl = b"Scan";
-        text(x + w - 144 + (62 - text_w(scan_lbl, 1)) / 2, y + 180, scan_lbl, GOLD_PALE, 1);
-        chip(x + w - 76, y + 175, 64, 18, 4, SURFACE2);
-        cut_frame(x + w - 76, y + 175, 64, 18, 4, 4, 4, 4, GOLD_DEEP);
+        text(scan_x + (62 - text_w(scan_lbl, 1)) / 2, btn_y + 5, scan_lbl, GOLD_PALE, 1);
+        chip(wifi_x, btn_y, 64, 18, 4, SURFACE2);
+        cut_frame(wifi_x, btn_y, 64, 18, 4, 4, 4, 4, GOLD_DEEP);
         let wifi_lbl = b"Wi-Fi";
-        text(x + w - 76 + (64 - text_w(wifi_lbl, 1)) / 2, y + 180, wifi_lbl, GOLD_PALE, 1);
+        text(wifi_x + (64 - text_w(wifi_lbl, 1)) / 2, btn_y + 5, wifi_lbl, GOLD_PALE, 1);
+        let st_y = if two_col { ny0 + 38 } else { ny0 + 16 };
         if crate::virtio::net_present() && ip != [0u8; 4] {
             let mut l = Line::new();
-            rect(x + 14, y + 198, 5, 5, GREEN);
+            rect(rx, st_y + 3, 5, 5, GREEN);
             let mut dotted = Line::new();
             for (k, o) in ip.iter().enumerate() {
                 if k > 0 {
@@ -2860,24 +2999,28 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
                 dotted.u(*o as u64);
             }
             l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
-            label(y + 195, l.get());
+            let (shown, _) = fit(l.get(), col_w - 12, 1);
+            text(rx + 9, st_y, shown, TEXT, 1);
         } else if super::wifi_ready() {
-            label(y + 195, b"Wi-Fi ready (click Scan to join a network)");
+            let (shown, _) = fit(b"Wi-Fi ready (click Scan to join a network)", col_w, 1);
+            text(rx, st_y, shown, TEXT, 1);
         } else {
             let mut l = Line::new();
             l.s(b"Wi-Fi: ").s(super::wifi_last_step().as_bytes());
-            let (shown, _) = fit(l.get(), w - 28, 1);
-            label(y + 195, shown);
+            let (shown, _) = fit(l.get(), col_w, 1);
+            text(rx, st_y, shown, TEXT, 1);
         }
     } else {
-        head(y + 179, lang::t(lang::Msg::SetNetwork));
+        head_w(rx, col_w, ny0, lang::t(lang::Msg::SetNetwork));
         let mut l = Line::new();
-        if !crate::virtio::net_present() {
+        let net_up = if !crate::virtio::net_present() {
             l.s(lang::t(lang::Msg::SetNoDevice));
+            false
         } else if ip == [0u8; 4] {
             l.s(lang::t(lang::Msg::SetNoAddress));
+            false
         } else {
-            rect(x + 14, y + 198, 5, 5, GREEN);
+            rect(rx, ny0 + 19, 5, 5, GREEN);
             let mut dotted = Line::new();
             for (k, o) in ip.iter().enumerate() {
                 if k > 0 {
@@ -2886,61 +3029,82 @@ fn settings_app(a: usize, x: i32, y: i32, w: i32, h: i32) {
                 dotted.u(*o as u64);
             }
             l.f(lang::Msg::SetConnected, &[lang::Arg::S(dotted.get())]);
-        }
-        label(y + 195, l.get());
+            true
+        };
+        let (shown, _) = fit(l.get(), col_w - if net_up { 12 } else { 0 }, 1);
+        text(rx + if net_up { 9 } else { 0 }, ny0 + 16, shown, TEXT, 1);
     }
 
     let has_app = super::running_app_name().is_some();
     let (cx, cy, cw, ch) = super::cloud_trigger_rect(w, has_app);
     let sys_row_end: i32;
     let sys_lbl = lang::t(lang::Msg::SetSystem);
-    text(x + 14, y + 216, sys_lbl, GOLD_DEEP, 1);
+    text(rx, sy0, sys_lbl, GOLD_DEEP, 1);
     let sys_w = text_w(sys_lbl, 1);
-    let sline_w = (cx - 22 - sys_w).max(0);
+    let sline_w = if two_col { (col_w - sys_w - 8).max(0) } else { (cx - 22 - sys_w).max(0) };
     if sline_w > 0 {
-        rect(x + 14 + sys_w + 6, y + 220, sline_w, 1, LINE);
+        rect(rx + sys_w + 6, sy0 + 4, sline_w, 1, LINE);
     }
     chip(x + cx, y + cy, cw, ch, 4, SURFACE2);
     cut_frame(x + cx, y + cy, cw, ch, 4, 4, 4, 4, GOLD_DEEP);
     let cl_lbl = lang::t(lang::Msg::SetCloud);
     let (cl_fit, _) = fit(cl_lbl, cw - 8, 1);
     text(x + cx + (cw - text_w(cl_fit, 1)) / 2, y + cy + 5, cl_fit, GOLD_PALE, 1);
+    let cores_y = if two_col { y + 106 } else { y + 231 };
+    let boot_y = if two_col { y + 120 } else { y + 243 };
     if let Some(app_name) = super::running_app_name() {
-        chip(x + w - 84, y + 212, 72, 18, 4, SURFACE2);
-        cut_frame(x + w - 84, y + 212, 72, 18, 4, 4, 4, 4, RED);
+        let ex = if two_col { rx + col_w - 72 } else { x + w - 84 };
+        let ey = if two_col { y + 82 } else { y + 212 };
+        chip(ex, ey, 72, 18, 4, SURFACE2);
+        cut_frame(ex, ey, 72, 18, 4, 4, 4, 4, RED);
         let end_lbl = b"End Task";
-        text(x + w - 84 + (72 - text_w(end_lbl, 1)) / 2, y + 217, end_lbl, GOLD_PALE, 1);
+        text(ex + (72 - text_w(end_lbl, 1)) / 2, ey + 5, end_lbl, GOLD_PALE, 1);
         let mut rl = Line::new();
         rl.s(b"Running: ").s(app_name.as_bytes());
-        let (shown, _) = fit(rl.get(), w - 28, 1);
-        label(y + 231, shown);
-        sys_row_end = x + 14 + text_w(shown, 1);
+        let (shown, _) = fit(rl.get(), col_w, 1);
+        text(rx, cores_y, shown, TEXT, 1);
+        sys_row_end = rx + text_w(shown, 1);
     } else {
         let mut l = Line::new();
         l.f(lang::Msg::SetCores, &[lang::Arg::G(crate::cores_found() as u64), lang::Arg::Mem(crate::ram_mib())]);
-        let cores_w = text_w(l.get(), 1);
-        label(y + 231, l.get());
-        sys_row_end = x + 14 + cores_w;
+        let (shown, _) = fit(l.get(), col_w, 1);
+        let cores_w = text_w(shown, 1);
+        text(rx, cores_y, shown, TEXT, 1);
+        sys_row_end = rx + cores_w;
     }
     let mut l = Line::new();
     l.f(lang::Msg::SetBooted, &[lang::Arg::G(crate::config::boots() as u64), lang::Arg::G(now_ticks() / 100)]);
-    let boot_end = text(x + 14, y + 243, l.get(), DIM, 1);
-    note_uptime(a, y + 243);
+    let (boot_fit, _) = fit(l.get(), col_w, 1);
+    let boot_end = text(rx, boot_y, boot_fit, DIM, 1);
+    note_uptime(a, boot_y);
     if !one() {
         let (ram_pct, peak_mode, zl_pct) = super::scheduler_health();
-        let meter_w = 96;
-        if sys_row_end + 10 + meter_w <= x + w - 14 {
-            flagship::system_ram_meter(x + w - 14 - meter_w, y + 232, meter_w, ram_pct);
-        }
-        if boot_end + 10 + meter_w <= x + w - 14 {
-            flagship::system_zl_meter(x + w - 14 - meter_w, y + 244, meter_w, peak_mode, zl_pct);
+        if two_col {
+            let meter_w = col_w.min(196);
+            flagship::system_ram_meter(rx, y + 136, meter_w, ram_pct);
+            flagship::system_zl_meter(rx, y + 152, meter_w, peak_mode, zl_pct);
+        } else {
+            let meter_w = 96;
+            if sys_row_end + 10 + meter_w <= x + w - 14 {
+                flagship::system_ram_meter(x + w - 14 - meter_w, y + 232, meter_w, ram_pct);
+            }
+            if boot_end + 10 + meter_w <= x + w - 14 {
+                flagship::system_zl_meter(x + w - 14 - meter_w, y + 244, meter_w, peak_mode, zl_pct);
+            }
         }
     }
-    label(y + rows[5] + 3, lang::t(lang::Msg::SetSpeedMode));
-    let cw = 166;
+    let sm_y = if two_col { y + 172 } else { y + rows[5] };
+    let sm_lbl = lang::t(lang::Msg::SetSpeedMode);
+    let (sm_fit, _) = fit(sm_lbl, col_w, 1);
+    text(rx, sm_y + if two_col { 0 } else { 3 }, sm_fit, TEXT, 1);
+    let chip_rect = if two_col {
+        (rx, y + 186, 166.min(col_w), 16)
+    } else {
+        (rx + col_w - 166, y + rows[5], 166, 16)
+    };
     let peak = s.perf_mode == super::PERF_PEAK;
     adviser_chip(
-        (x + w - 14 - cw, y + rows[5], cw, 16),
+        chip_rect,
         if peak { lang::Msg::SpeedPeak } else { lang::Msg::SpeedTogether },
         peak,
         s.settings_speed_sel,
@@ -3130,9 +3294,10 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
     // the Terminal's scrolled-back chip (top right, sized to its text) within the body at its home width
     let tw = HOME[App::Terminal as usize].2 - 120;
     check(name(lang::Msg::TermBack), filled(lang::Msg::TermBack, &[lang::Arg::G(2048)]) + 12, tw);
-    // the notices panel
+    // the notices panel (accounts for the 16x16 Clear button on the right)
     let nw = 280;
-    for m in [lang::Msg::NotesTitle, lang::Msg::NotesNone, lang::Msg::NoteWelcome] {
+    check(name(lang::Msg::NotesTitle), w_of(lang::Msg::NotesTitle), nw - 46);
+    for m in [lang::Msg::NotesNone, lang::Msg::NoteWelcome] {
         check(name(m), w_of(m), nw - 38);
     }
     // Hardware Speed Adviser (SC-7a): Settings row 5 at narrow 360 px and banner at narrow 340 px
@@ -3177,6 +3342,14 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
     check(name(lang::Msg::SetLook), w_of(lang::Msg::SetLook), lr[0].0 - 20);
     for m in [lang::Msg::SetLookCut, lang::Msg::SetLookRound, lang::Msg::SetLookGlass] {
         check(name(m), w_of(m), lr[0].2 - 4);
+    }
+    // Responsive 2-column Settings (bw >= 560 -> col2_min = 259 px) stacked controls + labels
+    let col2_min = super::settings_col_w(560);
+    for m in [lang::Msg::SetScale, lang::Msg::SetLook, lang::Msg::SetSpeedMode] {
+        check(name(m), w_of(m), col2_min);
+    }
+    for m in [lang::Msg::SetWallpaper, lang::Msg::SetClock24, lang::Msg::SetMotion] {
+        check(name(m), w_of(m), col2_min - 44);
     }
     let ctabs = super::cloud_tab_rects(cw_narrow);
     for (ti, &m) in [
@@ -3256,6 +3429,9 @@ fn launcher() {
     }
     let k = lw * 29 / 100; // a regular octagon cuts about 29% off each corner
     shadow(lx, ly, lw, lh, k, k, k, k, 4, look::REACH);
+    if !within(unsafe { DCLIP }, info_opaque()) {
+        blur_cut(lx, ly, lw, lh, k, k, k, k);
+    }
     cut_a(lx, ly, lw, lh, k, k, k, k, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(lx, ly, lw, lh, k, k, k, k, GOLD_DARK);
     cut_frame(lx + 3, ly + 3, lw - 6, lh - 6, k - 1, k - 1, k - 1, k - 1, LINE);
@@ -3383,18 +3559,43 @@ fn notes_panel() {
     let s = st();
     let (nx, ny, nw, nh) = notes_box();
     shadow(nx, ny, nw, nh, CUT, 0, CUT, 0, 4, look::REACH);
+    blur_cut(nx, ny, nw, nh, CUT, 0, CUT, 0);
     cut_a(nx, ny, nw, nh, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(nx, ny, nw, nh, CUT, 0, CUT, 0, GOLD_DARK);
     text(nx + 14, ny + 10, lang::t(lang::Msg::NotesTitle), GOLD, 1);
-    let total = s.nnotes.min(NNOTE);
-    if total == 0 {
+    if s.nnotes > 0 {
+        let (cx, cy, cw, ch) = super::notes_clear_rect();
+        chip(cx, cy, cw, ch, 3, SURFACE2);
+        cut_frame(cx, cy, cw, ch, 3, 3, 3, 3, GOLD_DARK);
+        for d in 0..6 {
+            rect(cx + 5 + d, cy + 5 + d, 2, 1, GOLD_PALE);
+            rect(cx + 10 - d, cy + 5 + d, 2, 1, GOLD_PALE);
+        }
+    }
+    let kept = s.nnotes.min(NNOTE);
+    if kept == 0 {
         text(nx + 14, ny + 32, lang::t(lang::Msg::NotesNone), DIM, 1);
     }
-    for k in 0..total {
+    let mut yy = ny + 28;
+    for k in 0..kept {
         let i = (s.nnotes - 1 - k) % NNOTE;
-        let yy = ny + 28 + k as i32 * 18;
-        chip(nx + 14, yy + 2, 4, 4, 1, GOLD_DEEP);
-        prose(|| text(nx + 24, yy, note_text(i), TEXT, 1));
+        let msg = note_text(i);
+        let (l1, l2, rh) = super::notes_row_lines(msg, nw - 48);
+        if yy + rh > ny + nh - 4 {
+            break;
+        }
+        chip(nx + 14, yy + 3, 4, 4, 1, GOLD_DEEP);
+        prose(|| text(nx + 24, yy, l1, TEXT, 1));
+        if !l2.is_empty() {
+            prose(|| text(nx + 24, yy + 12, l2, DIM, 1));
+        }
+        let rx = nx + nw - 18;
+        let ry = yy + 2;
+        for d in 0..5 {
+            rect(rx + d, ry + d, 1, 1, DIM);
+            rect(rx + 4 - d, ry + d, 1, 1, DIM);
+        }
+        yy += rh;
     }
 }
 
@@ -3402,6 +3603,7 @@ fn kazi_panel() {
     let s = st();
     let (x, y, w, h) = super::kazi_box();
     shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    blur_cut(x, y, w, h, CUT, 0, CUT, 0);
     cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
     text(x + 14, y + 10, lang::t(lang::Msg::KaziTitle), GOLD, 1);
@@ -3449,6 +3651,7 @@ fn picha_panel() {
     }
     let (x, y, w, h) = super::picha_box();
     shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    blur_cut(x, y, w, h, CUT, 0, CUT, 0);
     cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
     let (pt, _) = fit(lang::t(lang::Msg::PichaTitle), 56, 1);
@@ -3493,16 +3696,21 @@ fn picha_panel() {
     let _ = (pw_img, ph_img);
     #[cfg(target_arch = "x86_64")]
     if let Some((px, iw, ih)) = crate::picha::pixels_ref() {
+        let zoom = crate::picha::zoom().max(1) as usize;
+        let sw = (iw / zoom).max(1);
+        let sh = (ih / zoom).max(1);
+        let sx0 = (iw.saturating_sub(sw)) / 2;
+        let sy0 = (ih.saturating_sub(sh)) / 2;
         for dy in 0..vh {
-            let iy = ((dy as usize * ih) / vh.max(1) as usize).min(ih - 1);
+            let iy = sy0 + ((dy as usize * sh) / vh.max(1) as usize).min(sh - 1);
             let row = &px[iy * iw..(iy + 1) * iw];
             let mut dx = 0i32;
             while dx < vw {
-                let ix0 = ((dx as usize * iw) / vw.max(1) as usize).min(iw - 1);
+                let ix0 = sx0 + ((dx as usize * sw) / vw.max(1) as usize).min(sw - 1);
                 let col = row[ix0] & 0x00FF_FFFF;
                 let mut end = dx + 1;
                 while end < vw {
-                    let ix1 = ((end as usize * iw) / vw.max(1) as usize).min(iw - 1);
+                    let ix1 = sx0 + ((end as usize * sw) / vw.max(1) as usize).min(sw - 1);
                     if (row[ix1] & 0x00FF_FFFF) != col {
                         break;
                     }
@@ -3514,6 +3722,144 @@ fn picha_panel() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fn studio_icon(x: i32, y: i32, s: i32, active: bool) {
+    chip(x, y, s, s, 6, SURFACE2);
+    cut_frame(x, y, s, s, 6, 6, 6, 6, if active { GOLD } else { LINE });
+    let my = y + s / 2;
+    let lx = x + s / 4;
+    let rx = x + s - s / 4;
+    for d in 0..4 {
+        rect(lx + d, my - d, 2, 2, GOLD_PALE);
+        rect(lx + d, my + d, 2, 2, GOLD_PALE);
+        rect(rx - d - 1, my - d, 2, 2, GOLD);
+        rect(rx - d - 1, my + d, 2, 2, GOLD);
+    }
+    rect(x + s / 2 - 3, my + 5, 7, 2, GOLD);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn studio_line_color(line: &[u8]) -> u32 {
+    let mut i = 0;
+    while i < line.len() && line[i] == b' ' {
+        i += 1;
+    }
+    let trimmed = &line[i..];
+    if trimmed.starts_with(b";;") || trimmed.starts_with(b"(;") {
+        GREEN
+    } else if trimmed.starts_with(b"(module")
+        || trimmed.starts_with(b"(perm")
+        || trimmed.starts_with(b"(cap")
+        || trimmed.starts_with(b"(data")
+        || trimmed.starts_with(b"(fn")
+        || trimmed.starts_with(b"(func")
+    {
+        GOLD
+    } else if trimmed.starts_with(b"(call")
+        || trimmed.starts_with(b"(loop")
+        || trimmed.starts_with(b"(block")
+        || trimmed.starts_with(b"(br")
+        || trimmed.starts_with(b"(if")
+    {
+        GOLD_PALE
+    } else {
+        TEXT
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn studio_panel() {
+    let (open, tpl, valid, editing, _) = super::studio_snap();
+    if !open {
+        return;
+    }
+    let (x, y, w, h) = super::studio_box();
+    shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    blur_cut(x, y, w, h, CUT, 0, CUT, 0);
+    cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
+    cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
+    let (st_title, _) = fit(lang::t(lang::Msg::StudioTitle), (w - 86).max(60), 1);
+    text(x + 12, y + 9, st_title, GOLD, 1);
+
+    let (cx, cy, cw, ch) = super::studio_close_rect();
+    chip(cx, cy, cw, ch, 3, SURFACE2);
+    cut_frame(cx, cy, cw, ch, 3, 3, 3, 3, LINE);
+    let (clbl, _) = fit(lang::t(lang::Msg::StudioClose), (cw - 6).max(16), 1);
+    text(cx + (cw - text_w(clbl, 1)) / 2, cy + 4, clbl, TEXT, 1);
+
+    let brects = super::studio_btn_rects();
+    let nums: [&[u8]; 3] = [b"1", b"2", b"3"];
+    let actions = [
+        lang::Msg::StudioBuildShort,
+        lang::Msg::StudioRunShort,
+        lang::Msg::StudioSave,
+    ];
+    for (i, &br) in brects.iter().enumerate() {
+        let sel = i < 3 && tpl as usize == i + 1;
+        let run_hi = i == 4 && valid;
+        let bg = if sel || run_hi { GOLD_DARK } else { SURFACE2 };
+        let bd = if sel || run_hi { GOLD } else { LINE };
+        let fg = if sel || run_hi { GOLD_PALE } else { TEXT };
+        chip(br.0, br.1, br.2, br.3, 3, bg);
+        cut_frame(br.0, br.1, br.2, br.3, 3, 3, 3, 3, bd);
+        let raw = if i < 3 { nums[i] } else { lang::t(actions[i - 3]) };
+        let (lbl, _) = fit(raw, (br.2 - 4).max(10), 1);
+        text(br.0 + (br.2 - text_w(lbl, 1)) / 2, br.1 + 4, lbl, fg, 1);
+    }
+
+    let (ex, ey, ew, eh) = super::studio_editor_rect();
+    rect(ex, ey, ew, eh, TERM_BG);
+    cut_frame(ex - 1, ey - 1, ew + 2, eh + 2, 0, 0, 0, 0, if editing { GOLD } else { LINE });
+    let max_lines = ((eh - 8) / 11).max(1) as usize;
+    let mut drawn = 0usize;
+    let mut last_y = ey + 5;
+    let mut last_x = ex + 26;
+    crate::studio::for_each_src_line(max_lines, &mut |ln, bytes| {
+        let ly = ey + 5 + drawn as i32 * 11;
+        let mut nb = [0u8; 20];
+        let ns = num(ln as u64, &mut nb);
+        text(ex + 6, ly, ns, DIM, 1);
+        let (code_fit, _) = fit(bytes, (ew - 34).max(40), 1);
+        text(ex + 26, ly, code_fit, studio_line_color(bytes), 1);
+        last_y = ly;
+        last_x = ex + 26 + text_w(code_fit, 1) + 2;
+        drawn += 1;
+    });
+    if editing && last_x < ex + ew - 4 {
+        rect(last_x, last_y, 2, 9, GOLD);
+    }
+
+    let (ox, oy, ow, oh) = super::studio_output_rect();
+    let (olbl, _) = fit(lang::t(lang::Msg::StudioOutShort), 72, 1);
+    text(ox, oy - 13, olbl, GOLD, 1);
+    let mut sbuf = [0u8; 48];
+    let slen = crate::studio::status_line(&mut sbuf);
+    let st_slice = if slen > 0 { &sbuf[..slen] } else { lang::t(lang::Msg::StudioReady) };
+    let (sfit, _) = fit(st_slice, (ow - 82).max(40), 1);
+    text(ox + 76, oy - 13, sfit, if valid { GREEN } else { GOLD_PALE }, 1);
+
+    rect(ox, oy, ow, oh, TERM_BG);
+    cut_frame(ox - 1, oy - 1, ow + 2, oh + 2, 0, 0, 0, 0, LINE);
+    let max_out = ((oh - 8) / 11).max(1) as usize;
+    let mut odrawn = 0usize;
+    crate::studio::for_each_out_line(max_out, &mut |bytes| {
+        let ly = oy + 5 + odrawn as i32 * 11;
+        let (ofit, _) = fit(bytes, (ow - 12).max(40), 1);
+        let col = if ofit.starts_with(b"TRAP") || ofit.starts_with(b"build error") {
+            RED
+        } else if ofit.starts_with(b"build ok") || ofit.starts_with(b"saved") {
+            GREEN
+        } else {
+            TEXT
+        };
+        text(ox + 6, ly, ofit, col, 1);
+        odrawn += 1;
+    });
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn studio_panel() {}
 
 /// A panel's box with what its shadow can touch (the notifications list, the Circle).
 pub(super) fn panel_box(b: Rect) -> Rect {
@@ -3546,10 +3892,11 @@ fn toast_rect() -> Option<Rect> {
         return None;
     }
     let i = (s.nnotes - 1) % NNOTE;
-    let w = prose(|| text_w(note_text(i), 1)) + 40;
+    let sw = spine_w();
+    let max_w = (W() - sw - 16).max(80);
+    let w = (prose(|| text_w(note_text(i), 1)) + 40).min(max_w);
     // pointer: the top right corner; touch: a snackbar at the foot, never over a lintel
     // (design review D2)
-    let sw = spine_w();
     let adviser_h = if s.adviser_open { 74 } else { 0 };
     let (x, y) = if s.touch { (sw + (W() - sw - w) / 2, H() - foot_h() - adviser_h - 46) } else { (W() - w - 10, TOP + 10) };
     Some((x, y, w, 28))
@@ -3561,10 +3908,12 @@ fn toast() {
     let i = (s.nnotes - 1) % NNOTE;
     let msg = note_text(i);
     shadow(x, y, w, 28, 6, 0, 6, 0, 3, look::REACH);
+    blur_cut(x, y, w, 28, 6, 0, 6, 0);
     cut_a(x, y, w, 28, 6, 0, 6, 0, SURFACE2, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(x, y, w, 28, 6, 0, 6, 0, GOLD_DARK);
     chip(x + 12, y + 10, 8, 8, 2, GOLD);
-    prose(|| text(x + 28, y + 10, msg, TEXT, 1));
+    let (shown, _) = prose(|| fit(msg, (w - 40).max(20), 1));
+    prose(|| text(x + 28, y + 10, shown, TEXT, 1));
 }
 
 fn adviser_chip(r: Rect, msg: lang::Msg, primary: bool, sel: bool) {
@@ -3580,6 +3929,7 @@ fn adviser_banner() {
     let Some(r) = super::adviser_rect() else { return };
     let (x, y, w, h) = r;
     shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    blur_cut(x, y, w, h, CUT, 0, CUT, 0);
     cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x16_11_0E, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(x, y, w, h, CUT, 0, CUT, 0, GOLD_DARK);
     let (ram, ms) = (s.adviser_shown_ram, s.adviser_shown_ms as u64);
@@ -3615,6 +3965,9 @@ pub(super) fn draw() {
     if super::picha_snap().0 {
         picha_panel();
     }
+    if super::studio_snap().0 {
+        studio_panel();
+    }
     if s.launcher {
         launcher();
     }
@@ -3623,6 +3976,7 @@ pub(super) fn draw() {
     }
     // the resize or snap outline (section 33): where the window goes on release
     if let Some(g) = ghost() {
+        cut_a(g.0 + 2, g.1 + 2, (g.2 - 4).max(0), (g.3 - 4).max(0), 0, 0, 0, 0, GOLD, 28);
         cut_frame(g.0, g.1, g.2, g.3, 0, 0, 0, 0, GOLD);
         cut_frame(g.0 + 1, g.1 + 1, g.2 - 2, g.3 - 2, 0, 0, 0, 0, GOLD);
     }
@@ -3652,6 +4006,7 @@ fn afrifind_lock_banner() {
     }
     let (x, y, w, h) = afrifind_lock_box();
     shadow(x, y, w, h, CUT, 0, CUT, 0, 4, look::REACH);
+    blur_cut(x, y, w, h, CUT, 0, CUT, 0);
     cut_a(x, y, w, h, CUT, 0, CUT, 0, 0x22_0D_0D, if look::glass() { look::GLASS_ALPHA } else { 255 });
     cut_frame(x, y, w, h, CUT, 0, CUT, 0, RED);
     let (lbl, _) = fit(lang::t(lang::Msg::AfrifindLocked), (w - 20).max(40), 1);
@@ -3716,6 +4071,10 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
                 picha_panel();
                 layers += 1;
             }
+            if super::studio_snap().0 && touches(panel_box(super::studio_box()), r) {
+                studio_panel();
+                layers += 1;
+            }
         }
         if s.launcher && (touches(panel_box(launcher_box()), r) || touches(grow(circle_info_box(), 4), r)) {
             launcher();
@@ -3728,6 +4087,7 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
         }
         // the resize or snap outline (section 33): where the window goes on release
         if let Some(g) = ghost() {
+            cut_a(g.0 + 2, g.1 + 2, (g.2 - 4).max(0), (g.3 - 4).max(0), 0, 0, 0, 0, GOLD, 28);
             cut_frame(g.0, g.1, g.2, g.3, 0, 0, 0, 0, GOLD);
             cut_frame(g.0 + 1, g.1 + 1, g.2 - 2, g.3 - 2, 0, 0, 0, 0, GOLD);
         }
@@ -3759,7 +4119,7 @@ pub(super) static mut LAST_LAYERS: u32 = 0;
 /// rows at the top and the bottom. draw_damage skips the layers under this box, which is right only while the strip
 /// is drawn opaque here (its chip and frame): a see-through strip, or a wider corner, must change this box, and
 /// desk-circletick's `desk verify` after the tick catches it if it does not.
-fn info_opaque() -> Rect {
+pub(super) fn info_opaque() -> Rect {
     let (x, y, w, h) = circle_info_box();
     (x, y + 6, w, h - 12)
 }

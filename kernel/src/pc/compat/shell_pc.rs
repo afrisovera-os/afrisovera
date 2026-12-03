@@ -724,6 +724,10 @@ pub fn intercept(line: &str) -> bool {
         "vpn" => crate::afrivpn::cmd(_rest),
         "privacy" => crate::afrivpn::privacy_cmd(_rest),
         "afrifind" => crate::afrifind::cmd(_rest),
+        "smp" => crate::smp::cmd(_rest),
+        "watchdog" => crate::proc::watchdog_cmd(_rest),
+        "smpstress" => crate::proc::smp_stress_cmd(),
+        "watchdogtest" => crate::proc::watchdog_test_cmd(),
         _ => return false,
     }
     true

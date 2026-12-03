@@ -105,30 +105,73 @@ pub fn decode_base64(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode `data:image/png;base64,...` or `data:image/jpeg;base64,...` into compressed image bytes.
+/// Decode `data:image/{png,jpeg,gif,webp,svg+xml};...` URIs into payload bytes.
 pub fn decode_data_uri(uri: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    if uri.len() < 22 || !uri[..5].eq_ignore_ascii_case(b"data:") {
+    if uri.len() < 16 || !uri[..5].eq_ignore_ascii_case(b"data:") {
         return None;
     }
     let comma = uri.iter().position(|&b| b == b',')?;
     let meta = &uri[5..comma];
     let payload = &uri[comma + 1..];
     let mut is_img = false;
+    let mut is_svg = false;
     let mut is_b64 = false;
     for part in meta.split(|&b| b == b';') {
         if part.eq_ignore_ascii_case(b"image/png")
             || part.eq_ignore_ascii_case(b"image/jpeg")
             || part.eq_ignore_ascii_case(b"image/jpg")
+            || part.eq_ignore_ascii_case(b"image/gif")
+            || part.eq_ignore_ascii_case(b"image/webp")
         {
             is_img = true;
+        } else if part.eq_ignore_ascii_case(b"image/svg+xml") {
+            is_img = true;
+            is_svg = true;
         } else if part.eq_ignore_ascii_case(b"base64") {
             is_b64 = true;
         }
     }
-    if !is_img || !is_b64 {
+    if !is_img {
         return None;
     }
-    decode_base64(payload, max_out)
+    if is_b64 {
+        return decode_base64(payload, max_out);
+    }
+    if !is_svg {
+        return None;
+    }
+    let mut out = Vec::with_capacity(payload.len().min(max_out).min(65_536));
+    let mut i = 0usize;
+    while i < payload.len() {
+        let b = if payload[i] == b'%' && i + 2 < payload.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(payload[i + 1]), hex_nibble(payload[i + 2])) {
+                i += 3;
+                (h << 4) | l
+            } else {
+                let raw = payload[i];
+                i += 1;
+                raw
+            }
+        } else {
+            let raw = payload[i];
+            i += 1;
+            raw
+        };
+        if out.len() >= max_out {
+            return None;
+        }
+        out.push(b);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn decode(data: &[u8]) -> Result<DecodedImage, ImgError> {
@@ -138,8 +181,14 @@ pub fn decode(data: &[u8]) -> Result<DecodedImage, ImgError> {
     if data.len() >= 8 && data[..8] == PNG_SIG {
         return decode_png(data);
     }
+    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        return decode_gif(data);
+    }
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         return decode_jpeg(data);
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return decode_webp(data);
     }
     Err(ImgError::BadFormat)
 }
@@ -492,24 +541,9 @@ impl HuffTable {
     }
 }
 
-fn zlib_inflate(z: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
-    if z.len() < 6 {
-        return Err(ImgError::Truncated);
-    }
-    let cmf = z[0];
-    let flg = z[1];
-    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
-        return Err(ImgError::Unsupported);
-    }
-    if (((cmf as u16) << 8) | flg as u16) % 31 != 0 {
-        return Err(ImgError::BadFormat);
-    }
-    if (flg & 0x20) != 0 {
-        return Err(ImgError::Unsupported); // preset dictionary
-    }
-    let deflate_slice = &z[2..z.len() - 4];
-    let want_adler = u32::from_be_bytes([z[z.len() - 4], z[z.len() - 3], z[z.len() - 2], z[z.len() - 1]]);
-
+/// Decompress a bounded RFC 1951 DEFLATE bitstream with explicit maximum output cap.
+pub fn deflate_inflate(deflate_slice: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
+    let cap = max_out.min(MAX_DECODED_BYTES);
     let mut br = BitReader::new(deflate_slice);
     let mut out = Vec::new();
     let mut steps = 0usize;
@@ -549,7 +583,7 @@ fn zlib_inflate(z: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
             if len != !nlen {
                 return Err(ImgError::BadFormat);
             }
-            if out.len().saturating_add(len as usize) > max_out {
+            if out.len().saturating_add(len as usize) > cap {
                 return Err(ImgError::ZipBomb);
             }
             for _ in 0..len {
@@ -606,7 +640,7 @@ fn zlib_inflate(z: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
                 }
                 let sym = lit_tab.decode(&mut br)?;
                 if sym < 256 {
-                    if out.len() >= max_out {
+                    if out.len() >= cap {
                         return Err(ImgError::ZipBomb);
                     }
                     out.push(sym as u8);
@@ -626,7 +660,7 @@ fn zlib_inflate(z: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
                     if dist == 0 || dist > 32_768 || dist > out.len() {
                         return Err(ImgError::BadFormat);
                     }
-                    if out.len().saturating_add(length) > max_out {
+                    if out.len().saturating_add(length) > cap {
                         return Err(ImgError::ZipBomb);
                     }
                     for _ in 0..length {
@@ -642,9 +676,383 @@ fn zlib_inflate(z: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
             break;
         }
     }
+    Ok(out)
+}
 
+fn zlib_inflate(z: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
+    if z.len() < 6 {
+        return Err(ImgError::Truncated);
+    }
+    let cmf = z[0];
+    let flg = z[1];
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        return Err(ImgError::Unsupported);
+    }
+    if (((cmf as u16) << 8) | flg as u16) % 31 != 0 {
+        return Err(ImgError::BadFormat);
+    }
+    if (flg & 0x20) != 0 {
+        return Err(ImgError::Unsupported); // preset dictionary
+    }
+    let deflate_slice = &z[2..z.len() - 4];
+    let want_adler = u32::from_be_bytes([z[z.len() - 4], z[z.len() - 3], z[z.len() - 2], z[z.len() - 1]]);
+    let out = deflate_inflate(deflate_slice, max_out)?;
     if adler32(&out) != want_adler {
         return Err(ImgError::BadChecksum);
+    }
+    Ok(out)
+}
+
+/// Decompress HTTP `Content-Encoding: deflate` (RFC 1950 zlib preferred, with bounded RFC 1951 fallback).
+pub fn zlib_or_raw_inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
+    if data.len() > MAX_INPUT_BYTES {
+        return Err(ImgError::TooBig);
+    }
+    if data.len() >= 6 && (data[0] & 0x0F) == 8 && (data[0] >> 4) <= 7
+        && (((data[0] as u16) << 8) | data[1] as u16) % 31 == 0
+    {
+        return zlib_inflate(data, max_out);
+    }
+    deflate_inflate(data, max_out)
+}
+
+/// Decompress bounded RFC 1952 `gzip` payload with strict `max_out` bomb cap, CRC32, and ISIZE check.
+pub fn gunzip_bounded(gz: &[u8], max_out: usize) -> Result<Vec<u8>, ImgError> {
+    if gz.len() > MAX_INPUT_BYTES {
+        return Err(ImgError::TooBig);
+    }
+    if gz.len() < 18 {
+        return Err(ImgError::Truncated);
+    }
+    if gz[0] != 0x1F || gz[1] != 0x8B {
+        return Err(ImgError::BadFormat);
+    }
+    if gz[2] != 8 {
+        return Err(ImgError::Unsupported);
+    }
+    let flg = gz[3];
+    if (flg & 0xE0) != 0 {
+        return Err(ImgError::BadFormat);
+    }
+    let mut pos = 10usize;
+    let body_end = gz.len() - 8;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > body_end {
+            return Err(ImgError::Truncated);
+        }
+        let xlen = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
+        pos += 2;
+        if pos + xlen > body_end {
+            return Err(ImgError::Truncated);
+        }
+        pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+        while pos < body_end && gz[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= body_end {
+            return Err(ImgError::Truncated);
+        }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while pos < body_end && gz[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= body_end {
+            return Err(ImgError::Truncated);
+        }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        if pos + 2 > body_end {
+            return Err(ImgError::Truncated);
+        }
+        let want_hcrc = u16::from_le_bytes([gz[pos], gz[pos + 1]]);
+        let got_hcrc = (crc32(&[&gz[..pos]]) & 0xFFFF) as u16;
+        if want_hcrc != got_hcrc {
+            return Err(ImgError::BadChecksum);
+        }
+        pos += 2;
+    }
+    let out = deflate_inflate(&gz[pos..body_end], max_out)?;
+    let want_crc = u32::from_le_bytes([gz[body_end], gz[body_end + 1], gz[body_end + 2], gz[body_end + 3]]);
+    let want_isize = u32::from_le_bytes([gz[body_end + 4], gz[body_end + 5], gz[body_end + 6], gz[body_end + 7]]);
+    if crc32(&[&out]) != want_crc || (out.len() as u32) != want_isize {
+        return Err(ImgError::BadChecksum);
+    }
+    Ok(out)
+}
+
+// =========================================================================
+// GIF87a / GIF89a LZW Image Decoder (Bounded First Frame)
+// =========================================================================
+
+pub fn decode_gif(data: &[u8]) -> Result<DecodedImage, ImgError> {
+    if data.len() > MAX_INPUT_BYTES {
+        return Err(ImgError::TooBig);
+    }
+    if data.len() < 13 || (&data[..6] != b"GIF87a" && &data[..6] != b"GIF89a") {
+        return Err(ImgError::BadFormat);
+    }
+    let sw = u16::from_le_bytes([data[6], data[7]]);
+    let sh = u16::from_le_bytes([data[8], data[9]]);
+    if sw == 0 || sh == 0 || (sw as u32) > MAX_DIM || (sh as u32) > MAX_DIM {
+        return Err(ImgError::TooBig);
+    }
+    let npix = (sw as usize).checked_mul(sh as usize).ok_or(ImgError::TooBig)?;
+    if npix * 4 > MAX_DECODED_BYTES {
+        return Err(ImgError::TooBig);
+    }
+    let g_flags = data[10];
+    let bg_idx = data[11] as usize;
+    let mut pos = 13usize;
+
+    let mut gct = [[255u8; 3]; 256];
+    let mut gct_len = 0usize;
+    if (g_flags & 0x80) != 0 {
+        gct_len = 1usize << ((g_flags & 0x07) as usize + 1);
+        if pos + gct_len * 3 > data.len() {
+            return Err(ImgError::Truncated);
+        }
+        for i in 0..gct_len {
+            gct[i] = [data[pos + i * 3], data[pos + i * 3 + 1], data[pos + i * 3 + 2]];
+        }
+        pos += gct_len * 3;
+    }
+
+    let bg_rgb = if bg_idx < gct_len { gct[bg_idx] } else { [255, 255, 255] };
+    let bg_px = ((bg_rgb[0] as u32) << 16) | ((bg_rgb[1] as u32) << 8) | (bg_rgb[2] as u32);
+    let mut rgbx = vec![bg_px; npix];
+    let mut trans_idx: Option<u8> = None;
+
+    while pos < data.len() {
+        let block = data[pos];
+        pos += 1;
+        match block {
+            0x3B => return Err(ImgError::Truncated), // trailer before any image
+            0x21 => {
+                if pos >= data.len() {
+                    return Err(ImgError::Truncated);
+                }
+                let label = data[pos];
+                pos += 1;
+                if label == 0xF9 && pos < data.len() && data[pos] == 4 && pos + 6 <= data.len() {
+                    let g_p = data[pos + 1];
+                    trans_idx = if (g_p & 1) != 0 { Some(data[pos + 4]) } else { None };
+                    pos += 5;
+                    while pos < data.len() {
+                        let sub = data[pos] as usize;
+                        pos += 1;
+                        if sub == 0 {
+                            break;
+                        }
+                        if pos + sub > data.len() {
+                            return Err(ImgError::Truncated);
+                        }
+                        pos += sub;
+                    }
+                } else {
+                    while pos < data.len() {
+                        let sub = data[pos] as usize;
+                        pos += 1;
+                        if sub == 0 {
+                            break;
+                        }
+                        if pos + sub > data.len() {
+                            return Err(ImgError::Truncated);
+                        }
+                        pos += sub;
+                    }
+                }
+            }
+            0x2C => {
+                if pos + 9 > data.len() {
+                    return Err(ImgError::Truncated);
+                }
+                let ix = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+                let iy = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                let iw = u16::from_le_bytes([data[pos + 4], data[pos + 5]]) as usize;
+                let ih = u16::from_le_bytes([data[pos + 6], data[pos + 7]]) as usize;
+                let i_flags = data[pos + 8];
+                pos += 9;
+                if iw == 0 || ih == 0 || iw > MAX_DIM as usize || ih > MAX_DIM as usize {
+                    return Err(ImgError::TooBig);
+                }
+                let mut lct = gct;
+                let mut pal_len = gct_len;
+                if (i_flags & 0x80) != 0 {
+                    pal_len = 1usize << ((i_flags & 0x07) as usize + 1);
+                    if pos + pal_len * 3 > data.len() {
+                        return Err(ImgError::Truncated);
+                    }
+                    for i in 0..pal_len {
+                        lct[i] = [data[pos + i * 3], data[pos + i * 3 + 1], data[pos + i * 3 + 2]];
+                    }
+                    pos += pal_len * 3;
+                }
+                if pos >= data.len() {
+                    return Err(ImgError::Truncated);
+                }
+                let min_cs = data[pos] as u8;
+                pos += 1;
+                if !(2..=8).contains(&min_cs) {
+                    return Err(ImgError::BadFormat);
+                }
+                let mut lzw_stream = Vec::new();
+                while pos < data.len() {
+                    let sub = data[pos] as usize;
+                    pos += 1;
+                    if sub == 0 {
+                        break;
+                    }
+                    if pos + sub > data.len() {
+                        return Err(ImgError::Truncated);
+                    }
+                    if lzw_stream.len().saturating_add(sub) > MAX_INPUT_BYTES {
+                        return Err(ImgError::TooBig);
+                    }
+                    lzw_stream.extend_from_slice(&data[pos..pos + sub]);
+                    pos += sub;
+                }
+                let total_img = iw.checked_mul(ih).ok_or(ImgError::TooBig)?;
+                let idxs = gif_lzw_decode(&lzw_stream, min_cs, total_img)?;
+                let interlaced = (i_flags & 0x40) != 0;
+                const PASS_START: [usize; 4] = [0, 4, 2, 1];
+                const PASS_STEP: [usize; 4] = [8, 8, 4, 2];
+                let mut src_row = 0usize;
+                let mut emit_row = |y_rel: usize, row_idxs: &[u8]| {
+                    let gy = iy + y_rel;
+                    if gy >= sh as usize {
+                        return;
+                    }
+                    for x_rel in 0..iw {
+                        let gx = ix + x_rel;
+                        if gx >= sw as usize {
+                            break;
+                        }
+                        let ci = row_idxs[x_rel];
+                        if trans_idx == Some(ci) || (ci as usize) >= pal_len {
+                            continue;
+                        }
+                        let c = lct[ci as usize];
+                        rgbx[gy * sw as usize + gx] = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+                    }
+                };
+                if !interlaced {
+                    for ry in 0..ih {
+                        let off = ry * iw;
+                        emit_row(ry, &idxs[off..off + iw]);
+                    }
+                } else {
+                    for pass in 0..4 {
+                        let mut ry = PASS_START[pass];
+                        while ry < ih && src_row < ih {
+                            let off = src_row * iw;
+                            emit_row(ry, &idxs[off..off + iw]);
+                            src_row += 1;
+                            ry += PASS_STEP[pass];
+                        }
+                    }
+                }
+                return Ok(DecodedImage { width: sw, height: sh, rgbx });
+            }
+            _ => return Err(ImgError::BadFormat),
+        }
+    }
+    Err(ImgError::Truncated)
+}
+
+fn gif_lzw_decode(stream: &[u8], min_cs: u8, max_pixels: usize) -> Result<Vec<u8>, ImgError> {
+    let clear = 1u16 << min_cs;
+    let eoi = clear + 1;
+    let mut prefix = vec![0xFFFFu16; 4096];
+    let mut suffix = vec![0u8; 4096];
+    let mut len = vec![1u16; 4096];
+    for i in 0..clear as usize {
+        prefix[i] = 0xFFFF;
+        suffix[i] = i as u8;
+        len[i] = 1;
+    }
+
+    let mut code_size = min_cs + 1;
+    let mut next_code = eoi + 1;
+    let mut br = BitReader::new(stream);
+    let mut out = Vec::with_capacity(max_pixels.min(65_536));
+    let mut prev_code: Option<u16> = None;
+    let mut first_char = 0u8;
+    let mut stack = vec![0u8; 4096];
+
+    let mut steps = 0usize;
+    while out.len() < max_pixels {
+        steps += 1;
+        if steps > MAX_INFLATE_STEPS {
+            return Err(ImgError::ZipBomb);
+        }
+        let Ok(code) = br.read_bits(code_size) else {
+            break;
+        };
+        let code = code as u16;
+        if code == clear {
+            code_size = min_cs + 1;
+            next_code = eoi + 1;
+            prev_code = None;
+            continue;
+        }
+        if code == eoi {
+            break;
+        }
+        let mut emit_len = 0usize;
+        if code < next_code {
+            let mut cur = code;
+            let need = len[cur as usize] as usize;
+            if need > 4096 {
+                return Err(ImgError::BadFormat);
+            }
+            while cur != 0xFFFF && emit_len < 4096 {
+                stack[emit_len] = suffix[cur as usize];
+                emit_len += 1;
+                cur = prefix[cur as usize];
+            }
+            first_char = stack[emit_len - 1];
+        } else if code == next_code {
+            let Some(pc) = prev_code else {
+                return Err(ImgError::BadFormat);
+            };
+            stack[0] = first_char;
+            emit_len = 1;
+            let mut cur = pc;
+            while cur != 0xFFFF && emit_len < 4096 {
+                stack[emit_len] = suffix[cur as usize];
+                emit_len += 1;
+                cur = prefix[cur as usize];
+            }
+            first_char = stack[emit_len - 1];
+        } else {
+            return Err(ImgError::BadFormat);
+        }
+
+        for k in (0..emit_len).rev() {
+            if out.len() < max_pixels {
+                out.push(stack[k]);
+            }
+        }
+        if let Some(pc) = prev_code {
+            if (next_code as usize) < 4096 {
+                prefix[next_code as usize] = pc;
+                suffix[next_code as usize] = first_char;
+                len[next_code as usize] = len[pc as usize].saturating_add(1);
+                next_code += 1;
+                if next_code == (1u16 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+        }
+        prev_code = Some(code);
+    }
+    if out.len() < max_pixels {
+        out.resize(max_pixels, 0);
     }
     Ok(out)
 }
@@ -1071,4 +1479,552 @@ fn idct_8x8(coef: &[i32; 64]) -> [i32; 64] {
         }
     }
     out
+}
+
+// =========================================================================
+// WebP Lossless (RIFF / VP8L, RFC 9649) Bounded Decoder
+// =========================================================================
+
+struct Vp8lHuff {
+    single: Option<u16>,
+    counts: [u16; 16],
+    syms: Vec<u16>,
+}
+
+impl Vp8lHuff {
+    fn build(lengths: &[u8]) -> Result<Self, ImgError> {
+        let mut nz = 0usize;
+        let mut last_sym = 0u16;
+        let mut counts = [0u16; 16];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 15 {
+                return Err(ImgError::BadFormat);
+            }
+            if l > 0 {
+                counts[l as usize] += 1;
+                nz += 1;
+                last_sym = sym as u16;
+            }
+        }
+        if nz == 0 {
+            return Ok(Self { single: Some(0), counts: [0; 16], syms: Vec::new() });
+        }
+        if nz == 1 {
+            return Ok(Self { single: Some(last_sym), counts: [0; 16], syms: Vec::new() });
+        }
+        let mut left = 1i32;
+        for bits in 1..=15 {
+            left <<= 1;
+            left -= counts[bits] as i32;
+            if left < 0 {
+                return Err(ImgError::BadFormat);
+            }
+        }
+        let mut offs = [0u16; 16];
+        let mut acc = 0u16;
+        for bits in 1..=15 {
+            offs[bits] = acc;
+            acc = acc.checked_add(counts[bits]).ok_or(ImgError::BadFormat)?;
+        }
+        let mut syms = vec![0u16; acc as usize];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let idx = offs[l as usize] as usize;
+                syms[idx] = sym as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        Ok(Self { single: None, counts, syms })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, ImgError> {
+        if let Some(s) = self.single {
+            return Ok(s);
+        }
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=15 {
+            code |= br.read_bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.syms[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err(ImgError::BadFormat)
+    }
+}
+
+enum Vp8lTx {
+    Predictor { size_bits: u8, tw: usize, data: Vec<u32> },
+    Color { size_bits: u8, tw: usize, data: Vec<u32> },
+    SubtractGreen,
+    ColorIndexing { psize: usize, width_bits: u8, orig_w: usize, palette: Vec<u32> },
+}
+
+fn read_vp8l_prefix_code(br: &mut BitReader<'_>, alphabet: usize) -> Result<Vp8lHuff, ImgError> {
+    if alphabet == 0 || alphabet > 4096 {
+        return Err(ImgError::TooBig);
+    }
+    let simple = br.read_bits(1)?;
+    if simple == 1 {
+        let num_syms = (br.read_bits(1)? + 1) as usize;
+        let is_first_8 = br.read_bits(1)?;
+        let s0 = br.read_bits(if is_first_8 == 1 { 8 } else { 1 })? as usize;
+        if s0 >= alphabet {
+            return Err(ImgError::BadFormat);
+        }
+        if num_syms == 1 {
+            return Ok(Vp8lHuff { single: Some(s0 as u16), counts: [0; 16], syms: Vec::new() });
+        }
+        let s1 = br.read_bits(8)? as usize;
+        if s1 >= alphabet {
+            return Err(ImgError::BadFormat);
+        }
+        if s0 == s1 {
+            return Ok(Vp8lHuff { single: Some(s0 as u16), counts: [0; 16], syms: Vec::new() });
+        }
+        let mut lens = vec![0u8; alphabet];
+        lens[s0] = 1;
+        lens[s1] = 1;
+        return Vp8lHuff::build(&lens);
+    }
+
+    const K_ORDER: [usize; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let n_clc = 4 + br.read_bits(4)? as usize;
+    if n_clc > 19 {
+        return Err(ImgError::BadFormat);
+    }
+    let mut cl_lens = [0u8; 19];
+    for &idx in &K_ORDER[..n_clc] {
+        cl_lens[idx] = br.read_bits(3)? as u8;
+    }
+    let cl_huff = Vp8lHuff::build(&cl_lens)?;
+
+    let max_sym = if br.read_bits(1)? == 1 {
+        let nbits = (2 + 2 * br.read_bits(3)?) as u8;
+        if nbits > 16 {
+            return Err(ImgError::BadFormat);
+        }
+        let ms = (2 + br.read_bits(nbits)?) as usize;
+        if ms > alphabet {
+            return Err(ImgError::BadFormat);
+        }
+        ms
+    } else {
+        alphabet
+    };
+
+    let mut lens = vec![0u8; alphabet];
+    let mut i = 0usize;
+    let mut prev = 8u8;
+    while i < max_sym {
+        let s = cl_huff.decode(br)?;
+        if s < 16 {
+            lens[i] = s as u8;
+            if s != 0 {
+                prev = s as u8;
+            }
+            i += 1;
+        } else {
+            let (val, rep) = match s {
+                16 => (prev, 3 + br.read_bits(2)? as usize),
+                17 => (0u8, 3 + br.read_bits(3)? as usize),
+                18 => (0u8, 11 + br.read_bits(7)? as usize),
+                _ => return Err(ImgError::BadFormat),
+            };
+            if i + rep > max_sym {
+                return Err(ImgError::BadFormat);
+            }
+            for _ in 0..rep {
+                lens[i] = val;
+                i += 1;
+            }
+        }
+    }
+    Vp8lHuff::build(&lens)
+}
+
+fn read_vp8l_prefix_val(br: &mut BitReader<'_>, sym: u16) -> Result<usize, ImgError> {
+    if sym < 4 {
+        return Ok(sym as usize + 1);
+    }
+    let extra = ((sym - 2) >> 1) as u8;
+    if extra > 24 {
+        return Err(ImgError::TooBig);
+    }
+    let offset = (2 + (sym as usize & 1)) << extra;
+    let low = br.read_bits(extra)? as usize;
+    Ok(offset + low + 1)
+}
+
+const VP8L_DIST_MAP: [(i8, i8); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1),
+    (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3),
+    (3, 2), (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3),
+    (2, 4), (-2, 4), (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2), (4, 4), (-4, 4),
+    (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0), (1, 6), (-1, 6), (6, 1), (-6, 1),
+    (2, 6), (-2, 6), (6, 2), (-6, 2), (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6),
+    (6, 3), (-6, 3), (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2), (3, 7), (-3, 7),
+    (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5), (8, 0), (4, 7), (-4, 7), (7, 4),
+    (-7, 4), (8, 1), (8, 2), (6, 6), (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5),
+    (8, 4), (6, 7), (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+];
+
+fn decode_vp8l_image(br: &mut BitReader<'_>, w: usize, h: usize, allow_meta: bool) -> Result<Vec<u32>, ImgError> {
+    let total = w.checked_mul(h).ok_or(ImgError::TooBig)?;
+    if total == 0 || total.saturating_mul(4) > MAX_DECODED_BYTES {
+        return Err(ImgError::TooBig);
+    }
+
+    let cc_bits = if br.read_bits(1)? == 1 {
+        let bits = br.read_bits(4)? as u8;
+        if !(1..=11).contains(&bits) {
+            return Err(ImgError::BadFormat);
+        }
+        bits
+    } else {
+        0
+    };
+    let cc_size = if cc_bits > 0 { 1usize << cc_bits } else { 0 };
+    let mut cache = if cc_size > 0 { vec![0u32; cc_size] } else { Vec::new() };
+
+    let mut meta_bits = 0u8;
+    let mut meta_w = 0usize;
+    let mut entropy: Vec<u32> = Vec::new();
+    let mut n_groups = 1usize;
+    if allow_meta && br.read_bits(1)? == 1 {
+        meta_bits = br.read_bits(3)? as u8 + 2;
+        let mw = w.div_ceil(1 << meta_bits);
+        let mh = h.div_ceil(1 << meta_bits);
+        meta_w = mw;
+        entropy = decode_vp8l_image(br, mw, mh, false)?;
+        let max_g = entropy.iter().map(|&p| ((p >> 8) & 0xFFFF) as usize).max().unwrap_or(0);
+        n_groups = max_g + 1;
+        if n_groups > 256 {
+            return Err(ImgError::TooBig);
+        }
+    }
+
+    let mut groups: Vec<[Vp8lHuff; 5]> = Vec::with_capacity(n_groups);
+    for _ in 0..n_groups {
+        let g = read_vp8l_prefix_code(br, 256 + 24 + cc_size)?;
+        let r = read_vp8l_prefix_code(br, 256)?;
+        let b = read_vp8l_prefix_code(br, 256)?;
+        let a = read_vp8l_prefix_code(br, 256)?;
+        let d = read_vp8l_prefix_code(br, 40)?;
+        groups.push([g, r, b, a, d]);
+    }
+
+    let mut pixels = Vec::with_capacity(total);
+    let mut steps = 0usize;
+    while pixels.len() < total {
+        steps += 1;
+        if steps > MAX_INFLATE_STEPS {
+            return Err(ImgError::ZipBomb);
+        }
+        let g_idx = if entropy.is_empty() {
+            0
+        } else {
+            let idx = pixels.len();
+            let x = idx % w;
+            let y = idx / w;
+            let pos = (y >> meta_bits) * meta_w + (x >> meta_bits);
+            ((entropy[pos] >> 8) & 0xFFFF) as usize
+        };
+        let grp = &groups[g_idx];
+        let sym = grp[0].decode(br)?;
+        if sym < 256 {
+            let green = sym as u32;
+            let red = grp[1].decode(br)? as u32;
+            let blue = grp[2].decode(br)? as u32;
+            let alpha = grp[3].decode(br)? as u32;
+            let argb = (alpha << 24) | (red << 16) | (green << 8) | blue;
+            if cc_bits > 0 {
+                let hidx = (argb.wrapping_mul(0x1e35_a7bd) >> (32 - cc_bits)) as usize;
+                cache[hidx] = argb;
+            }
+            pixels.push(argb);
+        } else if sym < 280 {
+            let len = read_vp8l_prefix_val(br, sym - 256)?;
+            let dsym = grp[4].decode(br)?;
+            let dcode = read_vp8l_prefix_val(br, dsym)?;
+            let dist = if dcode <= 120 {
+                let (xi, yi) = VP8L_DIST_MAP[dcode - 1];
+                let d = (xi as isize) + (yi as isize) * (w as isize);
+                if d < 1 { 1usize } else { d as usize }
+            } else {
+                dcode - 120
+            };
+            if dist > pixels.len() || pixels.len() + len > total {
+                return Err(ImgError::BadFormat);
+            }
+            for _ in 0..len {
+                steps += 1;
+                if steps > MAX_INFLATE_STEPS {
+                    return Err(ImgError::ZipBomb);
+                }
+                let p = pixels[pixels.len() - dist];
+                if cc_bits > 0 {
+                    let hidx = (p.wrapping_mul(0x1e35_a7bd) >> (32 - cc_bits)) as usize;
+                    cache[hidx] = p;
+                }
+                pixels.push(p);
+            }
+        } else {
+            let cidx = (sym - 280) as usize;
+            if cidx >= cache.len() {
+                return Err(ImgError::BadFormat);
+            }
+            let p = cache[cidx];
+            if cc_bits > 0 {
+                let hidx = (p.wrapping_mul(0x1e35_a7bd) >> (32 - cc_bits)) as usize;
+                cache[hidx] = p;
+            }
+            pixels.push(p);
+        }
+    }
+    Ok(pixels)
+}
+
+#[inline]
+fn avg2_argb(a: u32, b: u32) -> u32 {
+    let aa = (((a >> 24) & 0xFF) + ((b >> 24) & 0xFF)) >> 1;
+    let rr = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)) >> 1;
+    let gg = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)) >> 1;
+    let bb = ((a & 0xFF) + (b & 0xFF)) >> 1;
+    (aa << 24) | (rr << 16) | (gg << 8) | bb
+}
+
+#[inline]
+fn add_argb_mod(a: u32, b: u32) -> u32 {
+    let aa = (((a >> 24) + (b >> 24)) & 0xFF) << 24;
+    let rr = (((a >> 16) + (b >> 16)) & 0xFF) << 16;
+    let gg = (((a >> 8) + (b >> 8)) & 0xFF) << 8;
+    let bb = (a + b) & 0xFF;
+    aa | rr | gg | bb
+}
+
+fn color_tx_delta(t: u8, c: u8) -> i32 {
+    ((t as i8 as i32) * (c as i8 as i32)) >> 5
+}
+
+fn predict_pixel(mode: u8, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
+    match mode {
+        0 => 0xFF00_0000,
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => avg2_argb(avg2_argb(l, tr), t),
+        6 => avg2_argb(l, tl),
+        7 => avg2_argb(l, t),
+        8 => avg2_argb(tl, t),
+        9 => avg2_argb(t, tr),
+        10 => avg2_argb(avg2_argb(l, tl), avg2_argb(t, tr)),
+        11 => {
+            let mut pl = 0i32;
+            let mut pt = 0i32;
+            for sh in [24u32, 16, 8, 0] {
+                let lc = ((l >> sh) & 0xFF) as i32;
+                let tc = ((t >> sh) & 0xFF) as i32;
+                let tlc = ((tl >> sh) & 0xFF) as i32;
+                let est = lc + tc - tlc;
+                pl += (est - lc).abs();
+                pt += (est - tc).abs();
+            }
+            if pl < pt { l } else { t }
+        }
+        12 => {
+            let mut out = 0u32;
+            for sh in [24u32, 16, 8, 0] {
+                let v = (((l >> sh) & 0xFF) as i32 + ((t >> sh) & 0xFF) as i32 - ((tl >> sh) & 0xFF) as i32).clamp(0, 255) as u32;
+                out |= v << sh;
+            }
+            out
+        }
+        13 => {
+            let mut out = 0u32;
+            for sh in [24u32, 16, 8, 0] {
+                let a = ((((l >> sh) & 0xFF) + ((t >> sh) & 0xFF)) >> 1) as i32;
+                let b = ((tl >> sh) & 0xFF) as i32;
+                let v = (a + (a - b) / 2).clamp(0, 255) as u32;
+                out |= v << sh;
+            }
+            out
+        }
+        _ => 0xFF00_0000,
+    }
+}
+
+fn decode_vp8l(bs: &[u8]) -> Result<DecodedImage, ImgError> {
+    if bs.len() < 5 || bs[0] != 0x2F {
+        return Err(ImgError::BadFormat);
+    }
+    let hdr = u32::from_le_bytes([bs[1], bs[2], bs[3], bs[4]]);
+    let width = ((hdr & 0x3FFF) + 1) as usize;
+    let height = (((hdr >> 14) & 0x3FFF) + 1) as usize;
+    let version = (hdr >> 29) & 7;
+    if version != 0 || width > MAX_DIM as usize || height > MAX_DIM as usize {
+        return Err(ImgError::Unsupported);
+    }
+    if width.checked_mul(height).and_then(|p| p.checked_mul(4)).is_none_or(|b| b > MAX_DECODED_BYTES) {
+        return Err(ImgError::TooBig);
+    }
+
+    let mut br = BitReader::new(&bs[5..]);
+    let mut transforms: Vec<Vp8lTx> = Vec::new();
+    let mut cur_w = width;
+    while br.read_bits(1)? == 1 {
+        if transforms.len() >= 4 {
+            return Err(ImgError::BadFormat);
+        }
+        match br.read_bits(2)? {
+            0 => {
+                let size_bits = br.read_bits(3)? as u8 + 2;
+                let tw = cur_w.div_ceil(1 << size_bits);
+                let th = height.div_ceil(1 << size_bits);
+                let data = decode_vp8l_image(&mut br, tw, th, false)?;
+                transforms.push(Vp8lTx::Predictor { size_bits, tw, data });
+            }
+            1 => {
+                let size_bits = br.read_bits(3)? as u8 + 2;
+                let tw = cur_w.div_ceil(1 << size_bits);
+                let th = height.div_ceil(1 << size_bits);
+                let data = decode_vp8l_image(&mut br, tw, th, false)?;
+                transforms.push(Vp8lTx::Color { size_bits, tw, data });
+            }
+            2 => transforms.push(Vp8lTx::SubtractGreen),
+            3 => {
+                let psize = br.read_bits(8)? as usize + 1;
+                let mut pal = decode_vp8l_image(&mut br, psize, 1, false)?;
+                for i in 1..pal.len() {
+                    pal[i] = add_argb_mod(pal[i], pal[i - 1]);
+                }
+                let width_bits = if psize <= 2 { 3 } else if psize <= 4 { 2 } else if psize <= 16 { 1 } else { 0 };
+                let orig_w = cur_w;
+                cur_w = cur_w.div_ceil(1 << width_bits);
+                transforms.push(Vp8lTx::ColorIndexing { psize, width_bits, orig_w, palette: pal });
+            }
+            _ => return Err(ImgError::BadFormat),
+        }
+    }
+
+    let mut pixels = decode_vp8l_image(&mut br, cur_w, height, true)?;
+    let mut w_now = cur_w;
+
+    for tf in transforms.iter().rev() {
+        match tf {
+            Vp8lTx::SubtractGreen => {
+                for px in &mut pixels {
+                    let g = (*px >> 8) & 0xFF;
+                    let r = ((*px >> 16) + g) & 0xFF;
+                    let b = (*px + g) & 0xFF;
+                    *px = (*px & 0xFF00_0000) | (r << 16) | (g << 8) | b;
+                }
+            }
+            Vp8lTx::Color { size_bits, tw, data } => {
+                for y in 0..height {
+                    for x in 0..w_now {
+                        let cte = data[(y >> size_bits) * tw + (x >> size_bits)];
+                        let r2b = ((cte >> 16) & 0xFF) as u8;
+                        let g2b = ((cte >> 8) & 0xFF) as u8;
+                        let g2r = (cte & 0xFF) as u8;
+                        let idx = y * w_now + x;
+                        let px = pixels[idx];
+                        let g = ((px >> 8) & 0xFF) as u8;
+                        let r = (((px >> 16) & 0xFF) as i32 + color_tx_delta(g2r, g)) & 0xFF;
+                        let b = ((px & 0xFF) as i32 + color_tx_delta(g2b, g) + color_tx_delta(r2b, r as u8)) & 0xFF;
+                        pixels[idx] = (px & 0xFF00_0000) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    }
+                }
+            }
+            Vp8lTx::Predictor { size_bits, tw, data } => {
+                for y in 0..height {
+                    for x in 0..w_now {
+                        let idx = y * w_now + x;
+                        let pred = if x == 0 && y == 0 {
+                            0xFF00_0000
+                        } else if y == 0 {
+                            pixels[idx - 1]
+                        } else if x == 0 {
+                            pixels[idx - w_now]
+                        } else {
+                            let mode = ((data[(y >> size_bits) * tw + (x >> size_bits)] >> 8) & 0xFF) as u8;
+                            let l = pixels[idx - 1];
+                            let t = pixels[idx - w_now];
+                            let tl = pixels[idx - w_now - 1];
+                            let tr = if x + 1 < w_now { pixels[idx - w_now + 1] } else { pixels[y * w_now] };
+                            predict_pixel(mode, l, t, tr, tl)
+                        };
+                        pixels[idx] = add_argb_mod(pixels[idx], pred);
+                    }
+                }
+            }
+            Vp8lTx::ColorIndexing { psize, width_bits, orig_w, palette } => {
+                let mut unp = Vec::with_capacity(orig_w * height);
+                let per_px = 1usize << width_bits;
+                let bits_per = 8u8 >> width_bits;
+                let mask = (1u32 << bits_per) - 1;
+                for y in 0..height {
+                    for x in 0..*orig_w {
+                        let src_px = pixels[y * w_now + (x >> width_bits)];
+                        let g = (src_px >> 8) & 0xFF;
+                        let cidx = ((g >> ((x & (per_px - 1)) * bits_per as usize)) & mask) as usize;
+                        unp.push(if cidx < *psize { palette[cidx] } else { 0 });
+                    }
+                }
+                pixels = unp;
+                w_now = *orig_w;
+            }
+        }
+    }
+
+    if pixels.len() != width * height {
+        return Err(ImgError::BadFormat);
+    }
+    let mut rgbx = Vec::with_capacity(pixels.len());
+    for px in pixels {
+        let a = ((px >> 24) & 0xFF) as u8;
+        let r = blend_white(((px >> 16) & 0xFF) as u8, a);
+        let g = blend_white(((px >> 8) & 0xFF) as u8, a);
+        let b = blend_white((px & 0xFF) as u8, a);
+        rgbx.push(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
+    }
+    Ok(DecodedImage { width: width as u16, height: height as u16, rgbx })
+}
+
+pub fn decode_webp(data: &[u8]) -> Result<DecodedImage, ImgError> {
+    if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return Err(ImgError::BadFormat);
+    }
+    let mut pos = 12usize;
+    let mut chunks = 0usize;
+    let mut saw_lossy = false;
+    while pos + 8 <= data.len() && chunks < 64 {
+        chunks += 1;
+        let fourcc = &data[pos..pos + 4];
+        let sz = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        let end = pos.checked_add(8).and_then(|v| v.checked_add(sz)).ok_or(ImgError::Truncated)?;
+        if end > data.len() {
+            return Err(ImgError::Truncated);
+        }
+        if fourcc == b"VP8L" {
+            return decode_vp8l(&data[pos + 8..end]);
+        }
+        if fourcc == b"VP8 " {
+            saw_lossy = true;
+        }
+        pos = end.checked_add(sz & 1).ok_or(ImgError::Truncated)?;
+    }
+    if saw_lossy {
+        Err(ImgError::Unsupported)
+    } else {
+        Err(ImgError::BadFormat)
+    }
 }

@@ -94,6 +94,34 @@ pub const SYS_NET_LOCAL_IP: u64 = 96; // (net h, out_ptr) -> 0: [ip4, mask4, gw4
 pub const SYS_VFS_STATFS: u64 = 97; // (scope h, out_ptr) -> 0: [area_blocks: u64le, free_blocks: u64le]
 pub const SYS_CELL_DRAW: u64 = 98; // (cell h, ptr, len) -> 0 or (len==0) logical content w|(h<<16)
 pub const SYS_CELL_IMAGE: u64 = 99; // (cell h, id|(row<<16), w|(h<<16), ptr, len) -> 0 (len==0 frees id)
+pub const SYS_APP_HEARTBEAT: u64 = 100; // () -> 0: application liveness heartbeat (W18-A3)
+pub const SYS_YIELD: u64 = 101; // () -> 0: cooperative yield to next runnable process (W18-A3)
+
+static LAST_WD_RESTART: AtomicBool = AtomicBool::new(false);
+static LAST_WD_LOOP_TRIP: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn wd_now_ms() -> u64 {
+    crate::timer::monotonic_ns() / 1_000_000
+}
+
+#[inline(always)]
+fn wd_beat(pid: usize) {
+    if crate::watchdog::is_monitored(pid) {
+        crate::watchdog::beat(pid, wd_now_ms());
+    }
+}
+
+#[inline(always)]
+fn wd_block(pid: usize, blocked: bool) {
+    if crate::watchdog::is_monitored(pid) {
+        crate::watchdog::set_blocked(pid, blocked, if blocked { 0 } else { wd_now_ms() });
+    }
+}
+
+fn wd_set_name(slot: usize, name: &[u8], is_gui: bool, auto_restart: bool) {
+    crate::watchdog::register(slot, name, is_gui, auto_restart, wd_now_ms());
+}
 
 /// v1's errors (AFR-0001 7.2), returned by the v0.5 calls only; the v0 calls keep EPERM.
 pub(crate) const E_PERM: i64 = -1;
@@ -804,6 +832,20 @@ fn spawn_full(
     p.frame.rsp = STACK_TOP;
     p.frame.ss = USER_DS;
     p.state = State::Runnable;
+    let mut wd_name: &[u8] = if start.is_some() { b"dira" } else { b"ring3-task" };
+    let mut wd_gui = false;
+    for g in grants {
+        if let Grant::Cell { title } = g {
+            wd_name = title;
+            wd_gui = true;
+            break;
+        }
+    }
+    if wd_gui || start.is_some() {
+        crate::watchdog::register(slot, wd_name, true, false, wd_now_ms());
+    } else {
+        crate::watchdog::unregister(slot);
+    }
     Some(slot)
 }
 
@@ -998,6 +1040,8 @@ fn spawn_pair_bundle(
 /// Run every spawned process until all have exited (or none can run). Returns the number
 /// that ended by exit; a fault or a deadlock is reported in the log.
 pub fn run_all() -> u64 {
+    LAST_WD_RESTART.store(false, Ordering::Release);
+    LAST_WD_LOOP_TRIP.store(false, Ordering::Release);
     // SAFETY: single core, before entering ring 3.
     unsafe {
         SCHED_WINDOW_TICKS = 0;
@@ -1018,6 +1062,7 @@ pub fn run_all() -> u64 {
     mmu::switch_to(procs()[first].root);
     use_kstack(first);
     tls_load(first);
+    wd_beat(first);
     let start = procs()[first].frame;
     let rc = user::enter_frame(&start);
     tls_clear();
@@ -1037,6 +1082,7 @@ pub fn run_all() -> u64 {
         }
     }
     for (slot, p) in procs().iter_mut().enumerate() {
+        crate::watchdog::unregister(slot);
         vault_purge_pid(slot as u16);
         if p.state != State::Free {
             // a reaped foreign slot (Daraja, proc::reap) has root 0: free_space returns at once and its vmo_pages is
@@ -1641,9 +1687,11 @@ fn cell_event(pid: usize, h: u64, timeout_ms: i64, f: &mut TrapFrame) {
     let t = if timeout_ms < 0 { -1 } else { timeout_ms.min(i32::MAX as i64) as i32 };
     // SAFETY: single core, interrupts masked before sti().
     unsafe { CELL_WAKE_OOM = false };
+    wd_block(pid, true);
     crate::cpu::sti();
     let r = on_desk(|| crate::desk::app_cell_event_pc(t, cell_vault_park, cell_vault_wake));
     crate::cpu::cli();
+    wd_block(pid, false);
     // SAFETY: single core, interrupts masked.
     if unsafe { CELL_WAKE_OOM } {
         // SAFETY: single core, interrupts masked.
@@ -1811,8 +1859,10 @@ fn srv_block_or_yield(pid: usize, f: &mut TrapFrame, timeout_ms: i64) -> WaitSte
         procs()[pid].wait_deadline_ns = 0;
         return WaitStep::Error(E_WOULDBLOCK);
     }
+    wd_block(pid, true);
     crate::cpu::sti_hlt();
     crate::cpu::cli();
+    wd_block(pid, false);
     on_net(|| crate::virtio::srv_pump());
     if srv_poll_ctrlc() {
         procs()[pid].wait_deadline_ns = 0;
@@ -1870,7 +1920,9 @@ fn net_stop() -> bool {
             while let Some(b) = crate::uart::getc() {
                 crate::desk::cell_serial_byte(b);
             }
-            crate::desk::app_tick();
+            if !crate::desk::cell_forced() {
+                crate::desk::app_tick();
+            }
         });
         if crate::desk::cell_close_pending() {
             WAIT_CANCELED = true;
@@ -1898,11 +1950,13 @@ fn net_wait<T>(pid: usize, timeout_ms: i64, f: impl FnOnce() -> T) -> (T, bool) 
         };
     }
     on_net(|| {
+        wd_block(pid, true);
         crate::virtio::set_net_abort(Some(net_stop));
         crate::cpu::sti();
         let r = f();
         crate::cpu::cli();
         crate::virtio::set_net_abort(None);
+        wd_block(pid, false);
         // SAFETY: as above.
         (r, unsafe { WAIT_CANCELED })
     })
@@ -3266,6 +3320,7 @@ fn gate_finish(cur: usize, timed_out: bool) {
         }
     };
     procs()[caller_pid].frame.rax = rax_val;
+    wd_block(caller_pid, false);
     procs()[caller_pid].state = State::Runnable;
 
     for slot in [fs, bs] {
@@ -3526,6 +3581,7 @@ fn afrigate_call(
             let deadline_ns = crate::timer::monotonic_ns().saturating_add(clamped_ms.saturating_mul(1_000_000));
             install_gate_job(pid, resp_ptr, resp_cap as usize, bs, fs, deadline_ns);
             check_kstack_canary(pid, "afrigate_call");
+            wd_block(pid, true);
             procs()[pid].state = State::WaitGate;
             switch(f);
             (true, 0)
@@ -3715,6 +3771,7 @@ fn putc_flush(pid: usize) {
 /// Process `pid` ended (exit, fault, Close anyway): its connection is reset, its window closes, and any parked
 /// PageVault slots are volatile-wiped and freed.
 fn ended(pid: usize) {
+    crate::watchdog::unregister(pid);
     set_bg_workload(pid, false);
     putc_flush(pid);
     conn_ended(pid);
@@ -6058,10 +6115,22 @@ pub fn syscall(f: &mut TrapFrame) {
             ended(pid);
             switch(f);
         }
-        SYS_CELL_OPEN => f.rax = cell_open(pid, f.rdi, f.rsi, f.rdx),
-        SYS_CELL_PUT => f.rax = cell_put(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8),
-        SYS_CELL_PUT_TEXT => f.rax = cell_put_text(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8),
+        SYS_CELL_OPEN => {
+            f.rax = cell_open(pid, f.rdi, f.rsi, f.rdx);
+            if f.rax == 0 {
+                wd_beat(pid);
+            }
+        }
+        SYS_CELL_PUT => {
+            wd_beat(pid);
+            f.rax = cell_put(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8);
+        }
+        SYS_CELL_PUT_TEXT => {
+            wd_beat(pid);
+            f.rax = cell_put_text(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8);
+        }
         SYS_CELL_CURSOR => {
+            wd_beat(pid);
             f.rax = match cell_handle(pid, f.rdi, true) {
                 Err(e) => err(e),
                 Ok(_) => desk_result(on_desk(|| {
@@ -6134,8 +6203,26 @@ pub fn syscall(f: &mut TrapFrame) {
         }
         SYS_NET_LOCAL_IP => f.rax = net_local_ip(pid, f.rdi, f.rsi),
         SYS_VFS_STATFS => f.rax = vfs_statfs(pid, f.rdi, f.rsi),
-        SYS_CELL_DRAW => f.rax = cell_draw(pid, f.rdi, f.rsi, f.rdx),
-        SYS_CELL_IMAGE => f.rax = cell_image(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8),
+        SYS_CELL_DRAW => {
+            wd_beat(pid);
+            f.rax = cell_draw(pid, f.rdi, f.rsi, f.rdx);
+        }
+        SYS_CELL_IMAGE => {
+            wd_beat(pid);
+            f.rax = cell_image(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8);
+        }
+        SYS_APP_HEARTBEAT => {
+            wd_beat(pid);
+            f.rax = 0;
+        }
+        SYS_YIELD => {
+            wd_beat(pid);
+            f.rax = 0;
+            if next_runnable(pid).is_some_and(|n| n != pid) {
+                switch(f);
+                return;
+            }
+        }
         SYS_PRINT => {
             if procs()[pid].private {
                 crate::uart::print_private("a private program", format_args!("[P{}] {:#x}\n", pid, f.rdi));
@@ -6188,6 +6275,7 @@ pub fn syscall(f: &mut TrapFrame) {
             f.rax = 0;
         }
         SYS_WIN_PRESENT => {
+            wd_beat(pid);
             crate::tonga::win_present();
             crate::screen::mark();
             f.rax = 0;
@@ -6200,6 +6288,7 @@ pub fn syscall(f: &mut TrapFrame) {
         SYS_WIN_GETKEY => {
             // the only, focused app: wait for a key, sleeping on `hlt` with interrupts open
             // so COM1's interrupt can deliver it (the trap gate entered with them off)
+            wd_block(pid, true);
             let c = loop {
                 if let Some(c) = crate::uart::getc() {
                     break c;
@@ -6207,6 +6296,7 @@ pub fn syscall(f: &mut TrapFrame) {
                 crate::cpu::sti_hlt(); // `sti; hlt` in one block: a key landing between them cannot wait a tick
                 crate::cpu::cli();
             };
+            wd_block(pid, false);
             // SAFETY: single core; interrupts are off again here.
             unsafe {
                 if EDITING && (0x20..0x7E).contains(&c) && EDIT_LEN < EDIT_BUF.len() {
@@ -6220,7 +6310,9 @@ pub fn syscall(f: &mut TrapFrame) {
             // block the caller ~rdi ms (clamped), measured on the TSC; returns the ms slept. "@EL0" is the shared
             // log's name for user mode (ring 3 here); the registry's sleep-syscall grader reads that line.
             let ms = f.rdi.min(5000);
+            wd_block(pid, true);
             let got = sleep_open(ms);
+            wd_block(pid, false);
             crate::kprintln!("    [P{} @EL0] slept {}ms (asked {}ms)", pid, got, ms);
             f.rax = got;
         }
@@ -6247,6 +6339,7 @@ pub fn syscall(f: &mut TrapFrame) {
                     if ps[r].state == State::BlockedRecv && ps[r].wait_ep == e {
                         ps[r].frame.rax = v;
                         ps[r].state = State::Runnable;
+                        wd_block(r, false);
                         f.rax = 0;
                         return;
                     }
@@ -6262,6 +6355,7 @@ pub fn syscall(f: &mut TrapFrame) {
                     ps[pid].pending = v;
                     ps[pid].wait_ep = e;
                     ps[pid].state = State::BlockedSend;
+                    wd_block(pid, true);
                     switch(f);
                 }
             }
@@ -6285,6 +6379,7 @@ pub fn syscall(f: &mut TrapFrame) {
                         if ps[s].state == State::BlockedSend && ps[s].wait_ep == e {
                             *ep = Endpoint { full: true, value: ps[s].pending };
                             ps[s].state = State::Runnable;
+                            wd_block(s, false);
                             break;
                         }
                         s += 1;
@@ -6292,6 +6387,7 @@ pub fn syscall(f: &mut TrapFrame) {
                 } else {
                     ps[pid].wait_ep = e;
                     ps[pid].state = State::BlockedRecv;
+                    wd_block(pid, true);
                     switch(f); // the sender will put the value in our saved rax
                 }
             }
@@ -6316,6 +6412,7 @@ pub fn syscall_insn(f: &mut TrapFrame) {
         crate::foreign::Outcome::Wait(bridge) => {
             // the CALL is queued: this process waits for the reply, its bridge wakes to read it
             procs()[pid].state = State::InCall;
+            wd_block(pid, true);
             wake_bridge(bridge);
             switch(f);
         }
@@ -6333,6 +6430,7 @@ fn wake_bridge(b: usize) {
     if procs()[b].state == State::WaitChan {
         procs()[b].frame.rax = crate::foreign::bridge_signals();
         procs()[b].state = State::Runnable;
+        wd_block(b, false);
     }
 }
 
@@ -6390,6 +6488,7 @@ fn bridge_call(pid: usize, f: &mut TrapFrame) -> bool {
             f.rax = match d::channel_write(pid, f.rdi, f.rsi, f.rdx, f.rcx, f.r8) {
                 Ok(d::Reply::Result(s, v)) => {
                     procs()[s].frame.rax = v;
+                    wd_block(s, false);
                     procs()[s].state = State::Runnable;
                     0
                 }
@@ -6405,6 +6504,7 @@ fn bridge_call(pid: usize, f: &mut TrapFrame) -> bool {
             Ok(d::Wait::Now(s)) => f.rax = s,
             Ok(d::Wait::Block) => {
                 procs()[pid].state = State::WaitChan;
+                wd_block(pid, true);
                 switch(f); // wake_bridge puts the signals in rax
             }
             Err(e) => f.rax = err(e),
@@ -6510,6 +6610,8 @@ pub fn preempt(f: &mut TrapFrame) {
     if gate_tick(cur, f) {
         return;
     }
+    let wd_mon = crate::watchdog::is_monitored(cur);
+    let wd_t0 = if wd_mon { wd_now_ms() } else { 0 };
     // SAFETY: as above.
     if unsafe { CELL_PID } == Some(cur) {
         let mut wake_ok = true;
@@ -6530,7 +6632,9 @@ pub fn preempt(f: &mut TrapFrame) {
             while let Some(b) = crate::uart::getc() {
                 crate::desk::cell_serial_byte(b);
             }
-            crate::desk::app_tick();
+            if !crate::desk::cell_forced() {
+                crate::desk::app_tick();
+            }
             tick_us = crate::timer::cycles().saturating_sub(t0) * 1_000_000 / crate::timer::hz().max(1);
             bg_together = crate::desk::cell_bg_together();
             if !other_runnable && crate::desk::cell_parked_now() && !crate::desk::cell_forced() {
@@ -6552,6 +6656,61 @@ pub fn preempt(f: &mut TrapFrame) {
             ended(cur);
             switch(f);
             return;
+        }
+    } else if crate::desk::shown() {
+        on_desk(|| {
+            crate::cpu::sti();
+            crate::desk::background_idle_tick();
+            crate::cpu::cli();
+        });
+    }
+    if wd_mon {
+        let wd_t1 = wd_now_ms();
+        crate::watchdog::credit_kernel_ms(cur, wd_t1.saturating_sub(wd_t0));
+        let manual_close = unsafe { CELL_PID } == Some(cur) && crate::desk::cell_close_pending();
+        match crate::watchdog::check_slice(cur, wd_t1, manual_close) {
+            crate::watchdog::Action::Healthy => {}
+            crate::watchdog::Action::Warn { elapsed_ms } => {
+                let mut nb = [0u8; 24];
+                let n = crate::watchdog::slot_name(cur, &mut nb);
+                let nm = core::str::from_utf8(&nb[..n]).unwrap_or("app");
+                crate::kprintln!("[watchdog] P{} ({}) not responding ({} ms)", cur, nm, elapsed_ms);
+                if unsafe { CELL_PID } == Some(cur) && crate::desk::shown() {
+                    on_desk(|| {
+                        crate::cpu::sti();
+                        crate::desk::set_watchdog_hung(true);
+                        crate::desk::notify("App not responding: watchdog monitoring");
+                        crate::cpu::cli();
+                    });
+                }
+            }
+            crate::watchdog::Action::Kill { elapsed_ms, restart, loop_tripped } => {
+                let mut nb = [0u8; 24];
+                let n = crate::watchdog::slot_name(cur, &mut nb);
+                let nm = core::str::from_utf8(&nb[..n]).unwrap_or("app");
+                crate::kprintln!(
+                    "[watchdog] P{} ({}) force-closed after {} ms (restart={}, loop_breaker={})",
+                    cur, nm, elapsed_ms, restart, loop_tripped
+                );
+                LAST_WD_RESTART.store(restart, Ordering::Release);
+                LAST_WD_LOOP_TRIP.store(loop_tripped, Ordering::Release);
+                if unsafe { CELL_PID } == Some(cur) && crate::desk::shown() {
+                    on_desk(|| {
+                        crate::cpu::sti();
+                        crate::desk::set_watchdog_hung(false);
+                        if loop_tripped {
+                            crate::desk::notify("App restart paused by loop-breaker");
+                        } else {
+                            crate::desk::notify("Hung app closed automatically");
+                        }
+                        crate::cpu::cli();
+                    });
+                }
+                procs()[cur].state = State::Dead;
+                ended(cur);
+                switch(f);
+                return;
+            }
         }
     }
     // SAFETY: single core, trap handler with interrupts masked.
@@ -8958,6 +9117,82 @@ proc_prog_zl_vmo:
     xor eax, eax
     int 0x80
 proc_prog_zl_vmo_end:
+
+.global proc_prog_smp_worker
+.global proc_prog_smp_worker_end
+proc_prog_smp_worker:
+    mov r12d, 4
+1:
+    mov ecx, 50000
+    xor eax, eax
+2:
+    add rax, rcx
+    dec ecx
+    jnz 2b
+    mov eax, 100
+    int 0x80
+    mov eax, 101
+    int 0x80
+    dec r12d
+    jnz 1b
+    mov eax, 8
+    int 0x80
+    mov rdi, rax
+    mov eax, 1
+    int 0x80
+    xor edi, edi
+    xor eax, eax
+    int 0x80
+proc_prog_smp_worker_end:
+
+.global proc_prog_wd_sleeper
+.global proc_prog_wd_sleeper_end
+proc_prog_wd_sleeper:
+    xor edi, edi
+    mov esi, 40
+    mov edx, 12
+    mov eax, 64
+    int 0x80
+    mov edi, 350
+    mov eax, 15
+    int 0x80
+    mov edi, 350
+    mov eax, 15
+    int 0x80
+    mov eax, 100
+    int 0x80
+    mov eax, 101
+    int 0x80
+    xor edi, edi
+    xor eax, eax
+    int 0x80
+proc_prog_wd_sleeper_end:
+
+.global proc_prog_wd_hang
+.global proc_prog_wd_hang_end
+proc_prog_wd_hang:
+    xor edi, edi
+    mov esi, 40
+    mov edx, 12
+    mov eax, 64
+    int 0x80
+    mov edi, 16384
+    mov eax, 32
+    int 0x80
+    mov rdi, rax
+    xor esi, esi
+    mov edx, 16384
+    mov ecx, 3
+    mov eax, 33
+    int 0x80
+    cmp rax, 0x1000
+    jb 3f
+    mov edi, 0xDEADBEEF
+    mov qword ptr [rax], rdi
+3:
+    pause
+    jmp 3b
+proc_prog_wd_hang_end:
 "#,
     data = const DATA_VA,
 );
@@ -9017,6 +9252,12 @@ extern "C" {
     static proc_prog_zl_send_end: u8;
     static proc_prog_zl_vmo: u8;
     static proc_prog_zl_vmo_end: u8;
+    static proc_prog_smp_worker: u8;
+    static proc_prog_smp_worker_end: u8;
+    static proc_prog_wd_sleeper: u8;
+    static proc_prog_wd_sleeper_end: u8;
+    static proc_prog_wd_hang: u8;
+    static proc_prog_wd_hang_end: u8;
 }
 
 pub enum Prog {
@@ -9087,6 +9328,12 @@ pub enum Prog {
     ZlRecv,
     ZlSend,
     ZlVmo,
+    /// Multi-core & cooperative yield worker (`smpstress`)
+    SmpWorker,
+    /// Watchdog sleeper (0 false positives, `watchdogtest`)
+    WdSleeper,
+    /// Watchdog hang + VMO cleanup fixture (`watchdogtest`)
+    WdHang,
 }
 
 /// The compiled-Rust ring-3 app: the ARM kernel's `rustapp` source, built for x86-64 and
@@ -9173,6 +9420,9 @@ pub fn code(p: Prog) -> &'static [u8] {
             Prog::ZlRecv => (&proc_prog_zl_recv as *const u8, &proc_prog_zl_recv_end as *const u8), // c2: a code label's own address
             Prog::ZlSend => (&proc_prog_zl_send as *const u8, &proc_prog_zl_send_end as *const u8), // c2: a code label's own address
             Prog::ZlVmo => (&proc_prog_zl_vmo as *const u8, &proc_prog_zl_vmo_end as *const u8), // c2: a code label's own address
+            Prog::SmpWorker => (&proc_prog_smp_worker as *const u8, &proc_prog_smp_worker_end as *const u8), // c2: a code label's own address
+            Prog::WdSleeper => (&proc_prog_wd_sleeper as *const u8, &proc_prog_wd_sleeper_end as *const u8), // c2: a code label's own address
+            Prog::WdHang => (&proc_prog_wd_hang as *const u8, &proc_prog_wd_hang_end as *const u8), // c2: a code label's own address
             Prog::RustApp | Prog::NiaVm | Prog::AfriHttpd | Prog::AfriDns | Prog::AfriDhcpd | Prog::AfriRelay | Prog::AfriMail | Prog::AfriSync | Prog::AfriPair | Prog::AfriAiCluster => unreachable!(),
             #[cfg(feature = "test-apps")]
             Prog::NiaVmSandbox => unreachable!(),
@@ -9200,4 +9450,178 @@ pub fn table() -> [(&'static str, u64); N] {
         *o = (name, p.slices);
     }
     out
+}
+
+/// Shell command: `watchdog [status|on|off|threshold <warn_ms> <kill_ms>|snooze <pid>|reset|selftest]`.
+pub fn watchdog_cmd(args: &str) {
+    let mut w = args.split_whitespace();
+    match w.next() {
+        None | Some("status") => {
+            let (wm, km) = crate::watchdog::thresholds();
+            let (warns, recs, trips) = crate::watchdog::stats();
+            crate::kprintln!(
+                "[watchdog] enabled={} warn_ms={} kill_ms={} warnings={} recoveries={} loop_trips={}",
+                crate::watchdog::enabled(), wm, km, warns, recs, trips
+            );
+            for slot in 0..N {
+                if crate::watchdog::is_active(slot) {
+                    let mut nb = [0u8; 24];
+                    let n = crate::watchdog::slot_name(slot, &mut nb);
+                    let nm = core::str::from_utf8(&nb[..n]).unwrap_or("app");
+                    let age = wd_now_ms().saturating_sub(crate::watchdog::last_beat_ms(slot));
+                    crate::kprintln!(
+                        "[watchdog] P{} name={} blocked={} warned={} age_ms={}",
+                        slot, nm, crate::watchdog::is_blocked(slot), crate::watchdog::is_warned(slot), age
+                    );
+                }
+            }
+        }
+        Some("on") => {
+            crate::watchdog::set_enabled(true);
+            crate::kprintln!("[watchdog] enabled=true");
+        }
+        Some("off") => {
+            crate::watchdog::set_enabled(false);
+            crate::kprintln!("[watchdog] enabled=false");
+        }
+        Some("reset") => {
+            crate::watchdog::reset_history();
+            crate::kprintln!("[watchdog] loop-breaker history reset");
+        }
+        Some("selftest") => {
+            let ok = crate::watchdog::selftest();
+            crate::kprintln!("[watchdog] selftest: {}", if ok { "PASS" } else { "FAIL" });
+        }
+        Some("threshold") => {
+            let warn = w.next().and_then(|s| s.parse::<u64>().ok());
+            let kill = w.next().and_then(|s| s.parse::<u64>().ok());
+            match (warn, kill) {
+                (Some(wm), Some(km)) if crate::watchdog::set_thresholds(wm, km) => {
+                    crate::kprintln!("[watchdog] thresholds updated: warn_ms={} kill_ms={}", wm, km);
+                }
+                _ => {
+                    crate::kprintln!("watchdog threshold: usage 'watchdog threshold <warn_ms>=50.. <kill_ms>'");
+                }
+            }
+        }
+        Some("snooze") => match w.next().and_then(|s| s.parse::<usize>().ok()) {
+            Some(pid) if crate::watchdog::is_active(pid) => {
+                crate::watchdog::snooze(pid, wd_now_ms());
+                crate::desk::set_watchdog_hung(false);
+                crate::kprintln!("[watchdog] P{} snoozed for {} ms", pid, crate::watchdog::SNOOZE_MS);
+            }
+            _ => crate::kprintln!("watchdog snooze: give an active process id"),
+        },
+        _ => crate::kprintln!("watchdog: use status|on|off|threshold <warn_ms> <kill_ms>|snooze <pid>|reset|selftest"),
+    }
+}
+
+/// Rig-only SMP multi-worker + preempt UI + parallel worker stress check (`pc-smp-cores`).
+pub fn smp_stress_cmd() {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        crate::kprintln!("[smpstress] refused: only the test rig (fw_cfg opt/afrisovera/test-grants) may run smpstress");
+        return;
+    }
+    let frames0 = frame::used_frames();
+    let sw0 = TIMER_SWITCHES.load(Ordering::Relaxed);
+    let mut spawned = 0usize;
+    for _ in 0..4 {
+        if let Some(slot) = spawn_with(code(Prog::SmpWorker), &[], &[], true) {
+            wd_set_name(slot, b"smp-worker", false, false);
+            spawned += 1;
+        }
+    }
+    let done = run_all();
+    let sw1 = TIMER_SWITCHES.load(Ordering::Relaxed);
+    let (got, expected, ap_jobs) = crate::smp::parallel_mix64_bench(64);
+    let frames1 = frame::used_frames();
+    crate::kprintln!(
+        "[smpstress] workers={}/{} timer_switches={} par_ok={} ap_jobs={} frames in use {} before and {} after ({})",
+        done,
+        spawned,
+        sw1.saturating_sub(sw0),
+        if got == expected { 1 } else { 0 },
+        ap_jobs,
+        frames0,
+        frames1,
+        if frames0 == frames1 { "ok" } else { "LEAK" }
+    );
+}
+
+/// Rig-only Watchdog recovery + loop-breaker end-to-end check (`pc-watchdog-recovery`).
+pub fn watchdog_test_cmd() {
+    if !crate::qemu::fw_cfg_file(b"opt/afrisovera/test-grants") {
+        crate::kprintln!("[watchdogtest] refused: only the test rig (fw_cfg opt/afrisovera/test-grants) may run watchdogtest");
+        return;
+    }
+    if !crate::desk::shown() {
+        crate::kprintln!("[watchdogtest] the desk is not showing (open it with: gui)");
+        return;
+    }
+    if !crate::watchdog::selftest() {
+        crate::kprintln!("[watchdogtest] FAIL: unit selftest failed");
+        return;
+    }
+    let (old_warn, old_kill) = crate::watchdog::thresholds();
+    let old_en = crate::watchdog::enabled();
+    crate::watchdog::set_enabled(true);
+    crate::watchdog::reset_history();
+    let _ = crate::watchdog::set_thresholds(200, 500);
+
+    let (w0, r0, l0) = crate::watchdog::stats();
+    let frames0 = frame::used_frames();
+    let heap0 = crate::heap::held();
+    let Some(sp) = spawn_with(code(Prog::WdSleeper), &[], &[Grant::Cell { title: b"wd-sleeper" }], true) else {
+        let _ = crate::watchdog::set_thresholds(old_warn, old_kill);
+        crate::watchdog::set_enabled(old_en);
+        crate::kprintln!("[watchdogtest] FAIL: could not spawn sleeper");
+        return;
+    };
+    wd_set_name(sp, b"wd-sleeper", true, true);
+    let _ = run_all();
+    let (w1, r1, l1) = crate::watchdog::stats();
+    let sleeper_fp = (w1 - w0) + (r1 - r0) + (l1 - l0);
+
+    let mut restarts = 0u32;
+    let mut loop_trips = 0u32;
+    let mut passes = 0u32;
+    for _ in 0..5 {
+        passes += 1;
+        let Some(hp) = spawn_with(code(Prog::WdHang), &[], &[Grant::Cell { title: b"wd-hang" }], true) else {
+            break;
+        };
+        wd_set_name(hp, b"wd-hang", true, true);
+        let _ = run_all();
+        if LAST_WD_LOOP_TRIP.load(Ordering::Acquire) {
+            loop_trips += 1;
+        }
+        if LAST_WD_RESTART.load(Ordering::Acquire) {
+            restarts += 1;
+            continue;
+        }
+        break;
+    }
+
+    let (_, r2, _) = crate::watchdog::stats();
+    let rec_delta = r2 - r1;
+    let frames1 = frame::used_frames();
+    let heap1 = crate::heap::held();
+    let vmo_res = vmo_reserved_pages();
+
+    crate::watchdog::reset_history();
+    let _ = crate::watchdog::set_thresholds(old_warn, old_kill);
+    crate::watchdog::set_enabled(old_en);
+
+    crate::kprintln!(
+        "[watchdogtest] sleeper_fp={} passes={} recoveries={} restarts={} loop_trips={} frames={}->{} heap={}->{} vmo_reserved={}",
+        sleeper_fp, passes, rec_delta, restarts, loop_trips, frames0, frames1, heap0, heap1, vmo_res
+    );
+    if sleeper_fp == 0 && rec_delta == 3 && restarts == 2 && loop_trips == 1 && frames0 == frames1 && heap0 == heap1 && vmo_res == 0 {
+        crate::kprintln!(
+            "[watchdogtest] PASS: sleeper_fp=0 recoveries=3 restarts=2 loop_trips=1 frames in use {} before and {} after (ok)",
+            frames0, frames1
+        );
+    } else {
+        crate::kprintln!("[watchdogtest] FAIL: unexpected watchdog metrics");
+    }
 }

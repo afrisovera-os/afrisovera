@@ -90,3 +90,31 @@ pub fn flush() {
 pub fn copy_perf() -> (u64, u64, u64, u64) {
     (0, 0, 0, 0)
 }
+
+/// Cumulative copied canvas pixels (always zero on the direct-scanout phone canvas).
+#[allow(dead_code)]
+pub fn copy_pixels() -> u64 {
+    0
+}
+
+/// Cursor kind no-op on ARM touch canvas.
+#[allow(dead_code)]
+pub fn set_cursor_kind(_kind: u8) {}
+
+/// Cursor kind getter on ARM touch canvas.
+#[allow(dead_code)]
+pub fn cursor_kind() -> u8 {
+    0
+}
+
+/// Backdrop blur is a no-op on ARM direct-scanout canvas so ARM .bss stays zero-delta.
+#[allow(dead_code)]
+pub fn blur_panel_spans(
+    _gx: usize,
+    _gy: usize,
+    _gw: usize,
+    _gh: usize,
+    _clip: (usize, usize, usize, usize),
+    _span_fn: &dyn Fn(usize) -> (usize, usize),
+) {
+}

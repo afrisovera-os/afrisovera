@@ -29,17 +29,30 @@ pub(super) fn wallpaper_layered() {
         return;
     }
 
-    // 3-stop smooth per-physical-row gradient (eliminates banding at S > 1)
+    // 3-stop smooth per-physical-row gradient (eliminates banding at S > 1) coalesced into bands
     let split = (px_h * 62) / 100;
+    let split_den = split.max(1);
+    let bot_den = (px_h - split).max(1);
+    let mut band_y = y0;
+    let mut band_c = u32::MAX;
     for py in y0..y1 {
         let col = if py < split {
-            let pct = (py * 100) / split.max(1);
+            let pct = (py * 100) / split_den;
             lerp(WALL_ZENITH, WALL_HORIZON, pct)
         } else {
-            let pct = ((py - split) * 100) / (px_h - split).max(1);
+            let pct = ((py - split) * 100) / bot_den;
             lerp(WALL_HORIZON, WALL_ABYSS, pct)
         };
-        prect(x0, py, x1 - x0, 1, col);
+        if band_c == u32::MAX {
+            band_c = col;
+        } else if col != band_c {
+            prect(x0, band_y, x1 - x0, py - band_y, band_c);
+            band_y = py;
+            band_c = col;
+        }
+    }
+    if band_c != u32::MAX {
+        prect(x0, band_y, x1 - x0, y1 - band_y, band_c);
     }
 
     if !st().wallpaper {
@@ -415,4 +428,187 @@ pub(super) fn about_system_strip(x: i32, y: i32, w: i32, ram_pct: u8, peak: bool
     let px_mid = u(x + w / 2);
     prect(px_mid, u(y + 4), 1, (u(y + 16) - u(y + 4)).max(6), LINE);
     system_zl_meter(x + w / 2 + 8, y + 6, half, peak, zl_pct);
+}
+
+fn aa_span_h(py: i32, x0_q8: i32, x1_q8: i32, c: u32) {
+    if x1_q8 <= x0_q8 {
+        return;
+    }
+    let lx = x0_q8.div_euclid(256);
+    let rx = x1_q8.div_euclid(256);
+    if lx == rx {
+        let cov = (x1_q8 - x0_q8).clamp(0, 255) as u8;
+        if cov == 255 {
+            prect(lx, py, 1, 1, c);
+        } else if cov > 0 {
+            mix_p(lx, py, cov, c);
+        }
+        return;
+    }
+    let lcov = (256 - x0_q8.rem_euclid(256)).clamp(0, 255) as u8;
+    let rcov = x1_q8.rem_euclid(256).clamp(0, 255) as u8;
+    if lcov == 255 {
+        prect(lx, py, 1, 1, c);
+    } else if lcov > 0 {
+        mix_p(lx, py, lcov, c);
+    }
+    if rx > lx + 1 {
+        prect(lx + 1, py, rx - (lx + 1), 1, c);
+    }
+    if rcov == 255 {
+        prect(rx, py, 1, 1, c);
+    } else if rcov > 0 {
+        mix_p(rx, py, rcov, c);
+    }
+}
+
+/// W18-D2 Retina integer Q8 anti-aliased Sovereign monument (`!one()` only).
+pub(super) fn monument_aa(cx: i32, top: i32, h: i32, c_top: u32, c_bot: u32) {
+    let q = crate::canvas::q() as i64;
+    let px_cx_q8 = (cx as i64 * q * 64) as i32; // cx * Q / 4 * 256
+    let py0 = u(top);
+    let py1 = u(top + h).max(py0 + 1);
+    let ph = (py1 - py0).max(1) as i64;
+    let mh = h.max(1) as i64;
+    for py in py0..py1 {
+        let t = (py - py0) as i64;
+        let f_pct = (t * 100 / ph) as i32;
+        let f_q8 = t * 256 / ph;
+        let outer_logical_q8 = 6 * 256 + (128 * f_q8 * f_q8) / 256 + 30 * f_q8;
+        let outer_q8 = ((outer_logical_q8 * mh * q) / (288 * 4)).max(256) as i32;
+        let seam_logical_q8 = 10 * (256 - f_q8);
+        let seam_q8 = ((seam_logical_q8 * mh * q) / (288 * 4)).max(0) as i32;
+        let c = lerp(c_top, c_bot, f_pct);
+        aa_span_h(py, px_cx_q8 - outer_q8, px_cx_q8 - seam_q8, c);
+        aa_span_h(py, px_cx_q8 + seam_q8, px_cx_q8 + outer_q8, c);
+    }
+    let pw = (300 * h / 288).max(6);
+    let pph = (6 * h / 288).max(1);
+    rect(cx - pw / 2, top + h, pw, pph, c_top);
+}
+
+/// W18-D2 Retina anti-aliased Terminal tile chevron (`!one()` only).
+pub(super) fn icon_terminal_aa(x: i32, y: i32, s: i32) {
+    let r = (s / 7).max(2);
+    chip(x, y, s, s, r, CHARCOAL);
+    let uq = |v: i32| u(x) + ((u(x + s) - u(x)) * v) / 28;
+    let yq = |v: i32| u(y) + ((u(y + s) - u(y)) * v) / 28;
+    let pw_s = (u(x + s) - u(x)).max(12);
+    prect(uq(3), yq(4), (uq(25) - uq(3)).max(4), 1, LINE);
+    let x0 = uq(6) * 256;
+    let ym = (yq(10) + yq(19)) / 2;
+    let top_y = yq(10);
+    let bot_y = yq(19).max(top_y + 4);
+    let half = (ym - top_y).max(2);
+    let reach = (pw_s * 5 / 28).max(3) * 256;
+    let thick = (pw_s * 2 / 28).max(2) * 256;
+    for py in top_y..=bot_y {
+        let d = (py - ym).abs();
+        let off = ((half - d) * reach) / half;
+        aa_span_h(py, x0 + off, x0 + off + thick, GOLD);
+    }
+    let cur_w = (uq(22) - uq(14)).max(3);
+    prect(uq(14), yq(18), cur_w, (pw_s / 12).max(2), GOLD);
+}
+
+fn sgr_color(code: u32) -> Option<u32> {
+    match code {
+        30 => Some(DIM),
+        31 | 91 => Some(0xE8_79_6F),
+        32 | 92 => Some(0x4F_C0_8A),
+        33 | 93 => Some(GOLD),
+        34 | 94 => Some(0x7A_9C_E0),
+        35 | 95 => Some(0xC6_92_E8),
+        36 | 96 => Some(0x56_C8_D8),
+        37 | 97 => Some(TEXT),
+        90 => Some(DIM),
+        _ => None,
+    }
+}
+
+fn byte_slice_contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// W18-D4: Render a Terminal line with ANSI SGR color sequences (`\x1b[...m`) or semantic log highlights.
+pub(super) fn mono_ansi(x: i32, y: i32, raw: &[u8], default_col: u32, max_cols: usize) {
+    if max_cols == 0 {
+        return;
+    }
+    if !raw.contains(&0x1B) {
+        if raw.starts_with(b"[") {
+            if let Some(end) = raw.iter().position(|&b| b == b']') {
+                let tag_len = end + 1;
+                let tag_col = if byte_slice_contains(raw, b"FAIL") || byte_slice_contains(raw, b"PANIC") {
+                    0xE8_79_6F
+                } else if byte_slice_contains(raw, b"PASS") {
+                    0x4F_C0_8A
+                } else {
+                    GOLD_DEEP
+                };
+                let t_draw = tag_len.min(max_cols);
+                mono(x, y, &raw[..t_draw], tag_col, max_cols);
+                if t_draw < max_cols && tag_len < raw.len() {
+                    let body_col = if byte_slice_contains(raw, b"PASSED") || byte_slice_contains(raw, b": PASS") {
+                        0x4F_C0_8A
+                    } else if byte_slice_contains(raw, b"FAIL") || byte_slice_contains(raw, b"PANIC") {
+                        0xE8_79_6F
+                    } else {
+                        default_col
+                    };
+                    mono(x + t_draw as i32 * 6, y, &raw[tag_len..], body_col, max_cols - t_draw);
+                }
+                return;
+            }
+        }
+        mono(x, y, raw, default_col, max_cols);
+        return;
+    }
+
+    let mut cur_col = default_col;
+    let mut cx = x;
+    let mut rem_cols = max_cols;
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+    while i < raw.len() && rem_cols > 0 {
+        if raw[i] == 0x1B && i + 1 < raw.len() && raw[i + 1] == b'[' {
+            if i > run_start {
+                let seg = &raw[run_start..i];
+                let chars = seg.len().min(rem_cols);
+                mono(cx, y, &seg[..chars], cur_col, rem_cols);
+                cx += chars as i32 * 6;
+                rem_cols = rem_cols.saturating_sub(chars);
+            }
+            let mut j = i + 2;
+            while j < raw.len() && !raw[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j < raw.len() && raw[j] == b'm' {
+                let params = &raw[i + 2..j];
+                if params.is_empty() {
+                    cur_col = default_col;
+                } else {
+                    for part in params.split(|&b| b == b';') {
+                        let code = core::str::from_utf8(part).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                        if code == 0 {
+                            cur_col = default_col;
+                        } else if code == 1 {
+                            if cur_col == default_col {
+                                cur_col = GOLD_PALE;
+                            }
+                        } else if let Some(sc) = sgr_color(code) {
+                            cur_col = sc;
+                        }
+                    }
+                }
+                i = j + 1;
+                run_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if run_start < raw.len() && rem_cols > 0 {
+        mono(cx, y, &raw[run_start..], cur_col, rem_cols);
+    }
 }

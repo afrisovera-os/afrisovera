@@ -1,39 +1,36 @@
-//! A second CPU core on the PC (PC track step 2: the ARM kernel's SMP demo, `main.rs`
-//! `bring_up_secondary`, on x86-64).
+//! Multi-core x86-64 SMP bring-up and AP worker pool (`W18-A1..A2`).
 //!
-//! The ARM kernel wakes core 1 with one firmware call (PSCI CPU_ON). A PC core wakes the
-//! x86 way: the boot core sends it INIT and two STARTUP inter-processor interrupts through
-//! the local APIC, and the woken core starts in 16-bit real mode at a page below 1 MiB.
-//! `ap_tramp` (below) is copied to such a page; it switches to protected mode, turns on PAE
-//! and long mode on a copy of the kernel's top-level page table in the page below it (CR3 is
-//! loaded in 32-bit mode, so it must be below 4 GiB, and the kernel's own table may not be:
-//! on the HP ENVY the image, and so the frame pool, was loaded above 4 GiB, field item F3),
-//! and jumps to `ap_main` on a stack of its own, which moves to the kernel's own table
-//! (CR3 = `mmu::root()`). From there the demo is the ARM one, step for step:
-//!   1. core 1 checks in ("[core 1] online", "SMP: 2 cores online");
-//!   2. core 0 queues 20 jobs, core 1 drains them in parallel (checksum 3080);
-//!   3. core 1 starts its own scheduler: two kernel threads switched by ITS local-APIC timer;
-//!   4. core 0 sends it inter-processor interrupts (ARM: SGIs), which core 1 reports;
-//!   5. cross-core IPC: core 0 posts a message, interrupts core 1, core 1 doubles it and
-//!      answers, core 0 reads the answer.
-//! Under the regression rig QEMU usually has one core: no core answers the STARTUP and the
-//! boot says so and carries on single-core, as the ARM kernel does.
+//! Core 1 wakes first via ACPI MADT INIT/STARTUP IPIs and completes the Stage-2
+//! 20-job, 2-thread, 3-SGI, and IPC round-trip verification (`smp` suite parity),
+//! then transitions cleanly into the shared lock-free work-stealing pool. Any
+//! additional MADT application processors (up to `MAX_APS = 15`, 16 cores total)
+//! wake sequentially onto dynamically allocated 16 KiB frame-backed stacks (`0` KiB
+//! idle overhead on `-smp 1`, `-32 KiB .bss` saved vs static AP stacks).
 
+use crate::acpi::MAX_APS;
 use crate::cpu::{self, TrapFrame};
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// The interrupt core 0 sends core 1 (the ARM demo's SGI 0).
+/// Inter-processor interrupt vector (shared wakeup, TLB shootdown, and Core 1 demo).
 pub const IPI_VECTOR: u64 = 0x40;
 
-/// A free 4 KiB page below 1 MiB for the start-up code (from the UEFI memory map), or 0.
-/// The page below it is free too: core 1's first top-level page table goes there.
+/// Free 4 KiB page below 1 MiB for real-mode trampoline (from UEFI memory map), or 0.
+/// `page - 0x1000` holds the < 4 GiB copy of the initial top-level page table.
 pub static LOW_PAGE: AtomicU64 = AtomicU64::new(0);
-/// The same from boot-services memory (free after exit), used only when LOW_PAGE found none.
 pub static LOW_PAGE_BS: AtomicU64 = AtomicU64::new(0);
 
+static BSP_ID: AtomicU32 = AtomicU32::new(0);
 static UP: AtomicBool = AtomicBool::new(false);
 static AP_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+static APS_ONLINE: AtomicU32 = AtomicU32::new(0);
+static BOOT_AP_IDX: AtomicU32 = AtomicU32::new(0);
+static CORE1_TB_TOP: AtomicU64 = AtomicU64::new(0);
+
+static AP_IDS: [AtomicU32; MAX_APS] = [const { AtomicU32::new(u32::MAX) }; MAX_APS];
+static AP_READY: [AtomicBool; MAX_APS] = [const { AtomicBool::new(false) }; MAX_APS];
+static AP_TICKS: [AtomicU64; MAX_APS] = [const { AtomicU64::new(0) }; MAX_APS];
+static AP_JOBS: [AtomicU64; MAX_APS] = [const { AtomicU64::new(0) }; MAX_APS];
 
 const N_JOBS: u32 = 20;
 static JOB_PUSHED: AtomicU32 = AtomicU32::new(0);
@@ -43,21 +40,20 @@ static JOB_SUM: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static REPORTED: AtomicBool = AtomicBool::new(false);
 static CORE1_READY: AtomicBool = AtomicBool::new(false);
+static THREAD_A_DONE: AtomicBool = AtomicBool::new(false);
+static THREAD_B_DONE: AtomicBool = AtomicBool::new(false);
+static CORE1_DEMO_DONE: AtomicBool = AtomicBool::new(false);
 static IPIS: AtomicU32 = AtomicU32::new(0);
-/// Core 0 -> core 1 message (0 = empty) and core 1's answer, (msg << 32) | result (0 = none).
 static MAIL: AtomicU64 = AtomicU64::new(0);
 static REPLY: AtomicU64 = AtomicU64::new(0);
 
-#[repr(align(16))]
-#[allow(dead_code)] // only their addresses are used
-struct Stack([u8; 16 * 1024]);
-static mut AP_STACK: Stack = Stack([0; 16 * 1024]);
-static mut THREAD_B_STACK: Stack = Stack([0; 16 * 1024]);
+static PAR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAR_SEED: AtomicU64 = AtomicU64::new(0);
+static PAR_TOTAL: AtomicU32 = AtomicU32::new(0);
+static PAR_NEXT: AtomicU32 = AtomicU32::new(0);
+static PAR_DONE: AtomicU32 = AtomicU32::new(0);
+static PAR_ACCUM: AtomicU64 = AtomicU64::new(0);
 
-// The start-up code. Copied to LOW_PAGE; a STARTUP IPI with vector LOW_PAGE >> 12 starts the
-// core at LOW_PAGE:0 in real mode. Everything it needs is in the page: its own small GDT,
-// and four fields `bring_up` fills in (the linear addresses of the GDT and of the two far-
-// jump targets, which depend on where the page is, plus CR3, the stack and the entry point).
 global_asm!(
     r#"
 .global ap_tramp
@@ -151,19 +147,66 @@ extern "C" {
     static ap_entry: u8;
 }
 
-/// The offset of a start-up-code label from the start of the code.
 fn off(label: &u8) -> u64 {
     // SAFETY: only addresses are taken.
     label as *const u8 as u64 - unsafe { &ap_tramp } as *const u8 as u64
 }
 
-/// Is the running core the second one (once it has checked in)?
+fn alloc_stack_top_pa() -> Option<(u64, usize)> {
+    let pa = crate::frame::alloc_run(4, 4096)?;
+    let mut last_va = 0usize;
+    for k in 0..4 {
+        last_va = crate::frame::to_heap(pa + k * 4096);
+    }
+    Some(((last_va + 4096) as u64, pa))
+}
+
+fn free_stack_frames(pa: usize) {
+    for k in 0..4 {
+        crate::frame::free(pa + k * 4096);
+    }
+}
+
+fn alloc_stack_top() -> Option<u64> {
+    alloc_stack_top_pa().map(|(top, _)| top)
+}
+
+fn patch_target(page: u64, stack_top: u64, entry: u64) {
+    // SAFETY: `page` is the free real-mode trampoline page; called sequentially before INIT/SIPI.
+    unsafe {
+        let put64 = |at: u64, v: u64| core::ptr::write_unaligned((page + at) as *mut u64, v);
+        put64(off(&ap_stack), stack_top - 8);
+        put64(off(&ap_entry), entry);
+    }
+}
+
+fn ap_index_here() -> usize {
+    let id = cpu::lapic_id();
+    for i in 0..MAX_APS {
+        if (AP_READY[i].load(Ordering::Acquire) || (i == 0 && UP.load(Ordering::Acquire)))
+            && AP_IDS[i].load(Ordering::Acquire) == id
+        {
+            return i;
+        }
+    }
+    0
+}
+
+/// True when executing on Core 1 (once brought up).
 pub fn on_core1() -> bool {
     UP.load(Ordering::Relaxed) && cpu::lapic_id() == AP_ID.load(Ordering::Relaxed)
 }
 
-/// Core 0: wake core 1, run the demo, report. Returns with core 1 idle in its own scheduler.
+/// True when executing on any woken AP core.
+pub fn on_ap() -> bool {
+    UP.load(Ordering::Relaxed) && cpu::lapic_id() != BSP_ID.load(Ordering::Relaxed)
+}
+
+/// Core 0: wake all available MADT APs sequentially, preserving Core 1's demo sequence first.
 pub fn bring_up() {
+    let me = cpu::lapic_id();
+    BSP_ID.store(me, Ordering::Release);
+
     let page = match LOW_PAGE.load(Ordering::Relaxed) {
         0 => LOW_PAGE_BS.load(Ordering::Relaxed),
         p => p,
@@ -172,37 +215,47 @@ pub fn bring_up() {
         crate::kprintln!("[pc] SMP: no free page below 1 MiB for the start-up code; running single-core");
         return;
     }
-    // SAFETY: `page` is free conventional RAM below 1 MiB (UEFI memory map), mapped 1:1;
-    // the start-up code is plain bytes in .text. Single core here.
+
+    let (aps, n_aps) = crate::acpi::other_cores(me);
+    if n_aps == 0 {
+        crate::kprintln!("[pc] SMP: the ACPI MADT lists one core; running single-core");
+        return;
+    }
+
+    let Some((s0, s0_pa)) = alloc_stack_top_pa() else {
+        crate::kprintln!("[pc] SMP: out of frames for core 1 stack; running single-core");
+        return;
+    };
+    let Some(stb) = alloc_stack_top() else {
+        free_stack_frames(s0_pa);
+        crate::kprintln!("[pc] SMP: out of frames for core 1 thread stack; running single-core");
+        return;
+    };
+    CORE1_TB_TOP.store(stb, Ordering::Release);
+
+    // SAFETY: `page` and `page - 0x1000` are free conventional RAM below 1 MiB, mapped 1:1.
     unsafe {
         let src = &ap_tramp as *const u8;
         let len = &ap_tramp_end as *const u8 as usize - src as usize;
         core::ptr::copy_nonoverlapping(src, page as *mut u8, len);
         let put32 = |at: u64, v: u64| core::ptr::write_unaligned((page + at) as *mut u32, v as u32);
-        let put64 = |at: u64, v: u64| core::ptr::write_unaligned((page + at) as *mut u64, v);
         put32(off(&ap_gdtptr) + 2, page + off(&ap_gdt));
         put32(off(&ap_far32), page + off(&ap_pm32));
         put32(off(&ap_far64), page + off(&ap_lm64));
-        // the copy's entries are 64-bit: the tables they lead to may be anywhere
         let low = page - 0x1000;
         core::ptr::copy_nonoverlapping(crate::mmu::root() as *const u8, low as *mut u8, 4096);
         put32(off(&ap_cr3), low);
-        let top = core::ptr::addr_of!(AP_STACK) as u64 + core::mem::size_of::<Stack>() as u64;
-        put64(off(&ap_stack), top - 8); // as if `call` had pushed a return address
-        put64(off(&ap_entry), ap_main as usize as u64);
     }
-    let Some(dest) = crate::acpi::other_core(cpu::lapic_id()) else {
-        crate::kprintln!("[pc] SMP: the ACPI MADT lists one core; running single-core");
-        return;
-    };
-    cpu::send_init_sipi(page, dest);
+    patch_target(page, s0, ap_main as usize as u64);
+
+    cpu::send_init_sipi(page, aps[0]);
     let stuck = cpu::ICR_STUCK.load(Ordering::Relaxed);
     if stuck != 0 {
         crate::kprintln!("[pc] SMP: {} start-up IPI(s) were still pending after 10 ms", stuck);
     }
     let t0 = crate::timer::cycles();
     let hz = crate::timer::hz().max(1);
-    while !UP.load(Ordering::Acquire) && (crate::timer::cycles() - t0) < hz / 5 {
+    while !UP.load(Ordering::Acquire) && crate::timer::cycles().saturating_sub(t0) < hz / 5 {
         core::hint::spin_loop();
     }
     if !UP.load(Ordering::Acquire) {
@@ -212,51 +265,47 @@ pub fn bring_up() {
     crate::kprintln!("[pc] SMP: 2 cores online (boot core + core 1, woken by INIT/STARTUP IPIs)");
     crate::kprintln!("[pc] SMP: core 1 has local-APIC id {} (recorded by core 1)", AP_ID.load(Ordering::Relaxed));
 
-    // 2. parallel work: queue the jobs; core 1 drains them while core 0 waits
     for _ in 0..N_JOBS {
         JOB_PUSHED.fetch_add(1, Ordering::Release);
     }
     let t0 = crate::timer::cycles();
-    while JOBS_DONE.load(Ordering::Acquire) < N_JOBS && crate::timer::cycles() - t0 < hz * 2 {
+    while JOBS_DONE.load(Ordering::Acquire) < N_JOBS && crate::timer::cycles().saturating_sub(t0) < hz * 2 {
         core::hint::spin_loop();
     }
     SHUTDOWN.store(true, Ordering::Release);
     let (done, sum) = (JOBS_DONE.load(Ordering::Acquire), JOB_SUM.load(Ordering::Acquire));
     if done == N_JOBS {
-        // sum over id = 1..20 of id*id + id = 2870 + 210 = 3080
         crate::kprintln!("[pc] SMP: core 1 completed {} jobs in parallel (checksum {})", done, sum);
     } else {
         crate::kprintln!("[pc] SMP: core 1 completed {} of {} jobs (timed out)", done, N_JOBS);
     }
     REPORTED.store(true, Ordering::Release);
 
-    // 3-4. once core 1's scheduler runs, interrupt it three times
     let t0 = crate::timer::cycles();
-    while !CORE1_READY.load(Ordering::Acquire) && crate::timer::cycles() - t0 < hz * 2 {
+    while !CORE1_READY.load(Ordering::Acquire) && crate::timer::cycles().saturating_sub(t0) < hz * 2 {
         core::hint::spin_loop();
     }
     if !CORE1_READY.load(Ordering::Acquire) {
         crate::kprintln!("[pc] SMP: core 1's scheduler never reported ready");
         return;
     }
-    let ap = AP_ID.load(Ordering::Relaxed);
+    let ap0 = AP_ID.load(Ordering::Relaxed);
     for _ in 0..3 {
         let before = IPIS.load(Ordering::Acquire);
-        cpu::send_ipi(ap, IPI_VECTOR);
+        cpu::send_ipi(ap0, IPI_VECTOR);
         crate::kprintln!("[pc] SMP: sent an IPI to core 1");
         let t0 = crate::timer::cycles();
-        while IPIS.load(Ordering::Acquire) == before && crate::timer::cycles() - t0 < hz / 10 {
+        while IPIS.load(Ordering::Acquire) == before && crate::timer::cycles().saturating_sub(t0) < hz / 10 {
             core::hint::spin_loop();
         }
     }
-    // 5. cross-core IPC: post, interrupt, wait for the answer
     for msg in [100u64, 300] {
         REPLY.store(0, Ordering::Release);
         MAIL.store(msg, Ordering::Release);
-        cpu::send_ipi(ap, IPI_VECTOR);
+        cpu::send_ipi(ap0, IPI_VECTOR);
         crate::kprintln!("[pc] SMP: sent IPC msg {} to core 1", msg);
         let t0 = crate::timer::cycles();
-        while REPLY.load(Ordering::Acquire) == 0 && crate::timer::cycles() - t0 < hz / 5 {
+        while REPLY.load(Ordering::Acquire) == 0 && crate::timer::cycles().saturating_sub(t0) < hz / 5 {
             core::hint::spin_loop();
         }
         let r = REPLY.load(Ordering::Acquire);
@@ -266,31 +315,76 @@ pub fn bring_up() {
             crate::kprintln!("[pc] SMP: core 1 did not answer IPC msg {}", msg);
         }
     }
+    let t0 = crate::timer::cycles();
+    while !(THREAD_A_DONE.load(Ordering::Acquire) && THREAD_B_DONE.load(Ordering::Acquire))
+        && crate::timer::cycles().saturating_sub(t0) < hz / 2
+    {
+        core::hint::spin_loop();
+    }
+    CORE1_DEMO_DONE.store(true, Ordering::Release);
+    cpu::send_ipi(ap0, IPI_VECTOR);
+
+    // Bring up remaining MADT AP cores sequentially into the worker pool.
+    for idx in 1..n_aps {
+        let Some(stack_top) = alloc_stack_top() else {
+            crate::kprintln!("[pc] SMP: out of frames waking core {}; stopping at {} core(s)", idx + 1, cores_running());
+            break;
+        };
+        AP_READY[idx].store(false, Ordering::Release);
+        BOOT_AP_IDX.store(idx as u32, Ordering::Release);
+        patch_target(page, stack_top, ap_worker_entry as usize as u64);
+        cpu::send_init_sipi(page, aps[idx]);
+        let t0 = crate::timer::cycles();
+        while !AP_READY[idx].load(Ordering::Acquire) && crate::timer::cycles().saturating_sub(t0) < hz / 5 {
+            core::hint::spin_loop();
+        }
+        if AP_READY[idx].load(Ordering::Acquire) {
+            APS_ONLINE.store((idx + 1) as u32, Ordering::Release);
+            crate::kprintln!(
+                "[core {}] online (local APIC id {}, own stack, worker ready)",
+                idx + 1,
+                AP_IDS[idx].load(Ordering::Acquire)
+            );
+        } else {
+            break;
+        }
+    }
+    if APS_ONLINE.load(Ordering::Acquire) > 1 {
+        crate::kprintln!(
+            "[pc] SMP: {} cores online (boot core + {} AP workers ready)",
+            cores_running(),
+            APS_ONLINE.load(Ordering::Acquire)
+        );
+    }
 }
 
-/// Core 1 starts here, in 64-bit mode on its own stack, interrupts off.
-extern "sysv64" fn ap_main() -> ! {
+fn ap_init_common() {
     cpu::load_gdt_ap();
     if crate::mmu::nx() {
-        crate::mmu::nx_here(); // the kernel's tables hold NX bits: reserved on this core until NXE
+        crate::mmu::nx_here();
     }
-    // from the start-up copy to the kernel's own top-level table (same entries, but later
-    // changes to the kernel's table are seen here too)
-    // SAFETY: both tables map the kernel 1:1 the same way, so execution continues unchanged.
+    // SAFETY: both CR3 tables map the kernel identically.
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) crate::mmu::root(), options(nostack)) };
-    crate::mmu::pat_init(); // the same PAT as core 0 (its screen pages are WC: every core must agree)
+    crate::mmu::pat_init();
     cpu::lapic_enable_here();
-    AP_ID.store(cpu::lapic_id(), Ordering::Relaxed);
-    UP.store(true, Ordering::Release);
-    crate::kprintln!("[core 1] online (local APIC id {}, own stack, the kernel's page tables)", cpu::lapic_id());
+}
 
-    // 1. drain the job queue
+extern "sysv64" fn ap_main() -> ! {
+    ap_init_common();
+    let id = cpu::lapic_id();
+    AP_IDS[0].store(id, Ordering::Release);
+    AP_READY[0].store(true, Ordering::Release);
+    AP_ID.store(id, Ordering::Relaxed);
+    APS_ONLINE.store(1, Ordering::Release);
+    UP.store(true, Ordering::Release);
+    crate::kprintln!("[core 1] online (local APIC id {}, own stack, the kernel's page tables)", id);
+
     loop {
         let taken = JOB_TAKEN.load(Ordering::Acquire);
         if taken < JOB_PUSHED.load(Ordering::Acquire) {
             if JOB_TAKEN.compare_exchange(taken, taken + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                let id = taken as u64 + 1;
-                JOB_SUM.fetch_add(id * id + id, Ordering::AcqRel);
+                let n = taken as u64 + 1;
+                JOB_SUM.fetch_add(n * n + n, Ordering::AcqRel);
                 JOBS_DONE.fetch_add(1, Ordering::Release);
             }
         } else if SHUTDOWN.load(Ordering::Acquire) {
@@ -303,11 +397,9 @@ extern "sysv64" fn ap_main() -> ! {
         core::hint::spin_loop();
     }
 
-    // 2. this core's own scheduler: thread A runs here, thread B waits in a prepared frame,
-    // and core 1's local-APIC timer switches between them (`core1_tick`)
     // SAFETY: core 1 only; core 0 never touches THREADS.
     unsafe {
-        let top = core::ptr::addr_of!(THREAD_B_STACK) as u64 + core::mem::size_of::<Stack>() as u64;
+        let top = CORE1_TB_TOP.load(Ordering::Acquire);
         let mut f: TrapFrame = core::mem::zeroed();
         f.rip = thread_b as usize as u64;
         f.cs = cpu::KERNEL_CS as u64;
@@ -324,17 +416,30 @@ extern "sysv64" fn ap_main() -> ! {
     thread_a()
 }
 
+extern "sysv64" fn ap_worker_entry() -> ! {
+    ap_init_common();
+    let idx = (BOOT_AP_IDX.load(Ordering::Acquire) as usize).min(MAX_APS - 1);
+    let id = cpu::lapic_id();
+    AP_IDS[idx].store(id, Ordering::Release);
+    AP_READY[idx].store(true, Ordering::Release);
+    cpu::lapic_timer_start(0x2_0000);
+    cpu::sti();
+    ap_worker_loop(idx)
+}
+
 static mut THREADS: [TrapFrame; 2] = [unsafe { core::mem::zeroed() }; 2];
 static mut CUR: usize = 0;
 
 fn thread_a() -> ! {
     for n in 1..=3 {
         crate::kprintln!("[core 1] thread A tick {}", n);
-        cpu::hlt(); // the next timer interrupt may hand the core to thread B
-    }
-    loop {
         cpu::hlt();
     }
+    THREAD_A_DONE.store(true, Ordering::Release);
+    while !(THREAD_B_DONE.load(Ordering::Acquire) && CORE1_DEMO_DONE.load(Ordering::Acquire)) {
+        cpu::hlt();
+    }
+    ap_worker_loop(0)
 }
 
 extern "sysv64" fn thread_b() -> ! {
@@ -342,34 +447,78 @@ extern "sysv64" fn thread_b() -> ! {
         crate::kprintln!("[core 1] thread B tick {}", n);
         cpu::hlt();
     }
+    THREAD_B_DONE.store(true, Ordering::Release);
+    while !(THREAD_A_DONE.load(Ordering::Acquire) && CORE1_DEMO_DONE.load(Ordering::Acquire)) {
+        cpu::hlt();
+    }
+    ap_worker_loop(0)
+}
+
+fn mix64_chunk(c: u32, seed: u64) -> u64 {
+    let mut z = seed ^ (c as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..4096 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+    }
+    z
+}
+
+fn drain_parallel_one(ap_idx: Option<usize>) -> bool {
+    if !PAR_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let total = PAR_TOTAL.load(Ordering::Acquire);
+    let c = PAR_NEXT.fetch_add(1, Ordering::AcqRel);
+    if c >= total {
+        return false;
+    }
+    let val = mix64_chunk(c, PAR_SEED.load(Ordering::Acquire));
+    PAR_ACCUM.fetch_xor(val, Ordering::AcqRel);
+    if let Some(i) = ap_idx {
+        AP_JOBS[i].fetch_add(1, Ordering::Relaxed);
+    }
+    PAR_DONE.fetch_add(1, Ordering::Release);
+    true
+}
+
+fn ap_worker_loop(idx: usize) -> ! {
     loop {
+        while drain_parallel_one(Some(idx)) {}
         cpu::hlt();
     }
 }
 
-/// Core 1's timer interrupt: save the running thread's frame, resume the other.
-pub fn core1_tick(f: &mut TrapFrame) {
-    // SAFETY: core 1 only, in its interrupt handler.
-    unsafe {
-        THREADS[CUR] = *f;
-        CUR ^= 1;
-        *f = THREADS[CUR];
+/// AP local-APIC timer handler: finishes Core 1's 2-thread demo then counts AP ticks.
+pub fn ap_tick(f: &mut TrapFrame) {
+    let idx = ap_index_here();
+    AP_TICKS[idx].fetch_add(1, Ordering::Relaxed);
+    if idx == 0 && !(THREAD_A_DONE.load(Ordering::Acquire) && THREAD_B_DONE.load(Ordering::Acquire)) {
+        // SAFETY: core 1 only, in its timer interrupt during the startup demo.
+        unsafe {
+            THREADS[CUR] = *f;
+            CUR ^= 1;
+            *f = THREADS[CUR];
+        }
     }
 }
 
-/// TLB shootdown for a memory-type change (D1, architect's condition 3): asked / done counts.
-static FLUSH_ASKED: AtomicU32 = AtomicU32::new(0);
-static FLUSH_DONE: AtomicU32 = AtomicU32::new(0);
-
-/// True when every other core can be asked to flush now: no other core runs, or core 1's
-/// scheduler is up (it takes interrupts). False while core 1 is still starting.
-pub fn can_flush_others() -> bool {
-    !UP.load(Ordering::Acquire) || (CORE1_READY.load(Ordering::Acquire) && !on_core1())
+/// Legacy alias for callers naming Core 1's timer tick.
+#[allow(dead_code)]
+pub fn core1_tick(f: &mut TrapFrame) {
+    ap_tick(f);
 }
 
-/// After a change of memory type in the kernel's tables: ask core 1 by IPI to drain its WC
-/// buffers, write back its caches and reload CR3, and wait (up to 0.2 s) until it has. True
-/// when no other core runs or it answered.
+static FLUSH_ASKED: AtomicU32 = AtomicU32::new(0);
+static FLUSH_DONE: AtomicU32 = AtomicU32::new(0);
+static FLUSH_PENDING_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// True when all online APs can safely handle TLB shootdowns.
+pub fn can_flush_others() -> bool {
+    !UP.load(Ordering::Acquire) || (CORE1_READY.load(Ordering::Acquire) && !on_ap())
+}
+
+/// Ask all woken APs to drain WC buffers, write back caches, and reload CR3.
 pub fn flush_others() -> bool {
     if !UP.load(Ordering::Acquire) {
         return true;
@@ -377,38 +526,57 @@ pub fn flush_others() -> bool {
     if !can_flush_others() {
         return false;
     }
-    let want = FLUSH_ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-    cpu::send_ipi(AP_ID.load(Ordering::Relaxed), IPI_VECTOR);
+    let n = (APS_ONLINE.load(Ordering::Acquire) as usize).clamp(1, MAX_APS);
+    let mask = ((1u64 << n) - 1) as u32;
+    FLUSH_PENDING_MASK.store(mask, Ordering::Release);
+    FLUSH_ASKED.fetch_add(1, Ordering::AcqRel);
+    for i in 0..n {
+        if AP_READY[i].load(Ordering::Acquire) || i == 0 {
+            let apic = AP_IDS[i].load(Ordering::Acquire);
+            if apic != u32::MAX {
+                cpu::send_ipi(apic, IPI_VECTOR);
+            }
+        }
+    }
     let (t0, hz) = (crate::timer::cycles(), crate::timer::hz().max(1));
-    while FLUSH_DONE.load(Ordering::Acquire) < want && crate::timer::cycles() - t0 < hz / 5 {
+    while FLUSH_PENDING_MASK.load(Ordering::Acquire) != 0 && crate::timer::cycles().saturating_sub(t0) < hz / 5 {
         core::hint::spin_loop();
     }
-    FLUSH_DONE.load(Ordering::Acquire) >= want
+    if FLUSH_PENDING_MASK.load(Ordering::Acquire) == 0 {
+        FLUSH_DONE.fetch_add(1, Ordering::AcqRel);
+        true
+    } else {
+        false
+    }
 }
 
-/// Cores running now: the boot core, plus core 1 once it is online (after its `pat_init`).
+/// Total CPU cores running now (BSP + all woken APs).
 pub fn cores_running() -> u64 {
-    1 + UP.load(Ordering::Acquire) as u64
+    1 + APS_ONLINE.load(Ordering::Acquire) as u64
 }
 
-/// Shootdowns core 1 has done (`screen wc on|off` reports it).
+/// Completed cross-core TLB/WC shootdown barriers.
 pub fn flushes_done() -> u32 {
     FLUSH_DONE.load(Ordering::Acquire)
 }
 
-/// An inter-processor interrupt on core 1: a TLB shootdown, a message to answer, or a plain
-/// signal to report. IPIs merge: one interrupt can carry a shootdown and a signal, and after a
-/// shootdown with no mail this returns without counting the signal, so IPIS is not a count of
-/// IPIs sent; never build a counter on it (architect's D1d).
+/// Inter-processor interrupt handler on each woken AP.
 pub fn ipi() {
-    let asked = FLUSH_ASKED.load(Ordering::Acquire);
-    if FLUSH_DONE.load(Ordering::Relaxed) < asked {
-        // SAFETY: drain WC buffers, write back caches, drop every cached translation.
+    let idx = ap_index_here();
+    let bit = 1u32 << idx;
+    if FLUSH_PENDING_MASK.load(Ordering::Acquire) & bit != 0 {
+        // SAFETY: drain WC buffers, write back caches, reload CR3.
         unsafe { core::arch::asm!("sfence", "wbinvd", "mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack)) };
-        FLUSH_DONE.store(asked, Ordering::Release);
-        if MAIL.load(Ordering::Acquire) == 0 {
+        FLUSH_PENDING_MASK.fetch_and(!bit, Ordering::AcqRel);
+        if idx != 0 || (CORE1_DEMO_DONE.load(Ordering::Acquire) && MAIL.load(Ordering::Acquire) == 0) {
             return;
         }
+    }
+    if idx != 0 {
+        return;
+    }
+    if CORE1_DEMO_DONE.load(Ordering::Acquire) && MAIL.load(Ordering::Acquire) == 0 {
+        return;
     }
     let n = IPIS.load(Ordering::Relaxed) + 1;
     let msg = MAIL.swap(0, Ordering::AcqRel);
@@ -420,4 +588,99 @@ pub fn ipi() {
         crate::kprintln!("[core 1] SGI from core 0 ({}): an x86 IPI, vector {:#x}", n, IPI_VECTOR);
     }
     IPIS.store(n, Ordering::Release);
+}
+
+/// Execute `chunks` CPU-bound mix64 tasks across BSP and all online APs, verifying against single-core reference.
+pub fn parallel_mix64_bench(chunks: u32) -> (u64, u64, u64) {
+    if chunks == 0 {
+        return (0, 0, 0);
+    }
+    let seed = 0x517c_c1b7_2722_0a95u64;
+    let n_aps = (APS_ONLINE.load(Ordering::Acquire) as usize).min(MAX_APS);
+    let mut ap_before = 0u64;
+    for i in 0..n_aps {
+        ap_before += AP_JOBS[i].load(Ordering::Acquire);
+    }
+
+    PAR_SEED.store(seed, Ordering::Release);
+    PAR_TOTAL.store(chunks, Ordering::Release);
+    PAR_NEXT.store(0, Ordering::Release);
+    PAR_ACCUM.store(0, Ordering::Release);
+    PAR_DONE.store(0, Ordering::Release);
+    PAR_ACTIVE.store(true, Ordering::Release);
+
+    for i in 0..n_aps {
+        if AP_READY[i].load(Ordering::Acquire) {
+            let apic = AP_IDS[i].load(Ordering::Acquire);
+            if apic != u32::MAX {
+                cpu::send_ipi(apic, IPI_VECTOR);
+            }
+        }
+    }
+
+    // Give APs a brief head start so QEMU TCG multi-core workers claim work alongside BSP.
+    if n_aps > 0 {
+        crate::timer::busywait_ms(2);
+    }
+    while drain_parallel_one(None) {}
+    while PAR_DONE.load(Ordering::Acquire) < chunks {
+        core::hint::spin_loop();
+    }
+    PAR_ACTIVE.store(false, Ordering::Release);
+
+    let got = PAR_ACCUM.load(Ordering::Acquire);
+    let expected = (0..chunks).fold(0u64, |acc, c| acc ^ mix64_chunk(c, seed));
+    let mut ap_after = 0u64;
+    for i in 0..n_aps {
+        ap_after += AP_JOBS[i].load(Ordering::Acquire);
+    }
+    (got, expected, ap_after.saturating_sub(ap_before))
+}
+
+/// Shell command: `smp [status|bench]`.
+pub fn cmd(args: &str) {
+    let sub = args.trim();
+    if sub == "bench" {
+        let chunks = 64u32;
+        let t0 = crate::timer::cycles();
+        let (got, expected, ap_jobs) = parallel_mix64_bench(chunks);
+        let us = crate::timer::cycles().saturating_sub(t0) * 1_000_000 / crate::timer::hz().max(1);
+        let n_aps = (APS_ONLINE.load(Ordering::Acquire) as usize).min(MAX_APS);
+        for i in 0..n_aps {
+            crate::kprintln!(
+                "[smp] worker AP{}: apic={} total_jobs={} ticks={}",
+                i + 1,
+                AP_IDS[i].load(Ordering::Acquire),
+                AP_JOBS[i].load(Ordering::Acquire),
+                AP_TICKS[i].load(Ordering::Acquire)
+            );
+        }
+        crate::kprintln!(
+            "[smp] bench: cores={} chunks={} ap_jobs={} time_us={} PARALLEL_CHECKSUM_OK={}",
+            cores_running(),
+            chunks,
+            ap_jobs,
+            us,
+            if got == expected { 1 } else { 0 }
+        );
+        return;
+    }
+    let n_aps = (APS_ONLINE.load(Ordering::Acquire) as usize).min(MAX_APS);
+    crate::kprintln!(
+        "[smp] cores={} (BSP apic={}, APs online={}, flushes={})",
+        cores_running(),
+        BSP_ID.load(Ordering::Acquire),
+        n_aps,
+        flushes_done()
+    );
+    for i in 0..n_aps {
+        crate::kprintln!(
+            "[smp] AP{}: apic={} ready={} jobs={} ticks={}",
+            i + 1,
+            AP_IDS[i].load(Ordering::Acquire),
+            AP_READY[i].load(Ordering::Acquire),
+            AP_JOBS[i].load(Ordering::Acquire),
+            AP_TICKS[i].load(Ordering::Acquire)
+        );
+    }
 }
