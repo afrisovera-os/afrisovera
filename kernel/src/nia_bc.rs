@@ -593,6 +593,35 @@ impl CompiledModule {
         })
     }
 
+    /// Read-only accessors for AOT backends (Wave 18 W18-C1).
+    pub fn code(&self) -> &[Inst] {
+        &self.code
+    }
+
+    pub fn consts(&self) -> &[i64] {
+        &self.consts
+    }
+
+    pub fn targets(&self) -> &[BrTarget] {
+        &self.targets
+    }
+
+    pub fn funcs(&self) -> &[FnMeta] {
+        &self.funcs
+    }
+
+    pub fn import_count(&self) -> usize {
+        self.import_count
+    }
+
+    pub fn import_sigs(&self) -> &[(u16, u16)] {
+        &self.import_sigs
+    }
+
+    pub fn types(&self) -> &[(u16, u16)] {
+        &self.types
+    }
+
     /// Corrupt a branch target inside host tests only, proving a trap cleanly fires with no panic.
     pub fn corrupt_target_for_test(&mut self, bad_pc: u32, bad_drop: u16) {
         if let Some(t) = self.targets.first_mut() {

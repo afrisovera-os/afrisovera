@@ -414,6 +414,94 @@ pub fn map_user_prot_in(root: u64, va: u64, pa: u64, write: bool, exec: bool) ->
     }
 }
 
+/// Supervisor-only canonical high-half window (PML4[272], 16 MiB) reserved for W^X native AOT code.
+pub const AOT_VA_BASE: u64 = 0xFFFF_8800_0000_0000;
+/// Exclusive upper bound of the supervisor W^X AOT virtual window.
+pub const AOT_VA_END: u64 = AOT_VA_BASE + (16 << 20);
+
+/// Map one supervisor-only 4 KiB page at `va` (`>= AOT_VA_BASE`, `< AOT_VA_END`) with strict W^X enforcement:
+/// refuses `write && exec` simultaneously, sets `NX` whenever `!exec && nx()`, and flushes the TLB entry.
+pub fn map_kernel_aot(va: u64, pa: u64, write: bool, exec: bool) -> bool {
+    if (write && exec) || va < AOT_VA_BASE || va >= AOT_VA_END {
+        return false;
+    }
+    let page_va = va & !0xFFF;
+    match entry_in(root(), page_va, 1, false) {
+        Some(e) => {
+            let nx_bit = if !exec && nx() { NX } else { 0 };
+            *e = (pa & ADDR) | PRESENT | if write { WRITE } else { 0 } | nx_bit;
+            // SAFETY: invlpg only drops a TLB entry for this supervisor AOT page.
+            unsafe { asm!("invlpg [{}]", in(reg) page_va, options(nostack, preserves_flags)) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Return `(writable, executable)` for a mapped supervisor AOT 4 KiB page, or `None` if unmapped.
+pub fn kernel_aot_flags(va: u64) -> Option<(bool, bool)> {
+    if va < AOT_VA_BASE || va >= AOT_VA_END {
+        return None;
+    }
+    let mut t = root();
+    for l in (1..=4).rev() {
+        let e = table(t)[index(va, l)];
+        if e & PRESENT == 0 {
+            return None;
+        }
+        if l == 1 {
+            return Some((e & WRITE != 0, e & NX == 0));
+        }
+        if e & HUGE != 0 {
+            return None;
+        }
+        t = e & ADDR;
+    }
+    None
+}
+
+/// Unmap a supervisor AOT 4 KiB page and reclaim any empty intermediate PD/PDPT/PT tables so callers
+/// observe zero net frame allocation after release.
+pub fn unmap_kernel_aot(va: u64) -> Option<u64> {
+    if va < AOT_VA_BASE || va >= AOT_VA_END {
+        return None;
+    }
+    let page_va = va & !0xFFF;
+    let r = root();
+    let mut path = [(0u64, 0usize); 3];
+    let mut t = r;
+    for step in 0..3 {
+        let lvl = 4 - step as u32;
+        let idx = index(page_va, lvl);
+        let e = table(t)[idx];
+        if e & PRESENT == 0 || e & HUGE != 0 {
+            return None;
+        }
+        path[step] = (t, idx);
+        t = e & ADDR;
+    }
+    let pt_idx = index(page_va, 1);
+    let pte = &mut table(t)[pt_idx];
+    if *pte & PRESENT == 0 {
+        return None;
+    }
+    let pa = *pte & ADDR;
+    *pte = 0;
+    // SAFETY: invlpg drops the TLB translation for this unmapped supervisor AOT page.
+    unsafe { asm!("invlpg [{}]", in(reg) page_va, options(nostack, preserves_flags)) };
+    let mut child_pa = t;
+    for &(parent_pa, parent_idx) in path.iter().rev() {
+        if table(child_pa).iter().all(|&entry| entry == 0) {
+            table(parent_pa)[parent_idx] = 0;
+            frame::free(child_pa as usize);
+            child_pa = parent_pa;
+        } else {
+            break;
+        }
+    }
+    Some(pa)
+}
+
 /// The physical frame behind the ring-3 page `va` in the space `root` (Daraja's fproc_read and fproc_write copy
 /// through the kernel's 1:1 map). None when `va` is not mapped for ring 3 there.
 pub fn user_frame_in(root: u64, va: u64) -> Option<u64> {

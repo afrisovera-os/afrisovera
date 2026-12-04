@@ -34,13 +34,18 @@ grade() { # grade <serial_log>
 
     grep -aqE '^\[desk\] files: sort=size$' <<< "$S" || _f "clicking Files Size header did not log sort=size"
     grep -aqE '^\[desk\] files: selected snap_ui\.png$' <<< "$S" || _f "Files did not select snap_ui.png for inline thumbnail preview"
+    grep -aqE '^\[desk\] files: search=snap \(1 match\)$' <<< "$S" || _f "Files search did not match snap_ui.png"
+    grep -aqE '^\[desk\] files: search=clear \([0-9]+ match\)$' <<< "$S" || _f "Files search clear did not restore listing"
+
+    grep -aqE '^\[kazi\] prio #1=true$' <<< "$S" || _f "Kazi GUI per-row prio toggle failed"
+    grep -aqE '^\[kazi\] removed #1$' <<< "$S" || _f "Kazi GUI per-row delete failed"
 
     grep -aqE '^\[desk\] resized settings to (5[6-9][0-9]|[6-9][0-9][0-9]|[1-9][0-9]{3,})x[0-9]+$' <<< "$S" \
         || _f "live 4-edge resize did not widen Settings to >= 560 px"
     grep -aqE '^\[desk\] settings: wallpaper off$' <<< "$S" || _f "2-column Settings left column click did not toggle wallpaper"
 
-    [ "$(grep -acE '^\[desk\] verify: 0 of [0-9]+ rows differ' <<< "$S")" -ge 7 ] \
-        || _f "expected at least 7 clean desk verify passes"
+    [ "$(grep -acE '^\[desk\] verify: 0 of [0-9]+ rows differ' <<< "$S")" -ge 10 ] \
+        || _f "expected at least 10 clean desk verify passes"
     grep -aqE '^\[desk\] verify: [1-9][0-9]* of ' <<< "$S" && _f "desk verify reported stale rows"
 
     f_base="$(grep -aE '^TAG_F_BASE used=[0-9]+' <<< "$S" | head -1 | sed -nE 's/.*used=([0-9]+).*/\1/p')"
@@ -80,14 +85,23 @@ TAG_F_PICHA used=1350
 TAG_F_FILES_PRE used=1350
 [desk] files: selected snap_ui.png
 [desk] verify: 0 of 800 rows differ after a full redraw (5 partial frame(s) drawn before it)
+[desk] files: search=snap (1 match)
+[desk] verify: 0 of 800 rows differ after a full redraw (6 partial frame(s) drawn before it)
+[desk] files: search=clear (2 match)
 [desk] close files
 TAG_F_FILES_POST used=1350
 [desk] open settings
 [desk] resized settings to 600x300
-[desk] verify: 0 of 800 rows differ after a full redraw (6 partial frame(s) drawn before it)
+[desk] verify: 0 of 800 rows differ after a full redraw (7 partial frame(s) drawn before it)
 [desk] settings: wallpaper off
 [desk] open terminal
-[desk] verify: 0 of 800 rows differ after a full redraw (7 partial frame(s) drawn before it)'
+[desk] verify: 0 of 800 rows differ after a full redraw (8 partial frame(s) drawn before it)
+[kazi] open
+[kazi] verify
+[desk] verify: 0 of 800 rows differ after a full redraw (9 partial frame(s) drawn before it)
+[kazi] prio #1=true
+[kazi] removed #1
+[desk] verify: 0 of 800 rows differ after a full redraw (10 partial frame(s) drawn before it)'
 
 selftest() {
     local D pass=0 bad=0
@@ -110,6 +124,9 @@ selftest() {
     arm undo-missing red "$(grep -v 'undone (120x90)' <<< "$GOOD")"
     arm zoom-missing red "$(grep -v 'zoom=2x' <<< "$GOOD")"
     arm sort-missing red "$(grep -v 'sort=size' <<< "$GOOD")"
+    arm files-search-missing red "$(grep -v 'search=snap' <<< "$GOOD")"
+    arm kazi-prio-missing red "$(grep -v 'prio #1=true' <<< "$GOOD")"
+    arm kazi-del-missing red "$(grep -v 'removed #1' <<< "$GOOD")"
     arm thumb-leak red "$(sed 's/TAG_F_FILES_POST used=1350/TAG_F_FILES_POST used=1358/' <<< "$GOOD")"
     arm picha-leak red "$(sed 's/TAG_F_PICHA used=1350/TAG_F_PICHA used=1354/' <<< "$GOOD")"
     arm settings-narrow red "$(sed 's/resized settings to 600x300/resized settings to 420x300/' <<< "$GOOD")"
@@ -267,6 +284,9 @@ frames_used("TAG_F_FILES_PRE")
 cmd(f"desk tap {wx + 60} {wy + 26 + 22 + 8}")
 cmd("desk select snap_ui.png")
 cmd("desk verify")
+cmd("desk files search snap")
+cmd("desk verify")
+cmd("desk files search clear")
 cmd("desk close files")
 frames_used("TAG_F_FILES_POST")
 
@@ -295,6 +315,22 @@ cmd(f"desk tap {sx2 + 1 + 14 + col_w - 20} {sy2 + 26 + 165}")
 # 5. Terminal open + clean verify
 cmd("desk open terminal")
 cmd("desk verify")
+
+# 6. Kazi Task Notes GUI CRUD (inline bar + per-row ! prio & X delete)
+cmd("tasks add GUI Task")
+cmd("tasks open")
+cmd("desk verify")
+kp = cmd("tasks probe").decode("utf-8", errors="replace")
+km = re.search(r"row0_prio=(-?\d+),(-?\d+) row0_del=(-?\d+),(-?\d+) input=(-?\d+),(-?\d+) prio=(-?\d+),(-?\d+)", kp)
+if not km:
+    raise RuntimeError(f"failed to parse tasks probe from: {kp!r}")
+kpx, kpy, kdx, kdy, kix, kiy, kfx, kfy = (int(v) for v in km.groups())
+cmd(f"desk tap {kix} {kiy}")
+cmd(f"desk tap {kfx} {kfy}")
+cmd(f"desk tap {kpx} {kpy}")
+cmd(f"desk tap {kdx} {kdy}")
+cmd("desk verify")
+cmd("tasks close")
 cmd("poweroff")
 s.close()
 PYEOF
@@ -302,7 +338,7 @@ PYRC=$?
 kill "$QPID" 2> /dev/null || true
 wait "$QPID" 2> /dev/null || true
 
-grep -aE '^\[gui\]|^\[desk\]|^\[picha\]|^TAG_F_|PANIC|panicked' "$W/serial.log" | sed 's/^/  | /'
+grep -aE '^\[gui\]|^\[desk\]|^\[picha\]|^\[kazi\]|^TAG_F_|PANIC|panicked' "$W/serial.log" | sed 's/^/  | /'
 if [ "$PYRC" -ne 0 ]; then
     echo "  harness error pyrc=$PYRC (logs in $W)"
     echo "PC UI POLISH TEST FAILED"

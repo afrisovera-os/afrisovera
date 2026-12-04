@@ -34,6 +34,18 @@ pub enum TextAlign {
     Right,
 }
 
+/// Flexbox justify-content modes.
+pub const JUSTIFY_START: u8 = 0;
+pub const JUSTIFY_CENTER: u8 = 1;
+pub const JUSTIFY_END: u8 = 2;
+pub const JUSTIFY_BETWEEN: u8 = 3;
+
+/// Flexbox align-items modes.
+pub const ALIGN_STRETCH: u8 = 0;
+pub const ALIGN_CENTER: u8 = 1;
+pub const ALIGN_END: u8 = 2;
+pub const ALIGN_START: u8 = 3;
+
 /// Computed box style (all sizes in logical pixels, colors in `0xAARRGGBB`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Style {
@@ -42,6 +54,7 @@ pub struct Style {
     pub text_align: TextAlign,
     pub fg: u32,
     pub bg: u32,           // alpha == 0 means transparent
+    pub bg_grad: u32,      // alpha != 0 means linear-gradient end color
     pub border_col: u32,   // alpha == 0 means no border
     pub border_w: u8,
     pub cap_px: u8,        // vector.rs cap height (4..=45)
@@ -55,14 +68,23 @@ pub struct Style {
     pub mar_bottom: u16,
     pub mar_left: u16,
     pub mar_right: u16,
+    pub mar_left_auto: bool,
+    pub mar_right_auto: bool,
     pub gap: u16,
     pub radius: u8,
     pub width_px: u16,
+    pub max_width_px: u16,
+    pub min_width_px: u16,
+    pub min_height_px: u16,
     pub width_pct: u8,
     pub width_calc_px: i16,
     pub grid_cols: u8,
     pub grid_min_px: u16,
     pub flex_wrap: bool,
+    pub justify: u8,
+    pub align_items: u8,
+    pub flex_grow: u8,
+    pub shadow: bool,
 }
 
 impl Style {
@@ -73,6 +95,7 @@ impl Style {
             text_align: TextAlign::Left,
             fg: 0xFF_1E_1B_18,
             bg: 0x00_00_00_00,
+            bg_grad: 0x00_00_00_00,
             border_col: 0x00_00_00_00,
             border_w: 0,
             cap_px: 12,
@@ -86,14 +109,23 @@ impl Style {
             mar_bottom: 0,
             mar_left: 0,
             mar_right: 0,
+            mar_left_auto: false,
+            mar_right_auto: false,
             gap: 6,
             radius: 0,
             width_px: 0,
+            max_width_px: 0,
+            min_width_px: 0,
+            min_height_px: 0,
             width_pct: 0,
             width_calc_px: 0,
             grid_cols: 0,
             grid_min_px: 0,
             flex_wrap: false,
+            justify: JUSTIFY_START,
+            align_items: ALIGN_STRETCH,
+            flex_grow: 0,
+            shadow: false,
         }
     }
 
@@ -842,6 +874,34 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
         }
     } else if eq_ic(prop, b"flex-wrap") {
         s.flex_wrap = !eq_ic(val, b"nowrap");
+    } else if eq_ic(prop, b"justify-content") {
+        if eq_ic(val, b"center") {
+            s.justify = JUSTIFY_CENTER;
+        } else if eq_ic(val, b"flex-end") || eq_ic(val, b"end") || eq_ic(val, b"right") {
+            s.justify = JUSTIFY_END;
+        } else if eq_ic(val, b"space-between") || eq_ic(val, b"space-around") || eq_ic(val, b"space-evenly") {
+            s.justify = JUSTIFY_BETWEEN;
+        } else {
+            s.justify = JUSTIFY_START;
+        }
+    } else if eq_ic(prop, b"align-items") {
+        if eq_ic(val, b"center") {
+            s.align_items = ALIGN_CENTER;
+        } else if eq_ic(val, b"flex-end") || eq_ic(val, b"end") {
+            s.align_items = ALIGN_END;
+        } else if eq_ic(val, b"flex-start") || eq_ic(val, b"start") {
+            s.align_items = ALIGN_START;
+        } else {
+            s.align_items = ALIGN_STRETCH;
+        }
+    } else if eq_ic(prop, b"flex") || eq_ic(prop, b"flex-grow") {
+        if let Some(first) = val.split(|&b| b.is_ascii_whitespace()).find(|t| !t.is_empty()) {
+            if let Some(g) = parse_uint(first) {
+                s.flex_grow = g.min(8) as u8;
+            }
+        }
+    } else if eq_ic(prop, b"box-shadow") {
+        s.shadow = !eq_ic(val, b"none") && !eq_ic(val, b"0");
     } else if eq_ic(prop, b"text-align") {
         if eq_ic(val, b"center") {
             s.text_align = TextAlign::Center;
@@ -854,9 +914,13 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
         if let Some(c) = parse_color(val) {
             s.fg = c;
         }
-    } else if eq_ic(prop, b"background-color") || eq_ic(prop, b"background") {
-        if let Some(c) = parse_color_in_val(val) {
+    } else if eq_ic(prop, b"background-color") || eq_ic(prop, b"background") || eq_ic(prop, b"background-image") {
+        if let Some((c0, c1)) = parse_linear_gradient(val) {
+            s.bg = c0;
+            s.bg_grad = c1;
+        } else if let Some(c) = parse_color_in_val(val) {
             s.bg = c;
+            s.bg_grad = 0;
         }
     } else if eq_ic(prop, b"border-color") {
         if let Some(c) = parse_color(val) {
@@ -897,7 +961,7 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
         s.bold = eq_ic(val, b"bold") || eq_ic(val, b"bolder") || parse_uint(val).map_or(false, |v| v >= 600);
     } else if eq_ic(prop, b"text-decoration") {
         s.underline = eq_ic(val, b"underline");
-    } else if eq_ic(prop, b"width") || eq_ic(prop, b"max-width") {
+    } else if eq_ic(prop, b"width") {
         if let Some((pct, px_adj)) = parse_calc_len(val) {
             s.width_pct = pct.unwrap_or(0);
             if pct.is_some() {
@@ -916,6 +980,22 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
             s.width_pct = 0;
             s.width_calc_px = 0;
         }
+    } else if eq_ic(prop, b"max-width") {
+        if let Some(px) = parse_px(val) {
+            s.max_width_px = px.min(2047);
+        } else if let Some(pct) = parse_percent(val) {
+            if s.width_pct == 0 && s.width_px == 0 {
+                s.width_pct = pct.min(100);
+            }
+        }
+    } else if eq_ic(prop, b"min-width") {
+        if let Some(px) = parse_px(val) {
+            s.min_width_px = px.min(2047);
+        }
+    } else if eq_ic(prop, b"min-height") {
+        if let Some(px) = parse_px(val) {
+            s.min_height_px = px.min(2047);
+        }
     } else if eq_ic(prop, b"padding") {
         let (t, r, b, l) = parse_box4(val);
         s.pad_top = t; s.pad_right = r; s.pad_bottom = b; s.pad_left = l;
@@ -928,16 +1008,29 @@ fn apply_one(prop: &[u8], val: &[u8], s: &mut Style) {
     } else if eq_ic(prop, b"padding-left") {
         if let Some(px) = parse_px(val) { s.pad_left = px.min(128); }
     } else if eq_ic(prop, b"margin") {
-        let (t, r, b, l) = parse_box4(val);
+        let (t, r, b, l, r_auto, l_auto) = parse_margin4(val);
         s.mar_top = t; s.mar_right = r; s.mar_bottom = b; s.mar_left = l;
+        s.mar_right_auto = r_auto; s.mar_left_auto = l_auto;
     } else if eq_ic(prop, b"margin-top") {
         if let Some(px) = parse_px(val) { s.mar_top = px.min(128); }
     } else if eq_ic(prop, b"margin-bottom") {
         if let Some(px) = parse_px(val) { s.mar_bottom = px.min(128); }
     } else if eq_ic(prop, b"margin-left") {
-        if let Some(px) = parse_px(val) { s.mar_left = px.min(128); }
+        if eq_ic(val, b"auto") {
+            s.mar_left = 0;
+            s.mar_left_auto = true;
+        } else if let Some(px) = parse_px(val) {
+            s.mar_left = px.min(128);
+            s.mar_left_auto = false;
+        }
     } else if eq_ic(prop, b"margin-right") {
-        if let Some(px) = parse_px(val) { s.mar_right = px.min(128); }
+        if eq_ic(val, b"auto") {
+            s.mar_right = 0;
+            s.mar_right_auto = true;
+        } else if let Some(px) = parse_px(val) {
+            s.mar_right = px.min(128);
+            s.mar_right_auto = false;
+        }
     } else if eq_ic(prop, b"gap") || eq_ic(prop, b"grid-gap") || eq_ic(prop, b"column-gap") || eq_ic(prop, b"row-gap") {
         if let Some(px) = parse_px(val) {
             s.gap = px.min(64);
@@ -1059,6 +1152,33 @@ pub fn eval_calc_px(raw: &[u8], basis_px: u16) -> Option<u16> {
     parse_px(raw)
 }
 
+fn parse_linear_gradient(val: &[u8]) -> Option<(u32, u32)> {
+    let pos = val.windows(16).position(|w| eq_ic(w, b"linear-gradient("))?;
+    let rest = &val[pos + 16..];
+    let mut c0: Option<u32> = None;
+    let mut c1: Option<u32> = None;
+    for part in rest.split(|&b| b == b',' || b == b')') {
+        let part = trim_ascii(part);
+        if part.is_empty() {
+            continue;
+        }
+        // Take first whitespace token in case of percentage stop like "#112233 0%"
+        let first = part.split(|&b| b.is_ascii_whitespace()).next().unwrap_or(part);
+        if let Some(c) = parse_color(first).or_else(|| parse_color(part)) {
+            if c0.is_none() {
+                c0 = Some(c);
+            } else {
+                c1 = Some(c);
+                break;
+            }
+        }
+    }
+    match (c0, c1) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    }
+}
+
 fn parse_color_in_val(val: &[u8]) -> Option<u32> {
     if let Some(c) = parse_color(val) {
         return Some(c);
@@ -1108,6 +1228,32 @@ fn parse_font_size(raw: &[u8]) -> Option<u16> {
         return Some(((pct as u16) * 14 / 100).max(8));
     }
     parse_px(s)
+}
+
+fn parse_margin4(val: &[u8]) -> (u16, u16, u16, u16, bool, bool) {
+    let mut vals = [0u16; 4];
+    let mut autos = [false; 4];
+    let mut count = 0usize;
+    for tok in val.split(|&b| b.is_ascii_whitespace()) {
+        if tok.is_empty() || count >= 4 {
+            continue;
+        }
+        if eq_ic(tok, b"auto") {
+            vals[count] = 0;
+            autos[count] = true;
+            count += 1;
+        } else if let Some(px) = parse_px(tok) {
+            vals[count] = px.min(128);
+            count += 1;
+        }
+    }
+    match count {
+        0 => (0, 0, 0, 0, false, false),
+        1 => (vals[0], vals[0], vals[0], vals[0], autos[0], autos[0]),
+        2 => (vals[0], vals[1], vals[0], vals[1], autos[1], autos[1]),
+        3 => (vals[0], vals[1], vals[2], vals[1], autos[1], autos[1]),
+        _ => (vals[0], vals[1], vals[2], vals[3], autos[1], autos[3]),
+    }
 }
 
 fn parse_box4(val: &[u8]) -> (u16, u16, u16, u16) {
@@ -1264,6 +1410,12 @@ pub fn parse_color(raw: &[u8]) -> Option<u32> {
     else if eq_ic(s, b"purple") { Some(0xFF_6A_38_8F) }
     else if eq_ic(s, b"teal") { Some(0xFF_1F_7A_7A) }
     else if eq_ic(s, b"maroon") { Some(0xFF_7A_1C_1C) }
+    else if eq_ic(s, b"indigo") { Some(0xFF_4F_46_E5) }
+    else if eq_ic(s, b"emerald") { Some(0xFF_10_B9_81) }
+    else if eq_ic(s, b"rose") { Some(0xFF_F4_3F_5E) }
+    else if eq_ic(s, b"sky") || eq_ic(s, b"cyan") { Some(0xFF_0E_A5_E9) }
+    else if eq_ic(s, b"violet") { Some(0xFF_8B_5C_F6) }
+    else if eq_ic(s, b"zinc") { Some(0xFF_52_52_5B) }
     else { None }
 }
 

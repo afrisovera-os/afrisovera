@@ -77,8 +77,8 @@ const EV_CLOSED: u32 = 4;
 const EV_POINTER: u32 = 5;
 const EV_SCROLL: u32 = 6;
 const PAYLOAD: u32 = (1 << 28) - 1;
-const RAW_HTML_MAX: usize = 64 * 1024;
-const EXT_CSS_MAX: usize = 64 * 1024;
+const RAW_HTML_MAX: usize = 256 * 1024;
+const EXT_CSS_MAX: usize = 128 * 1024;
 const MAX_READY_IMGS: usize = 16;
 
 const MAX_TABS: usize = 4;
@@ -294,10 +294,8 @@ struct State {
     window: bool,
     web2_mode: bool,
     cookies: cookie::CookieJar,
-    raw_html: [u8; RAW_HTML_MAX],
-    raw_len: usize,
-    ext_css: [u8; EXT_CSS_MAX],
-    ext_css_len: usize,
+    raw_html: alloc::vec::Vec<u8>,
+    ext_css: alloc::vec::Vec<u8>,
     gfx_ready_imgs: [(u16, u16, u16); MAX_READY_IMGS],
     gfx_n_ready: usize,
     gfx_uploaded_mask: u32,
@@ -380,10 +378,8 @@ extern "C" fn dira_main() -> ! {
         core::ptr::addr_of_mut!((*s).web2_mode).write(false);
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).cookies), 0, 1);
         (*s).cookies = cookie::CookieJar::new();
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).raw_html), 0, 1);
-        core::ptr::addr_of_mut!((*s).raw_len).write(0);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!((*s).ext_css), 0, 1);
-        core::ptr::addr_of_mut!((*s).ext_css_len).write(0);
+        core::ptr::addr_of_mut!((*s).raw_html).write(alloc::vec::Vec::new());
+        core::ptr::addr_of_mut!((*s).ext_css).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*s).gfx_ready_imgs).write([(0, 0, 0); MAX_READY_IMGS]);
         core::ptr::addr_of_mut!((*s).gfx_n_ready).write(0);
         core::ptr::addr_of_mut!((*s).gfx_uploaded_mask).write(0);
@@ -734,11 +730,11 @@ fn apply_js_result(res: js::JsResult, tag: &[u8]) -> bool {
     let mut changed = false;
     if res.changed && !res.html.is_empty() {
         let take = res.html.len().min(RAW_HTML_MAX);
-        s.raw_html[..take].copy_from_slice(&res.html[..take]);
-        s.raw_len = take;
+        s.raw_html.clear();
+        s.raw_html.extend_from_slice(&res.html[..take]);
         s.page.reset();
         s.html.start(false, s.resp.latin1);
-        s.html.feed(&mut s.page, &s.raw_html[..s.raw_len]);
+        s.html.feed(&mut s.page, &s.raw_html);
         s.html.finish(&mut s.page);
         s.gfx_dirty = true;
         changed = true;
@@ -756,20 +752,36 @@ fn apply_js_result(res: js::JsResult, tag: &[u8]) -> bool {
 fn run_loaded_scripts() {
     let s = b();
     s.js_rt.reset();
-    if !s.web2_mode || s.raw_len == 0 || !js::has_script_tag(&s.raw_html[..s.raw_len]) {
+    if !s.web2_mode || s.raw_html.is_empty() || !js::has_script_tag(&s.raw_html) {
         return;
     }
-    let src = s.raw_html[..s.raw_len].to_vec();
-    let res = js::run_page_scripts(&src, &mut s.js_rt);
+    let ext_srcs = if let Some(Loc::Net(base)) = s.loc {
+        let srcs = js::collect_script_srcs(&s.raw_html);
+        let mut fetched = alloc::vec::Vec::new();
+        for href in srcs {
+            if keys_say_stop() {
+                break;
+            }
+            if let Some(body) = fetch_subresource(Some(&base), &href, b"application/javascript, text/javascript, */*;q=0.1", 32 * 1024) {
+                fetched.push(body);
+            }
+        }
+        fetched
+    } else {
+        alloc::vec::Vec::new()
+    };
+    let ext_refs: alloc::vec::Vec<&[u8]> = ext_srcs.iter().map(|v| v.as_slice()).collect();
+    let src = s.raw_html.clone();
+    let res = js::run_page_scripts_with_external(&src, &ext_refs, &mut s.js_rt);
     let _ = apply_js_result(res, b"js");
 }
 
 fn run_onclick_handler(w: &mut Win, code: &[u8]) {
     let s = b();
-    if s.raw_len == 0 || code.is_empty() {
+    if s.raw_html.is_empty() || code.is_empty() {
         return;
     }
-    let src = s.raw_html[..s.raw_len].to_vec();
+    let src = s.raw_html.clone();
     let res = js::run_onclick(&src, code, &mut s.js_rt);
     if apply_js_result(res, b"onclick") {
         rewrap(w);
@@ -813,23 +825,21 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
                 Some(bytes) => {
                     s.page.reset();
                     let is_txt = n.ends_with(b".txt");
-                    s.raw_len = 0;
+                    s.raw_html.clear();
                     if n == b"home.html" {
                         let take = layout::START_PAGE_HTML.len().min(RAW_HTML_MAX);
-                        s.raw_html[..take].copy_from_slice(&layout::START_PAGE_HTML[..take]);
-                        s.raw_len = take;
+                        s.raw_html.extend_from_slice(&layout::START_PAGE_HTML[..take]);
                         s.page.title.clear();
-                        s.page.title.push(b"Dira 3.0");
+                        s.page.title.push(b"Dira 3.5");
                     } else if is_txt {
-                        push_raw_pre(&mut s.raw_html, &mut s.raw_len, bytes);
-                        finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
+                        push_raw_pre(&mut s.raw_html, bytes);
+                        finish_raw_pre(&mut s.raw_html);
                     } else {
                         let take = bytes.len().min(RAW_HTML_MAX);
-                        s.raw_html[..take].copy_from_slice(&bytes[..take]);
-                        s.raw_len = take;
+                        s.raw_html.extend_from_slice(&bytes[..take]);
                     }
                     s.html.start(is_txt, false);
-                    s.html.feed(&mut s.page, if n == b"home.html" { b"<h1>Dira 3.0</h1><p>Start page</p>" } else { bytes });
+                    s.html.feed(&mut s.page, if n == b"home.html" { b"<h1>Dira 3.5</h1><p>Start page</p>" } else { bytes });
                     s.html.finish(&mut s.page);
                     if n != b"home.html" && !is_txt {
                         run_loaded_scripts();
@@ -867,7 +877,7 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
             let hh = u.host.get();
             let _ = s.top_host.push(&hh[..hh.len().min(128)]);
         }
-        s.raw_len = 0;
+        s.raw_html.clear();
         s.loc = Some(Loc::Net(u));
         if u.https && !heap_room_for_https() {
             message_page(&[
@@ -992,7 +1002,7 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
             };
             let began = core::cell::Cell::new(false);
             let full_flag = core::cell::Cell::new(false);
-            let (resp, html, page, raw_html, raw_len) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html, &mut s.raw_len);
+            let (resp, html, page, raw_html) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html);
             let sink = |bytes: &[u8]| -> bool {
                 let mut full = false;
                 let mut each = |rr: &Resp, b2: &[u8]| {
@@ -1010,12 +1020,11 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
                         html.start(rr.kind == Kind::Text, rr.latin1);
                         began.set(true);
                     }
-                    if rr.kind == Kind::Html && *raw_len < RAW_HTML_MAX {
-                        let take = b2.len().min(RAW_HTML_MAX - *raw_len);
-                        raw_html[*raw_len..*raw_len + take].copy_from_slice(&b2[..take]);
-                        *raw_len += take;
+                    if rr.kind == Kind::Html && raw_html.len() < RAW_HTML_MAX {
+                        let take = b2.len().min(RAW_HTML_MAX - raw_html.len());
+                        raw_html.extend_from_slice(&b2[..take]);
                     } else if rr.kind == Kind::Text {
-                        push_raw_pre(raw_html, raw_len, b2);
+                        push_raw_pre(raw_html, b2);
                     }
                     html.feed(page, b2);
                     if page.cut {
@@ -1057,7 +1066,7 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
                     err = r;
                     break;
                 }
-                let (resp, html, page, raw_html, raw_len) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html, &mut s.raw_len);
+                let (resp, html, page, raw_html) = (&mut s.resp, &mut s.html, &mut s.page, &mut s.raw_html);
                 let mut full = false;
                 let mut sink = |rr: &Resp, bytes: &[u8]| {
                     if web2 && (rr.content_encoding != ContentEncoding::Identity || rr.kind == Kind::Other) {
@@ -1074,12 +1083,11 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
                         html.start(rr.kind == Kind::Text, rr.latin1);
                         started = true;
                     }
-                    if rr.kind == Kind::Html && *raw_len < RAW_HTML_MAX {
-                        let take = bytes.len().min(RAW_HTML_MAX - *raw_len);
-                        raw_html[*raw_len..*raw_len + take].copy_from_slice(&bytes[..take]);
-                        *raw_len += take;
+                    if rr.kind == Kind::Html && raw_html.len() < RAW_HTML_MAX {
+                        let take = bytes.len().min(RAW_HTML_MAX - raw_html.len());
+                        raw_html.extend_from_slice(&bytes[..take]);
                     } else if rr.kind == Kind::Text {
-                        push_raw_pre(raw_html, raw_len, bytes);
+                        push_raw_pre(raw_html, bytes);
                     }
                     html.feed(page, bytes);
                     if page.cut {
@@ -1188,8 +1196,8 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
             };
             if svg::looks_like_svg(&unpacked) {
                 let take = unpacked.len().min(RAW_HTML_MAX);
-                s.raw_html[..take].copy_from_slice(&unpacked[..take]);
-                s.raw_len = take;
+                s.raw_html.clear();
+                s.raw_html.extend_from_slice(&unpacked[..take]);
             }
             s.page.title.clear();
             s.page.title.push(b"Image");
@@ -1227,11 +1235,11 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
             s.html.start(s.resp.kind == Kind::Text, s.resp.latin1);
             if s.resp.kind == Kind::Html {
                 let take = unpacked.len().min(RAW_HTML_MAX);
-                s.raw_html[..take].copy_from_slice(&unpacked[..take]);
-                s.raw_len = take;
+                s.raw_html.clear();
+                s.raw_html.extend_from_slice(&unpacked[..take]);
             } else if s.resp.kind == Kind::Text {
-                push_raw_pre(&mut s.raw_html, &mut s.raw_len, &unpacked);
-                finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
+                push_raw_pre(&mut s.raw_html, &unpacked);
+                finish_raw_pre(&mut s.raw_html);
             }
             s.html.feed(&mut s.page, &unpacked);
             s.html.finish(&mut s.page);
@@ -1250,7 +1258,7 @@ fn load_req(start: Loc, start_method: Method, start_body: &[u8]) {
             if started {
                 s.html.finish(&mut s.page);
                 if s.resp.kind == Kind::Text {
-                    finish_raw_pre(&mut s.raw_html, &mut s.raw_len);
+                    finish_raw_pre(&mut s.raw_html);
                 }
             }
             if web2 {
@@ -1616,10 +1624,9 @@ fn draw_body(w: &Win) {
     }
 }
 
-fn push_raw_pre(dst: &mut [u8; RAW_HTML_MAX], len: &mut usize, bytes: &[u8]) {
-    if *len == 0 && RAW_HTML_MAX >= 16 {
-        dst[..5].copy_from_slice(b"<pre>");
-        *len = 5;
+fn push_raw_pre(dst: &mut alloc::vec::Vec<u8>, bytes: &[u8]) {
+    if dst.is_empty() && RAW_HTML_MAX >= 16 {
+        dst.extend_from_slice(b"<pre>");
     }
     let lim = RAW_HTML_MAX.saturating_sub(6);
     for &c in bytes {
@@ -1628,26 +1635,23 @@ fn push_raw_pre(dst: &mut [u8; RAW_HTML_MAX], len: &mut usize, bytes: &[u8]) {
             b'<' => b"&lt;",
             b'>' => b"&gt;",
             _ => {
-                if *len >= lim {
+                if dst.len() >= lim {
                     break;
                 }
-                dst[*len] = c;
-                *len += 1;
+                dst.push(c);
                 continue;
             }
         };
-        if *len + esc.len() > lim {
+        if dst.len() + esc.len() > lim {
             break;
         }
-        dst[*len..*len + esc.len()].copy_from_slice(esc);
-        *len += esc.len();
+        dst.extend_from_slice(esc);
     }
 }
 
-fn finish_raw_pre(dst: &mut [u8; RAW_HTML_MAX], len: &mut usize) {
-    if *len >= 5 && *len + 6 <= RAW_HTML_MAX && !dst[..*len].ends_with(b"</pre>") {
-        dst[*len..*len + 6].copy_from_slice(b"</pre>");
-        *len += 6;
+fn finish_raw_pre(dst: &mut alloc::vec::Vec<u8>) {
+    if dst.len() >= 5 && dst.len() + 6 <= RAW_HTML_MAX && !dst.ends_with(b"</pre>") {
+        dst.extend_from_slice(b"</pre>");
     }
 }
 
@@ -1661,7 +1665,7 @@ fn clear_kernel_images() {
         }
         s.gfx_uploaded_mask = 0;
     }
-    s.ext_css_len = 0;
+    s.ext_css.clear();
     s.gfx_n_ready = 0;
 }
 
@@ -1682,8 +1686,8 @@ fn draw_gfx(w: &Win) {
     if s.gfx_dirty || s.gfx_vw != vw {
         s.gfx_vw = vw;
         s.gfx_vh = vh;
-        let html_bytes: &[u8] = if s.raw_len > 0 { &s.raw_html[..s.raw_len] } else { layout::START_PAGE_HTML };
-        let css_slice = &s.ext_css[..s.ext_css_len];
+        let html_bytes: &[u8] = if !s.raw_html.is_empty() { &s.raw_html } else { layout::START_PAGE_HTML };
+        let css_slice = s.ext_css.as_slice();
         let ready = &s.gfx_ready_imgs[..s.gfx_n_ready];
         s.doc.parse_css_and_html(html_bytes, &[css_slice], ready, vw);
         s.gfx_dirty = false;
@@ -1944,12 +1948,11 @@ fn load_graphical_assets() {
         _ => None,
     };
 
-    let raw_len = s.raw_len;
     if let Some(ref base) = base_url {
-        if raw_len > 0 && s.ext_css_len == 0 {
+        if !s.raw_html.is_empty() && s.ext_css.is_empty() {
             let mut link_offs = [(0usize, 0usize); 4];
             let nlinks = {
-                let html = &s.raw_html[..raw_len];
+                let html = s.raw_html.as_slice();
                 let mut ptrs = [&b""[..]; 4];
                 let n = layout::Document::collect_stylesheets(html, &mut ptrs);
                 let base_ptr = html.as_ptr() as usize;
@@ -1967,21 +1970,19 @@ fn load_graphical_assets() {
                 let mut href_copy = alloc::vec::Vec::new();
                 href_copy.extend_from_slice(&s.raw_html[off..off + len]);
                 if let Some(css_bytes) = fetch_subresource(Some(base), &href_copy, b"text/css, */*;q=0.1", EXT_CSS_MAX) {
-                    let room = EXT_CSS_MAX.saturating_sub(s.ext_css_len);
+                    let room = EXT_CSS_MAX.saturating_sub(s.ext_css.len());
                     let take = css_bytes.len().min(room);
-                    s.ext_css[s.ext_css_len..s.ext_css_len + take].copy_from_slice(&css_bytes[..take]);
-                    s.ext_css_len += take;
-                    if s.ext_css_len < EXT_CSS_MAX {
-                        s.ext_css[s.ext_css_len] = b'\n';
-                        s.ext_css_len += 1;
+                    s.ext_css.extend_from_slice(&css_bytes[..take]);
+                    if s.ext_css.len() < EXT_CSS_MAX {
+                        s.ext_css.push(b'\n');
                     }
                 }
             }
         }
     }
 
-    let html_bytes: &[u8] = if raw_len > 0 { &s.raw_html[..raw_len] } else { layout::START_PAGE_HTML };
-    s.doc.parse_css_and_html(html_bytes, &[&s.ext_css[..s.ext_css_len]], &[], vw);
+    let html_bytes: &[u8] = if !s.raw_html.is_empty() { &s.raw_html } else { layout::START_PAGE_HTML };
+    s.doc.parse_css_and_html(html_bytes, &[&s.ext_css], &[], vw);
 
     let n_imgs = s.doc.nimages.min(MAX_READY_IMGS);
     let mut live_rgbx = 0usize;
@@ -2016,6 +2017,8 @@ fn load_graphical_assets() {
         };
         drop(payload);
         let Ok(dec) = decoded else { continue };
+        let max_img_w = vw.saturating_sub(layout::SCROLLBAR_W + 16).clamp(64, 1024);
+        let dec = img::fit_within(dec, max_img_w, 768);
         let px_bytes = (dec.width as usize).saturating_mul(dec.height as usize).saturating_mul(4);
         if live_rgbx.saturating_add(px_bytes) > 8 * 1024 * 1024 {
             continue;
@@ -2158,12 +2161,12 @@ fn save_active_tab() {
         let _ = ttl.push(&sh.get()[..sh.get().len().min(36)]);
     }
     let mut html_vec = alloc::vec::Vec::new();
-    if s.raw_len > 0 {
-        html_vec.extend_from_slice(&s.raw_html[..s.raw_len]);
+    if !s.raw_html.is_empty() {
+        html_vec.extend_from_slice(&s.raw_html);
     }
     let mut css_vec = alloc::vec::Vec::new();
-    if s.ext_css_len > 0 {
-        css_vec.extend_from_slice(&s.ext_css[..s.ext_css_len]);
+    if !s.ext_css.is_empty() {
+        css_vec.extend_from_slice(&s.ext_css);
     }
     s.tabs[t].loc = s.loc;
     s.tabs[t].top_host = s.top_host;
@@ -2195,22 +2198,20 @@ fn restore_active_tab(w: &mut Win) {
     s.focused_input = None;
     s.form_touched = 0;
     s.hover_pt = None;
-    s.raw_len = 0;
-    s.ext_css_len = 0;
+    s.raw_html.clear();
+    s.ext_css.clear();
     w.mode = Mode::Browse;
     w.top = 0;
     if let Some(h) = s.tabs[t].cached_html.as_ref() {
         let take = h.len().min(RAW_HTML_MAX);
-        s.raw_html[..take].copy_from_slice(&h[..take]);
-        s.raw_len = take;
+        s.raw_html.extend_from_slice(&h[..take]);
     }
     if let Some(c) = s.tabs[t].cached_css.as_ref() {
         let take = c.len().min(EXT_CSS_MAX);
-        s.ext_css[..take].copy_from_slice(&c[..take]);
-        s.ext_css_len = take;
+        s.ext_css.extend_from_slice(&c[..take]);
     }
     s.page.reset();
-    let html_src: &[u8] = if s.raw_len > 0 { &s.raw_html[..s.raw_len] } else { layout::START_PAGE_HTML };
+    let html_src: &[u8] = if !s.raw_html.is_empty() { &s.raw_html } else { layout::START_PAGE_HTML };
     s.html.start(false, false);
     s.html.feed(&mut s.page, html_src);
     s.html.finish(&mut s.page);
@@ -2384,7 +2385,7 @@ fn go_req(w: &mut Win, to: Loc, remember: bool, method: Method, body: &[u8]) -> 
     }
     s.loc = Some(to);
     s.page.reset();
-    s.raw_len = 0;
+    s.raw_html.clear();
     s.gfx_scroll = 0;
     s.gfx_dirty = true;
     s.nrows = 0;

@@ -116,9 +116,32 @@ fn rejects_oversized_corrupt_and_progressive() {
     corrupt[last] ^= 0xFF;
     assert_eq!(img::decode(&corrupt).err(), Some(ImgError::BadChecksum));
 
-    // Progressive JPEG (SOF2 = 0xC2) must return Unsupported
-    let prog = [0xFF, 0xD8, 0xFF, 0xC2, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xD9];
-    assert_eq!(img::decode(&prog).err(), Some(ImgError::Unsupported));
+    // Lossless JPEG (SOF3 = 0xC3) must still return Unsupported while SOF2 progressive now decodes.
+    let unsup = [0xFF, 0xD8, 0xFF, 0xC3, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xD9];
+    assert_eq!(img::decode(&unsup).err(), Some(ImgError::Unsupported));
+
+    // Real multi-scan 8x8 progressive SOF2 grayscale JPEG (DC scan Ss=0..0 + AC scan Ss=1..63).
+    let mut pjpg = vec![0xFF, 0xD8];
+    pjpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+    pjpg.extend_from_slice(&[1u8; 64]);
+    pjpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    // DHT DC 0: 1 symbol length 1 -> 0 (code '0')
+    pjpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+    // SOS 1: DC scan Ss=0, Se=0, Ah=0, Al=0 -> DC='0' (0x00)
+    pjpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 0, 0, 0x00]);
+    // DHT AC 0: 1 symbol length 1 -> 0x00 EOB (code '0')
+    pjpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+    // SOS 2: AC scan Ss=1, Se=63, Ah=0, Al=0 -> EOB='0' (0x00) + EOI
+    pjpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 1, 63, 0, 0x00, 0xFF, 0xD9]);
+    let pdec = img::decode(&pjpg).expect("valid multi-scan 8x8 progressive SOF2 JPEG");
+    assert_eq!((pdec.width, pdec.height), (8, 8));
+    assert!(pdec.rgbx.iter().all(|&p| p == 0x00_80_80_80));
+
+    // fit_within proportional integer downscale
+    let big_img = img::DecodedImage { width: 1200, height: 600, rgbx: vec![0x00_20_40_60; 1200 * 600] };
+    let scaled = img::fit_within(big_img, 600, 400);
+    assert_eq!((scaled.width, scaled.height), (600, 300));
+    assert_eq!(scaled.rgbx[0], 0x00_20_40_60);
 
     // Garbage
     assert_eq!(img::decode(b"not an image").err(), Some(ImgError::BadFormat));

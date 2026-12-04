@@ -324,6 +324,10 @@ catalogue! {
     StudioClose = "Close",
     StudioOutShort = "Output",
     StudioReady = "Ready",
+    // W18-D Kazi CRUD & Files search
+    KaziAddShort = "+ Add",
+    KaziHintShort = "New task",
+    FilesSearchShort = "Search",
 }
 
 /// The text of an id in the current language (English when the language has no text for it yet).
@@ -1539,6 +1543,9 @@ static QPS: [(&str, Status); COUNT] = table(&[
     (Msg::StudioClose, "[Çlöšé ~]", Draft),
     (Msg::StudioOutShort, "[Öütpüt]", Draft),
     (Msg::StudioReady, "[Réàdý ~]", Draft),
+    (Msg::KaziAddShort, "[+ Àdd]", Draft),
+    (Msg::KaziHintShort, "[Ñéw tàšk]", Draft),
+    (Msg::FilesSearchShort, "[Šéàrçh]", Draft),
 ]);
 // END qps
 

@@ -151,6 +151,8 @@ struct Snap {
     ui_scale: (u8, u8),
     rec: bool,
     kazi: (bool, u8, u16),
+    #[cfg(target_arch = "x86_64")]
+    files_gen: (bool, u16),
     picha: (bool, u16, u8, u8, u16, u16),
     studio: (bool, u8, bool, bool, u16),
     afrifind: bool,
@@ -211,6 +213,11 @@ fn snap() -> Snap {
         ui_scale: screen_scale_info(),
         rec: recording(),
         kazi: (s.kazi_open, s.kazi_filter, s.kazi_gen),
+        #[cfg(target_arch = "x86_64")]
+        files_gen: (
+            FILES_SEARCH_ACTIVE.load(Ordering::Relaxed),
+            FILES_SEARCH_GEN.load(Ordering::Relaxed),
+        ),
         picha: picha_snap(),
         studio: studio_snap(),
         afrifind: afrifind_locked(),
@@ -263,6 +270,10 @@ fn diff(a: &Snap, b: &Snap) -> bool {
         }
     }
     if a.files_sel != b.files_sel && b.wins[App::Files as usize].0 {
+        damage(b.wins[App::Files as usize].1);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if a.files_gen != b.files_gen && b.wins[App::Files as usize].0 {
         damage(b.wins[App::Files as usize].1);
     }
     if (a.wifi != b.wifi || a.cloud != b.cloud || a.cloud_ui != b.cloud_ui) && b.wins[App::Settings as usize].0 {
@@ -1221,6 +1232,184 @@ fn notify_id_arg(m: lang::Msg, arg: &[u8]) {
     notify_bytes(&buf[..n]);
 }
 
+pub(super) fn kazi_max_rows() -> usize {
+    let (_, _, _, h) = kazi_box();
+    let pad = if cfg!(target_arch = "x86_64") { 94 } else { 62 };
+    ((h - pad) / 22).max(1) as usize
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn kazi_row_prio_rect(row: usize) -> Rect {
+    let (x, y, w, _) = kazi_box();
+    (x + w - 54, y + 54 + row as i32 * 22 + 2, 18, 15)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn kazi_row_del_rect(row: usize) -> Rect {
+    let (x, y, w, _) = kazi_box();
+    (x + w - 32, y + 54 + row as i32 * 22 + 2, 18, 15)
+}
+
+pub(super) fn kazi_input_rect() -> Rect {
+    let (x, y, w, h) = kazi_box();
+    (x + 10, y + h - 30, (w - 122).max(40), 20)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn kazi_prio_rect() -> Rect {
+    let (x, y, w, h) = kazi_box();
+    (x + w - 108, y + h - 30, 32, 20)
+}
+
+pub(super) fn kazi_add_rect() -> Rect {
+    let (x, y, w, h) = kazi_box();
+    (x + w - 72, y + h - 30, 62, 20)
+}
+
+pub(super) fn files_search_rect(a: usize) -> Rect {
+    (10, files_foot_y(a) - 22, (files_split(a) - 20).max(60), 18)
+}
+
+pub(super) fn files_rows_bottom(a: usize) -> i32 {
+    if cfg!(target_arch = "x86_64") {
+        files_foot_y(a) - 24
+    } else {
+        files_foot_y(a)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn kazi_input_snap() -> (&'static [u8], bool, bool) {
+    // SAFETY: mainline single-core UI access only.
+    let (buf, len) = unsafe { &*core::ptr::addr_of!(KAZI_DRAFT) };
+    (
+        &buf[..(*len).min(TASK_LEN)],
+        KAZI_TYPING.load(Ordering::Relaxed),
+        KAZI_DRAFT_PRIO.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn files_search_snap() -> (&'static [u8], bool) {
+    // SAFETY: mainline single-core UI access only.
+    let (buf, len) = unsafe { &*core::ptr::addr_of!(FILES_SEARCH) };
+    (&buf[..(*len).min(24)], FILES_SEARCH_ACTIVE.load(Ordering::Relaxed))
+}
+
+fn kazi_add_text(s: &mut State, prio: bool, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    kazi_ensure_loaded();
+    let b = trimmed.as_bytes();
+    let mut n = b.len().min(TASK_LEN);
+    while n > 0 && n < b.len() && (b[n] & 0xC0) == 0x80 {
+        n -= 1;
+    }
+    let mut text = [0u8; TASK_LEN];
+    text[..n].copy_from_slice(&b[..n]);
+    // SAFETY: mainline single-core access only.
+    let idx_opt = unsafe {
+        let v = (*core::ptr::addr_of_mut!(KAZI_ITEMS)).get_or_insert_with(alloc::vec::Vec::new);
+        if v.len() >= MAX_TASKS {
+            None
+        } else {
+            v.push(TaskItem { done: false, prio, len: n as u8, text });
+            Some(v.len())
+        }
+    };
+    match idx_opt {
+        Some(idx) => {
+            kazi_save();
+            touch_kazi(s);
+            crate::kprintln!("[kazi] added #{} prio={}: {}", idx, prio, core::str::from_utf8(&text[..n]).unwrap_or("?"));
+            true
+        }
+        None => {
+            crate::kprintln!("[kazi] list full (max {})", MAX_TASKS);
+            false
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kazi_visible_index(items: &[TaskItem], filter: u8, target_row: usize) -> Option<usize> {
+    let mut seen = 0usize;
+    for (idx, it) in items.iter().enumerate() {
+        if !kazi_matches_filter(it, filter) {
+            continue;
+        }
+        if seen == target_row {
+            return Some(idx);
+        }
+        seen += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kazi_toggle_prio_visible_row(filter: u8, target_row: usize) -> bool {
+    kazi_ensure_loaded();
+    // SAFETY: mainline single-core access only.
+    let toggled = unsafe {
+        (*core::ptr::addr_of_mut!(KAZI_ITEMS)).as_mut().and_then(|items| {
+            let idx = kazi_visible_index(items, filter, target_row)?;
+            let it = &mut items[idx];
+            it.prio = !it.prio;
+            Some((idx + 1, it.prio))
+        })
+    };
+    if let Some((num, prio)) = toggled {
+        kazi_save();
+        touch_kazi(st());
+        crate::kprintln!("[kazi] prio #{}={}", num, prio);
+        return true;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kazi_rm_visible_row(filter: u8, target_row: usize) -> bool {
+    kazi_ensure_loaded();
+    // SAFETY: mainline single-core access only.
+    let removed = unsafe {
+        (*core::ptr::addr_of_mut!(KAZI_ITEMS)).as_mut().and_then(|items| {
+            let idx = kazi_visible_index(items, filter, target_row)?;
+            items.remove(idx);
+            Some(idx + 1)
+        })
+    };
+    if let Some(num) = removed {
+        kazi_save();
+        touch_kazi(st());
+        crate::kprintln!("[kazi] removed #{}", num);
+        return true;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kazi_submit_draft(s: &mut State) {
+    // SAFETY: mainline single-core UI access only.
+    let (buf_copy, len) = unsafe {
+        let d = &mut *core::ptr::addr_of_mut!(KAZI_DRAFT);
+        let copy = d.0;
+        let n = d.1.min(TASK_LEN);
+        d.0 = [0; TASK_LEN];
+        d.1 = 0;
+        (copy, n)
+    };
+    let prio = KAZI_DRAFT_PRIO.swap(false, Ordering::Relaxed);
+    if len > 0 {
+        if let Ok(raw) = core::str::from_utf8(&buf_copy[..len]) {
+            let _ = kazi_add_text(s, prio, raw);
+        }
+    }
+    KAZI_TYPING.store(false, Ordering::Relaxed);
+    touch_kazi(s);
+}
+
 fn kazi_ensure_loaded() {
     // SAFETY: mainline single-core access only.
     unsafe {
@@ -1407,6 +1596,8 @@ pub fn tasks_cmd(rest: &str) {
         }
         "close" => {
             s.kazi_open = false;
+            #[cfg(target_arch = "x86_64")]
+            KAZI_TYPING.store(false, Ordering::Relaxed);
             touch_kazi(s);
             crate::kprintln!("[kazi] closed");
         }
@@ -1435,33 +1626,8 @@ pub fn tasks_cmd(rest: &str) {
                 crate::kprintln!("usage: tasks add <[! ]text>");
                 return;
             }
-            let b = raw.as_bytes();
-            let mut n = b.len().min(TASK_LEN);
-            while n > 0 && n < b.len() && (b[n] & 0xC0) == 0x80 {
-                n -= 1;
-            }
-            let mut text = [0u8; TASK_LEN];
-            text[..n].copy_from_slice(&b[..n]);
-            // SAFETY: mainline single-core access only.
-            let idx_opt = unsafe {
-                let v = (*core::ptr::addr_of_mut!(KAZI_ITEMS)).get_or_insert_with(alloc::vec::Vec::new);
-                if v.len() >= MAX_TASKS {
-                    None
-                } else {
-                    v.push(TaskItem { done: false, prio, len: n as u8, text });
-                    Some(v.len())
-                }
-            };
-            match idx_opt {
-                Some(idx) => {
-                    kazi_save();
-                    touch_kazi(s);
-                    crate::kprintln!("[kazi] added #{} prio={}: {}", idx, prio, core::str::from_utf8(&text[..n]).unwrap_or("?"));
-                }
-                None => {
-                    crate::kprintln!("[kazi] list full (max {})", MAX_TASKS);
-                    return;
-                }
+            if !kazi_add_text(s, prio, raw) {
+                return;
             }
         }
         "toggle" => {
@@ -1522,6 +1688,20 @@ pub fn tasks_cmd(rest: &str) {
             kazi_save();
             touch_kazi(s);
             crate::kprintln!("[kazi] cleared");
+        }
+        #[cfg(target_arch = "x86_64")]
+        "probe" => {
+            let mid = |r: Rect| (r.0 + r.2 / 2, r.1 + r.3 / 2);
+            let rp = mid(kazi_row_prio_rect(0));
+            let rd = mid(kazi_row_del_rect(0));
+            let ip = mid(kazi_input_rect());
+            let pp = mid(kazi_prio_rect());
+            let ap = mid(kazi_add_rect());
+            crate::kprintln!(
+                "[kazi] probe row0_prio={},{} row0_del={},{} input={},{} prio={},{} add={},{}",
+                rp.0, rp.1, rd.0, rd.1, ip.0, ip.1, pp.0, pp.1, ap.0, ap.1
+            );
+            return;
         }
         _ => {
             crate::kprintln!("usage: tasks [open|close|add <[! ]text>|toggle <n>|filter <all|open|done>|rm <n>|clear|status]");
@@ -2028,6 +2208,18 @@ fn wifi_forget_selected() -> bool {
 static WIFI_TYPING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static STUDIO_TYPING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static KAZI_TYPING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static KAZI_DRAFT_PRIO: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static mut KAZI_DRAFT: ([u8; TASK_LEN], usize) = ([0; TASK_LEN], 0);
+#[cfg(target_arch = "x86_64")]
+static FILES_SEARCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static FILES_SEARCH_GEN: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+#[cfg(target_arch = "x86_64")]
+static mut FILES_SEARCH: ([u8; 24], usize) = ([0; 24], 0);
 static TERM_FOCUSED: AtomicBool = AtomicBool::new(false);
 static TERM_OPEN: AtomicBool = AtomicBool::new(false);
 static CELL_FOCUSED: AtomicBool = AtomicBool::new(false);
@@ -2068,6 +2260,107 @@ pub fn studio_typing_active() -> bool {
     {
         false
     }
+}
+
+fn kazi_typing() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let s = st();
+        s.shown && !s.launcher && s.kazi_open && KAZI_TYPING.load(Ordering::Relaxed)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn files_search_typing() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        files_focus() && FILES_SEARCH_ACTIVE.load(Ordering::Relaxed)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+static mut HID_CH_Q: [u8; 64] = [0; 64];
+#[cfg(target_arch = "x86_64")]
+static HID_CH_HEAD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static HID_CH_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "x86_64")]
+pub fn w18d_typing_active() -> bool {
+    SHOWN.load(Ordering::Relaxed) && (KAZI_TYPING.load(Ordering::Relaxed) || FILES_SEARCH_ACTIVE.load(Ordering::Relaxed))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn w18d_typing_active() -> bool {
+    false
+}
+
+/// Consume a PS/2 or USB HID byte when Kazi inline input or Files live search holds focus.
+#[cfg(target_arch = "x86_64")]
+pub fn push_hid_byte(c: u8) -> bool {
+    if !w18d_typing_active() {
+        return false;
+    }
+    let tail = HID_CH_TAIL.load(Ordering::Relaxed);
+    let next = (tail + 1) & 63;
+    if next != HID_CH_HEAD.load(Ordering::Acquire) {
+        // SAFETY: SPSC HID ring; written in PS/2/USB poll, drained in desk::idle.
+        unsafe { (*core::ptr::addr_of_mut!(HID_CH_Q))[tail] = c };
+        HID_CH_TAIL.store(next, Ordering::Release);
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pop_hid_byte() -> Option<u8> {
+    let head = HID_CH_HEAD.load(Ordering::Relaxed);
+    if head == HID_CH_TAIL.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: SPSC HID ring.
+    let c = unsafe { (*core::ptr::addr_of!(HID_CH_Q))[head] };
+    HID_CH_HEAD.store((head + 1) & 63, Ordering::Release);
+    Some(c)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn push_edit_line_byte(buf: &mut [u8], len: &mut usize, cap: usize, c: u8) -> bool {
+    match c {
+        0x08 | 0x7F => {
+            if *len > 0 {
+                *len -= 1;
+                buf[*len] = 0;
+                return true;
+            }
+            false
+        }
+        0x20..=0x7E => {
+            let max_n = cap.min(buf.len());
+            if *len < max_n {
+                buf[*len] = c;
+                *len += 1;
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn bytes_contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || (hay.len() >= needle.len()
+            && hay
+                .windows(needle.len())
+                .any(|w| w.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())))
 }
 
 /// Whether the background shell prompt should accept typed keys right now.
@@ -4876,12 +5169,14 @@ fn down(px: i32, py: i32) {
         }
         crate::picha::close();
     }
-    // 1e. Kazi Task Notes overlay: close, filters, draggable header, or row toggle; outside closes it
+    // 1e. Kazi Task Notes overlay: close, filters, inline add/prio/delete CRUD, draggable header; outside closes it
     if s.kazi_open {
         let box_r = kazi_box();
         if inside(px, py, box_r) {
             if inside(px, py, kazi_close_rect()) {
                 s.kazi_open = false;
+                #[cfg(target_arch = "x86_64")]
+                KAZI_TYPING.store(false, Ordering::Relaxed);
                 touch_kazi(s);
                 return;
             }
@@ -4893,21 +5188,59 @@ fn down(px: i32, py: i32) {
                 }
             }
             #[cfg(target_arch = "x86_64")]
-            if py < box_r.1 + 26 {
-                // SAFETY: mainline only.
-                unsafe { KAZI_DRAG = Some((px - box_r.0, py - box_r.1)) };
-                return;
+            {
+                if inside(px, py, kazi_input_rect()) {
+                    KAZI_TYPING.store(true, Ordering::Relaxed);
+                    touch_kazi(s);
+                    return;
+                }
+                if inside(px, py, kazi_prio_rect()) {
+                    let prev = KAZI_DRAFT_PRIO.load(Ordering::Relaxed);
+                    KAZI_DRAFT_PRIO.store(!prev, Ordering::Relaxed);
+                    KAZI_TYPING.store(true, Ordering::Relaxed);
+                    touch_kazi(s);
+                    return;
+                }
+                if inside(px, py, kazi_add_rect()) {
+                    // SAFETY: mainline single-core UI access only.
+                    let has_text = unsafe { (*core::ptr::addr_of!(KAZI_DRAFT)).1 > 0 };
+                    if has_text {
+                        kazi_submit_draft(s);
+                    } else {
+                        KAZI_TYPING.store(true, Ordering::Relaxed);
+                        touch_kazi(s);
+                    }
+                    return;
+                }
+                if py < box_r.1 + 26 {
+                    // SAFETY: mainline only.
+                    unsafe { KAZI_DRAG = Some((px - box_r.0, py - box_r.1)) };
+                    return;
+                }
             }
-            let max_rows = ((box_r.3 - 62) / 22).max(1);
+            let max_rows = kazi_max_rows() as i32;
             if px >= box_r.0 + 10 && px < box_r.0 + box_r.2 - 10 && py >= box_r.1 + 52 {
                 let row = (py - (box_r.1 + 52)) / 22;
                 if row >= 0 && row < max_rows {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if inside(px, py, kazi_row_prio_rect(row as usize)) {
+                            let _ = kazi_toggle_prio_visible_row(s.kazi_filter, row as usize);
+                            return;
+                        }
+                        if inside(px, py, kazi_row_del_rect(row as usize)) {
+                            let _ = kazi_rm_visible_row(s.kazi_filter, row as usize);
+                            return;
+                        }
+                    }
                     let _ = kazi_toggle_visible_row(s.kazi_filter, row as usize);
                 }
             }
             return;
         }
         s.kazi_open = false;
+        #[cfg(target_arch = "x86_64")]
+        KAZI_TYPING.store(false, Ordering::Relaxed);
         touch_kazi(s);
     }
     // 2. the notification list (Clear all, per-row [x] dismiss, or row click-to-app)
@@ -5451,7 +5784,13 @@ fn key(k: u32) {
                 files_open(i);
             }
         }
-        KEY_DELETE if files_keys() => files_delete(),
+        KEY_DELETE if files_keys() => {
+            #[cfg(target_arch = "x86_64")]
+            if FILES_SEARCH_ACTIVE.load(Ordering::Relaxed) {
+                return;
+            }
+            files_delete();
+        }
         KEY_SUPER => {
             if s.launcher {
                 s.launcher = false;
@@ -5483,8 +5822,18 @@ fn key(k: u32) {
                 return;
             }
             if s.kazi_open {
+                #[cfg(target_arch = "x86_64")]
+                if KAZI_TYPING.swap(false, Ordering::Relaxed) {
+                    touch_kazi(s);
+                    return;
+                }
                 s.kazi_open = false;
                 touch_kazi(s);
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if files_focus() && FILES_SEARCH_ACTIVE.swap(false, Ordering::Relaxed) {
+                damage_files();
                 return;
             }
             #[cfg(target_arch = "x86_64")]
@@ -5593,6 +5942,24 @@ fn body_click(a: usize, bx: i32, by: i32) {
             if !del_b.is_some_and(|r| inside(bx, by, r)) {
                 s.files_del = None; // a Delete's question lasts until any other click
             }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let sr = files_search_rect(a);
+                if inside(bx, by, sr) {
+                    let has_q = unsafe { (*core::ptr::addr_of!(FILES_SEARCH)).1 > 0 };
+                    if has_q && bx >= sr.0 + sr.2 - 18 {
+                        unsafe {
+                            (*core::ptr::addr_of_mut!(FILES_SEARCH)) = ([0; 24], 0);
+                        }
+                        FILES_TOP.store(0, Ordering::Relaxed);
+                        FILES_SEARCH_GEN.fetch_add(1, Ordering::Relaxed);
+                        crate::kprintln!("[desk] files: search= (clear)");
+                    }
+                    FILES_SEARCH_ACTIVE.store(true, Ordering::Relaxed);
+                    damage_files();
+                    return;
+                }
+            }
             if open_b.is_some_and(|r| inside(bx, by, r)) {
                 if let Some(i) = s.files_sel {
                     files_open(i);
@@ -5608,7 +5975,9 @@ fn body_click(a: usize, bx: i32, by: i32) {
                     FILES_TOP.store(0, Ordering::Relaxed);
                     crate::kprintln!("[desk] files: sort={}", if next { "size" } else { "name" });
                 }
-            } else if bx < files_split(a) && by >= 22 && by < files_foot_y(a) {
+            } else if bx < files_split(a) && by >= 22 && by < files_rows_bottom(a) {
+                #[cfg(target_arch = "x86_64")]
+                FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
                 let row = ((by - 22) / file_row_h()) as usize;
                 if let Some(i) = file_at(row) {
                     let now = ms_now();
@@ -5619,6 +5988,9 @@ fn body_click(a: usize, bx: i32, by: i32) {
                         files_open(i); // a double click
                     }
                 }
+            } else {
+                #[cfg(target_arch = "x86_64")]
+                FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
             }
         }
         App::Settings => {
@@ -6272,12 +6644,19 @@ pub(super) fn files_top() -> usize {
 }
 
 pub(super) fn files_ordered(out: &mut [usize; crate::vfs::MAX_FILES]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let q = files_search_snap().0;
     let mut n = 0usize;
     for i in 0..crate::vfs::MAX_FILES {
-        if file_listed(i) {
-            out[n] = i;
-            n += 1;
+        if !file_listed(i) {
+            continue;
         }
+        #[cfg(target_arch = "x86_64")]
+        if !q.is_empty() && !bytes_contains_ci(crate::vfs::name_bytes(i), q) {
+            continue;
+        }
+        out[n] = i;
+        n += 1;
     }
     #[cfg(target_arch = "x86_64")]
     if FILES_SORT_SIZE.load(Ordering::Relaxed) && n > 1 {
@@ -6304,7 +6683,7 @@ fn files_wheel(delta: i32) {
     let a = App::Files as usize;
     let mut order = [0usize; crate::vfs::MAX_FILES];
     let n = files_ordered(&mut order);
-    let vis = ((files_foot_y(a) - 22) / file_row_h()).max(1) as usize;
+    let vis = ((files_rows_bottom(a) - 22) / file_row_h()).max(1) as usize;
     let max_top = n.saturating_sub(vis);
     let cur = FILES_TOP.load(Ordering::Relaxed) as i64;
     let next = (cur + delta as i64).clamp(0, max_top as i64) as usize;
@@ -6416,7 +6795,7 @@ fn files_step(down: bool) {
     #[cfg(target_arch = "x86_64")]
     {
         let a = App::Files as usize;
-        let vis = ((files_foot_y(a) - 22) / file_row_h()).max(1) as usize;
+        let vis = ((files_rows_bottom(a) - 22) / file_row_h()).max(1) as usize;
         let mut top = FILES_TOP.load(Ordering::Relaxed).min(n.saturating_sub(1));
         if row < top {
             top = row;
@@ -7069,6 +7448,11 @@ pub fn show() {
 pub fn hide() {
     finish_motion();
     wifi_wipe();
+    #[cfg(target_arch = "x86_64")]
+    {
+        KAZI_TYPING.store(false, Ordering::Relaxed);
+        FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
+    }
     st().wifi_show_pass = false;
     st().wifi_open = false;
     touch_wifi(st());
@@ -7214,9 +7598,88 @@ pub fn idle() {
             DIRTY.store(true, Ordering::Relaxed);
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if kazi_typing() {
+        while let Some(c) = pop_hid_byte() {
+            let s = st();
+            match c {
+                b'\r' | b'\n' => {
+                    kazi_submit_draft(s);
+                    DIRTY.store(true, Ordering::Relaxed);
+                    break;
+                }
+                0x1B => {
+                    KAZI_TYPING.store(false, Ordering::Relaxed);
+                    touch_kazi(s);
+                    DIRTY.store(true, Ordering::Relaxed);
+                    break;
+                }
+                _ => {
+                    // SAFETY: mainline single-core UI access only.
+                    let changed = unsafe {
+                        let d = &mut *core::ptr::addr_of_mut!(KAZI_DRAFT);
+                        push_edit_line_byte(&mut d.0, &mut d.1, TASK_LEN, c)
+                    };
+                    if changed {
+                        touch_kazi(s);
+                        DIRTY.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if files_search_typing() {
+        while let Some(c) = pop_hid_byte() {
+            match c {
+                b'\r' | b'\n' => {
+                    FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
+                    damage_files();
+                    DIRTY.store(true, Ordering::Relaxed);
+                    break;
+                }
+                0x1B => {
+                    // SAFETY: mainline single-core UI access only.
+                    unsafe { (*core::ptr::addr_of_mut!(FILES_SEARCH)) = ([0; 24], 0) };
+                    FILES_TOP.store(0, Ordering::Relaxed);
+                    FILES_SEARCH_GEN.fetch_add(1, Ordering::Relaxed);
+                    FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
+                    damage_files();
+                    DIRTY.store(true, Ordering::Relaxed);
+                    break;
+                }
+                _ => {
+                    // SAFETY: mainline single-core UI access only.
+                    let changed = unsafe {
+                        let q = &mut *core::ptr::addr_of_mut!(FILES_SEARCH);
+                        push_edit_line_byte(&mut q.0, &mut q.1, 24, c)
+                    };
+                    if changed {
+                        FILES_TOP.store(0, Ordering::Relaxed);
+                        FILES_SEARCH_GEN.fetch_add(1, Ordering::Relaxed);
+                        damage_files();
+                        DIRTY.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !kazi_typing() && !files_search_typing() {
+        while pop_hid_byte().is_some() {}
+    }
     settle(before);
     // Flush status updates such as "Scanning networks" or "Connecting to Wi-Fi" before running blocking I/O.
     crate::canvas::flush();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !st().kazi_open {
+            KAZI_TYPING.store(false, Ordering::Relaxed);
+        }
+        if !files_focus() {
+            FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     crate::afrirec::tick_capture();
     WALK.store(st().launcher, Ordering::Relaxed);
@@ -8049,6 +8512,28 @@ pub fn command(rest: &str) {
         }
         // Files as a person sees it: the listed names (left over marked), and the slot count with hidden files
         "files" => {
+            #[cfg(target_arch = "x86_64")]
+            if arg == "search" {
+                let raw = it.next().unwrap_or("");
+                let q = if raw == "clear" { "" } else { raw };
+                let b = q.as_bytes();
+                let n = b.len().min(24);
+                // SAFETY: mainline single-core UI access only.
+                unsafe {
+                    let sbuf = &mut *core::ptr::addr_of_mut!(FILES_SEARCH);
+                    sbuf.0 = [0; 24];
+                    sbuf.0[..n].copy_from_slice(&b[..n]);
+                    sbuf.1 = n;
+                }
+                FILES_TOP.store(0, Ordering::Relaxed);
+                FILES_SEARCH_ACTIVE.store(false, Ordering::Relaxed);
+                FILES_SEARCH_GEN.fetch_add(1, Ordering::Relaxed);
+                let mut order = [0usize; crate::vfs::MAX_FILES];
+                let matches = files_ordered(&mut order);
+                damage_files();
+                crate::kprintln!("[desk] files: search={} ({} match)", if n == 0 { "clear" } else { q }, matches);
+                return;
+            }
             let mut l = Line::new();
             for i in (0..crate::vfs::MAX_FILES).filter(|&i| file_listed(i)) {
                 l.s(b" ").s(crate::vfs::name_of(i).as_bytes());

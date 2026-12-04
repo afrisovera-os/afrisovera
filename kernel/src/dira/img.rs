@@ -1,12 +1,12 @@
-//! Dira Stage G2 bounded PNG and baseline JPEG image decoders (Wave 16B).
+//! Dira bounded PNG, JPEG (baseline SOF0 + progressive SOF2), GIF89a, and WebP Lossless image decoders.
 //!
 //! Pure code: `#![forbid(unsafe_code)]`, zero external crates, zero recursion, checked arithmetic.
 //! Enforces Plan Section 6 caps:
-//! - Dimensions: 1..=1024 px in width and height.
+//! - Dimensions: 1..=1024 px in width and height (plus aspect-preserving `fit_within` viewport downscale).
 //! - Compressed input: <= 2 MiB.
 //! - Decoded output: <= 4 MiB RGBX (`0x00RRGGBB`, 4 bytes/pixel).
 //! - PNG inflate: fixed 32 KiB sliding window, strict step budget against zip bombs, CRC32 + Adler-32.
-//! - JPEG: baseline `SOF0` (1-component grayscale or 3-component YCbCr 1x1, 2x1, 2x2), progressive `SOF2` refused.
+//! - JPEG: baseline `SOF0` and progressive `SOF2` (1-component grayscale or 3-component YCbCr 1x1, 2x1, 2x2).
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
@@ -1158,6 +1158,25 @@ impl<'a> JpegBits<'a> {
             }
         }
     }
+
+    fn scan_end_pos(&self) -> usize {
+        let mut p = self.pos;
+        while p + 1 < self.data.len() {
+            if self.data[p] == 0xFF {
+                if self.data[p + 1] == 0x00 {
+                    p += 2;
+                    continue;
+                }
+                if (0xD0..=0xD7).contains(&self.data[p + 1]) {
+                    p += 2;
+                    continue;
+                }
+                break;
+            }
+            p += 1;
+        }
+        p
+    }
 }
 
 fn jpeg_extend(val: u32, bits: u8) -> i32 {
@@ -1189,7 +1208,73 @@ impl JpegComp {
     }
 }
 
-/// Decode a baseline (`SOF0`) JPEG into bounded RGBX.
+#[inline]
+fn ycbcr_to_rgbx(ncomp: usize, yv: i32, cb_v: i32, cr_v: i32) -> u32 {
+    let (r, g, b) = if ncomp == 1 {
+        let v = yv.clamp(0, 255) as u8;
+        (v, v, v)
+    } else {
+        let cb = cb_v - 128;
+        let cr = cr_v - 128;
+        let r = (yv + ((cr * 359) >> 8)).clamp(0, 255) as u8;
+        let g = (yv - ((cb * 88 + cr * 183) >> 8)).clamp(0, 255) as u8;
+        let b = (yv + ((cb * 454) >> 8)).clamp(0, 255) as u8;
+        (r, g, b)
+    };
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_mcu_rgbx(
+    rgbx: &mut [u32],
+    width: usize,
+    height: usize,
+    mx: usize,
+    my: usize,
+    mcu_w: usize,
+    mcu_h: usize,
+    ncomp: usize,
+    y_hs: usize,
+    y_vs: usize,
+    y_blocks: &[[i32; 64]; 4],
+    cb_block: &[i32; 64],
+    cr_block: &[i32; 64],
+) {
+    for py in 0..mcu_h {
+        let gy = my * mcu_h + py;
+        if gy >= height { break; }
+        for px in 0..mcu_w {
+            let gx = mx * mcu_w + px;
+            if gx >= width { break; }
+            let bx = (px / 8).min(y_hs - 1);
+            let by = (py / 8).min(y_vs - 1);
+            let yv = y_blocks[by * y_hs + bx][(py & 7) * 8 + (px & 7)];
+            let (cb, cr) = if ncomp == 1 {
+                (128, 128)
+            } else {
+                let cx = (px * 8) / mcu_w;
+                let cy = (py * 8) / mcu_h;
+                (cb_block[cy * 8 + cx], cr_block[cy * 8 + cx])
+            };
+            rgbx[gy * width + gx] = ycbcr_to_rgbx(ncomp, yv, cb, cr);
+        }
+    }
+}
+
+#[inline]
+fn refine_nz_coeff(jb: &mut JpegBits<'_>, coeff: &mut i16, p1: i16) -> Result<(), ImgError> {
+    let bit = jb.read_bits(1)?;
+    if bit != 0 && (*coeff & p1) == 0 {
+        *coeff = if *coeff >= 0 {
+            coeff.saturating_add(p1)
+        } else {
+            coeff.saturating_sub(p1)
+        };
+    }
+    Ok(())
+}
+
+/// Decode a baseline (`SOF0`) or progressive (`SOF2`) JPEG into bounded RGBX.
 pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
     if data.len() > MAX_INPUT_BYTES {
         return Err(ImgError::TooBig);
@@ -1208,6 +1293,14 @@ pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
     let mut comps = [JpegComp::empty(); 3];
     let mut restart_interval = 0u16;
     let mut seen_sof = false;
+    let mut is_prog = false;
+    let mut seen_scan = false;
+    let mut prog_planes: [Vec<[i16; 64]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut mcus_x = 0usize;
+    let mut mcus_y = 0usize;
+    let mut max_h = 1usize;
+    let mut max_v = 1usize;
+    let mut prog_scans = 0usize;
 
     while pos + 1 < data.len() {
         while pos < data.len() && data[pos] != 0xFF {
@@ -1217,12 +1310,12 @@ pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
             pos += 1;
         }
         if pos >= data.len() {
-            return Err(ImgError::Truncated);
+            break;
         }
         let marker = data[pos];
         pos += 1;
         if marker == 0xD9 {
-            return Err(ImgError::Truncated);
+            break;
         }
         if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             continue;
@@ -1239,7 +1332,6 @@ pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
 
         match marker {
             0xDB => {
-                // DQT
                 let mut i = 0usize;
                 while i < seg.len() {
                     let info = seg[i];
@@ -1257,7 +1349,6 @@ pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
                 }
             }
             0xC4 => {
-                // DHT
                 let mut i = 0usize;
                 while i < seg.len() {
                     if i + 17 > seg.len() {
@@ -1289,8 +1380,10 @@ pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
                 if seg.len() != 2 { return Err(ImgError::BadFormat); }
                 restart_interval = u16::from_be_bytes([seg[0], seg[1]]);
             }
-            0xC0 => {
-                // SOF0 baseline
+            0xC0 | 0xC2 => {
+                if seen_sof {
+                    return Err(ImgError::BadFormat);
+                }
                 if seg.len() < 6 { return Err(ImgError::Truncated); }
                 if seg[0] != 8 { return Err(ImgError::Unsupported); }
                 height = u16::from_be_bytes([seg[1], seg[2]]);
@@ -1313,134 +1406,389 @@ pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
                     }
                     comps[c] = JpegComp { id: seg[base], h_samp: hs, v_samp: vs, qt_id: qid, dc_id: 0, ac_id: 0, dc_pred: 0 };
                 }
+                max_h = comps[..ncomp].iter().map(|c| c.h_samp).max().unwrap_or(1) as usize;
+                max_v = comps[..ncomp].iter().map(|c| c.v_samp).max().unwrap_or(1) as usize;
+                let mcu_w = max_h * 8;
+                let mcu_h = max_v * 8;
+                mcus_x = (width as usize + mcu_w - 1) / mcu_w;
+                mcus_y = (height as usize + mcu_h - 1) / mcu_h;
+                is_prog = marker == 0xC2;
                 seen_sof = true;
             }
-            0xC2 => return Err(ImgError::Unsupported), // progressive JPEG refused in G2 v1
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return Err(ImgError::Unsupported);
+            }
             0xDA => {
-                // SOS: start scan
-                if !seen_sof || seg.len() < 1 + ncomp * 2 + 3 {
+                if !seen_sof || seg.len() < 4 {
                     return Err(ImgError::BadFormat);
                 }
-                if seg[0] as usize != ncomp {
-                    return Err(ImgError::Unsupported);
+                let ns = seg[0] as usize;
+                if ns == 0 || ns > ncomp || seg.len() != 1 + ns * 2 + 3 {
+                    return Err(ImgError::BadFormat);
                 }
-                for c in 0..ncomp {
+                let mut scan_comps = [0usize; 3];
+                for c in 0..ns {
                     let cid = seg[1 + c * 2];
                     let td_ta = seg[2 + c * 2];
                     let dc = td_ta >> 4;
                     let ac = td_ta & 0x0F;
                     if dc >= 4 || ac >= 4 { return Err(ImgError::BadFormat); }
-                    let Some(slot) = comps[..ncomp].iter_mut().find(|x| x.id == cid) else {
+                    let Some(idx) = comps[..ncomp].iter().position(|x| x.id == cid) else {
                         return Err(ImgError::BadFormat);
                     };
-                    slot.dc_id = dc;
-                    slot.ac_id = ac;
+                    comps[idx].dc_id = dc;
+                    comps[idx].ac_id = ac;
+                    scan_comps[c] = idx;
                 }
                 for c in 0..ncomp {
                     if !qt_valid[comps[c].qt_id as usize] {
                         return Err(ImgError::BadFormat);
                     }
                 }
-                let max_h = comps[..ncomp].iter().map(|c| c.h_samp).max().unwrap_or(1) as usize;
-                let max_v = comps[..ncomp].iter().map(|c| c.v_samp).max().unwrap_or(1) as usize;
-                let mcu_w = max_h * 8;
-                let mcu_h = max_v * 8;
-                let mcus_x = (width as usize + mcu_w - 1) / mcu_w;
-                let mcus_y = (height as usize + mcu_h - 1) / mcu_h;
                 let npix = (width as usize).checked_mul(height as usize).ok_or(ImgError::TooBig)?;
                 if npix * 4 > MAX_DECODED_BYTES {
                     return Err(ImgError::TooBig);
                 }
-                let mut rgbx = vec![0u32; npix];
+                let ss = seg[1 + ns * 2] as usize;
+                let se = seg[2 + ns * 2] as usize;
+                let ah_al = seg[3 + ns * 2];
+                let ah = ah_al >> 4;
+                let al = ah_al & 0x0F;
+
+                if !is_prog {
+                    if ns != ncomp {
+                        return Err(ImgError::Unsupported);
+                    }
+                    let mcu_w = max_h * 8;
+                    let mcu_h = max_v * 8;
+                    let mut rgbx = vec![0u32; npix];
+                    let mut jb = JpegBits::new(data, pos);
+                    let mut mcu_done = 0usize;
+
+                    for my in 0..mcus_y {
+                        for mx in 0..mcus_x {
+                            if restart_interval > 0 && mcu_done > 0 && mcu_done % (restart_interval as usize) == 0 {
+                                jb.reset_restart();
+                                for c in 0..ncomp { comps[c].dc_pred = 0; }
+                            }
+                            let mut y_blocks = [[0i32; 64]; 4];
+                            let mut cb_block = [128i32; 64];
+                            let mut cr_block = [128i32; 64];
+
+                            for ci in 0..ncomp {
+                                let hs = comps[ci].h_samp as usize;
+                                let vs = comps[ci].v_samp as usize;
+                                let q = &qtables[comps[ci].qt_id as usize];
+                                let dch = &dc_huff[comps[ci].dc_id as usize];
+                                let ach = &ac_huff[comps[ci].ac_id as usize];
+                                for by in 0..vs {
+                                    for bx in 0..hs {
+                                        let mut coef = [0i32; 64];
+                                        let t = jb.decode_huff(dch)?;
+                                        if t > 11 { return Err(ImgError::BadFormat); }
+                                        let diff = jpeg_extend(jb.read_bits(t)?, t);
+                                        comps[ci].dc_pred = comps[ci].dc_pred.saturating_add(diff);
+                                        coef[0] = comps[ci].dc_pred.saturating_mul(q[0] as i32);
+                                        let mut k = 1usize;
+                                        while k < 64 {
+                                            let rs = jb.decode_huff(ach)?;
+                                            let r = (rs >> 4) as usize;
+                                            let s = rs & 0x0F;
+                                            if s == 0 {
+                                                if r == 15 { k += 16; continue; }
+                                                break;
+                                            }
+                                            k += r;
+                                            if k >= 64 { return Err(ImgError::BadFormat); }
+                                            let v = jpeg_extend(jb.read_bits(s)?, s);
+                                            let zz = ZIGZAG[k];
+                                            coef[zz] = v.saturating_mul(q[zz] as i32);
+                                            k += 1;
+                                        }
+                                        let pixels = idct_8x8(&coef);
+                                        if ci == 0 {
+                                            y_blocks[by * hs + bx] = pixels;
+                                        } else if ci == 1 {
+                                            cb_block = pixels;
+                                        } else {
+                                            cr_block = pixels;
+                                        }
+                                    }
+                                }
+                            }
+
+                            write_mcu_rgbx(
+                                &mut rgbx,
+                                width as usize,
+                                height as usize,
+                                mx,
+                                my,
+                                mcu_w,
+                                mcu_h,
+                                ncomp,
+                                comps[0].h_samp as usize,
+                                comps[0].v_samp as usize,
+                                &y_blocks,
+                                &cb_block,
+                                &cr_block,
+                            );
+                            mcu_done += 1;
+                        }
+                    }
+                    return Ok(DecodedImage { width, height, rgbx });
+                }
+
+                // Progressive JPEG (SOF2) scan
+                prog_scans += 1;
+                if prog_scans > 64 || ss > 63 || se > 63 || ss > se || ah > 13 || al > 13 {
+                    return Err(ImgError::BadFormat);
+                }
+                if (ss == 0 && se != 0) || (ss > 0 && ns != 1) {
+                    return Err(ImgError::BadFormat);
+                }
+                if !seen_scan {
+                    let mut total_blocks = 0usize;
+                    for ci in 0..ncomp {
+                        let nb = mcus_x * (comps[ci].h_samp as usize) * mcus_y * (comps[ci].v_samp as usize);
+                        total_blocks = total_blocks.checked_add(nb).ok_or(ImgError::TooBig)?;
+                        if total_blocks.saturating_mul(128) > MAX_DECODED_BYTES {
+                            return Err(ImgError::TooBig);
+                        }
+                        prog_planes[ci] = vec![[0i16; 64]; nb];
+                    }
+                    seen_scan = true;
+                }
+                for c in 0..ncomp {
+                    comps[c].dc_pred = 0;
+                }
                 let mut jb = JpegBits::new(data, pos);
+                let mut eobrun = 0u32;
                 let mut mcu_done = 0usize;
 
-                for my in 0..mcus_y {
-                    for mx in 0..mcus_x {
-                        if restart_interval > 0 && mcu_done > 0 && mcu_done % (restart_interval as usize) == 0 {
-                            jb.reset_restart();
-                            for c in 0..ncomp { comps[c].dc_pred = 0; }
-                        }
-                        let mut y_blocks = [[0i32; 64]; 4];
-                        let mut cb_block = [128i32; 64];
-                        let mut cr_block = [128i32; 64];
-
-                        for ci in 0..ncomp {
-                            let hs = comps[ci].h_samp as usize;
-                            let vs = comps[ci].v_samp as usize;
-                            let q = &qtables[comps[ci].qt_id as usize];
-                            let dch = &dc_huff[comps[ci].dc_id as usize];
-                            let ach = &ac_huff[comps[ci].ac_id as usize];
-                            for by in 0..vs {
-                                for bx in 0..hs {
-                                    let mut coef = [0i32; 64];
+                if ss == 0 {
+                    // DC scan (first or refinement)
+                    if ns == 1 {
+                        let ci = scan_comps[0];
+                        let hs = comps[ci].h_samp as usize;
+                        let stride_x = mcus_x * hs;
+                        let comp_w = (width as usize * hs + max_h - 1) / max_h;
+                        let comp_h = (height as usize * (comps[ci].v_samp as usize) + max_v - 1) / max_v;
+                        let blks_x = ((comp_w + 7) / 8).min(stride_x);
+                        let blks_y = ((comp_h + 7) / 8).min(mcus_y * comps[ci].v_samp as usize);
+                        let dch = &dc_huff[comps[ci].dc_id as usize];
+                        for by in 0..blks_y {
+                            for bx in 0..blks_x {
+                                if restart_interval > 0 && mcu_done > 0 && mcu_done % (restart_interval as usize) == 0 {
+                                    jb.reset_restart();
+                                    comps[ci].dc_pred = 0;
+                                }
+                                let bi = by * stride_x + bx;
+                                if ah == 0 {
                                     let t = jb.decode_huff(dch)?;
                                     if t > 11 { return Err(ImgError::BadFormat); }
                                     let diff = jpeg_extend(jb.read_bits(t)?, t);
                                     comps[ci].dc_pred = comps[ci].dc_pred.saturating_add(diff);
-                                    coef[0] = comps[ci].dc_pred.saturating_mul(q[0] as i32);
-                                    let mut k = 1usize;
-                                    while k < 64 {
+                                    prog_planes[ci][bi][0] = (comps[ci].dc_pred << al) as i16;
+                                } else if jb.read_bits(1)? != 0 {
+                                    prog_planes[ci][bi][0] |= 1i16 << al;
+                                }
+                                mcu_done += 1;
+                            }
+                        }
+                    } else {
+                        for my in 0..mcus_y {
+                            for mx in 0..mcus_x {
+                                if restart_interval > 0 && mcu_done > 0 && mcu_done % (restart_interval as usize) == 0 {
+                                    jb.reset_restart();
+                                    for c in 0..ncomp { comps[c].dc_pred = 0; }
+                                }
+                                for si in 0..ns {
+                                    let ci = scan_comps[si];
+                                    let hs = comps[ci].h_samp as usize;
+                                    let vs = comps[ci].v_samp as usize;
+                                    let stride_x = mcus_x * hs;
+                                    let dch = &dc_huff[comps[ci].dc_id as usize];
+                                    for by in 0..vs {
+                                        for bx in 0..hs {
+                                            let bi = (my * vs + by) * stride_x + (mx * hs + bx);
+                                            if ah == 0 {
+                                                let t = jb.decode_huff(dch)?;
+                                                if t > 11 { return Err(ImgError::BadFormat); }
+                                                let diff = jpeg_extend(jb.read_bits(t)?, t);
+                                                comps[ci].dc_pred = comps[ci].dc_pred.saturating_add(diff);
+                                                prog_planes[ci][bi][0] = (comps[ci].dc_pred << al) as i16;
+                                            } else if jb.read_bits(1)? != 0 {
+                                                prog_planes[ci][bi][0] |= 1i16 << al;
+                                            }
+                                        }
+                                    }
+                                }
+                                mcu_done += 1;
+                            }
+                        }
+                    }
+                } else {
+                    // AC scan (single component, first or refinement)
+                    let ci = scan_comps[0];
+                    let hs = comps[ci].h_samp as usize;
+                    let vs = comps[ci].v_samp as usize;
+                    let stride_x = mcus_x * hs;
+                    let comp_w = (width as usize * hs + max_h - 1) / max_h;
+                    let comp_h = (height as usize * vs + max_v - 1) / max_v;
+                    let blks_x = ((comp_w + 7) / 8).min(stride_x);
+                    let blks_y = ((comp_h + 7) / 8).min(mcus_y * vs);
+                    let ach = &ac_huff[comps[ci].ac_id as usize];
+                    let p1 = 1i16 << al;
+
+                    for by in 0..blks_y {
+                        for bx in 0..blks_x {
+                            if restart_interval > 0 && mcu_done > 0 && mcu_done % (restart_interval as usize) == 0 {
+                                jb.reset_restart();
+                                eobrun = 0;
+                            }
+                            let bi = by * stride_x + bx;
+                            let blk = &mut prog_planes[ci][bi];
+                            if ah == 0 {
+                                if eobrun > 0 {
+                                    eobrun -= 1;
+                                } else {
+                                    let mut k = ss;
+                                    while k <= se {
                                         let rs = jb.decode_huff(ach)?;
                                         let r = (rs >> 4) as usize;
                                         let s = rs & 0x0F;
                                         if s == 0 {
-                                            if r == 15 { k += 16; continue; }
+                                            if r == 15 {
+                                                k += 16;
+                                                continue;
+                                            }
+                                            eobrun = (1u32 << r).saturating_add(jb.read_bits(r as u8)?).saturating_sub(1);
                                             break;
                                         }
                                         k += r;
-                                        if k >= 64 { return Err(ImgError::BadFormat); }
+                                        if k > se { return Err(ImgError::BadFormat); }
                                         let v = jpeg_extend(jb.read_bits(s)?, s);
-                                        let zz = ZIGZAG[k];
-                                        coef[zz] = v.saturating_mul(q[zz] as i32);
+                                        blk[ZIGZAG[k]] = (v << al) as i16;
                                         k += 1;
                                     }
-                                    let pixels = idct_8x8(&coef);
-                                    if ci == 0 {
-                                        y_blocks[by * hs + bx] = pixels;
-                                    } else if ci == 1 {
-                                        cb_block = pixels;
+                                }
+                            } else if eobrun > 0 {
+                                for k in ss..=se {
+                                    let zz = ZIGZAG[k];
+                                    if blk[zz] != 0 {
+                                        refine_nz_coeff(&mut jb, &mut blk[zz], p1)?;
+                                    }
+                                }
+                                eobrun -= 1;
+                            } else {
+                                let mut k = ss;
+                                while k <= se {
+                                    let rs = jb.decode_huff(ach)?;
+                                    let mut r = (rs >> 4) as usize;
+                                    let s = rs & 0x0F;
+                                    let new_v: i16 = if s == 0 {
+                                        if r < 15 {
+                                            eobrun = (1u32 << r).saturating_add(jb.read_bits(r as u8)?);
+                                            r = 64;
+                                            0
+                                        } else {
+                                            0
+                                        }
+                                    } else if s == 1 {
+                                        if jb.read_bits(1)? != 0 { p1 } else { -p1 }
                                     } else {
-                                        cr_block = pixels;
+                                        return Err(ImgError::BadFormat);
+                                    };
+                                    let mut placed = false;
+                                    while k <= se {
+                                        let zz = ZIGZAG[k];
+                                        if blk[zz] != 0 {
+                                            refine_nz_coeff(&mut jb, &mut blk[zz], p1)?;
+                                            k += 1;
+                                        } else if r > 0 {
+                                            r -= 1;
+                                            k += 1;
+                                        } else {
+                                            if s != 0 {
+                                                blk[zz] = new_v;
+                                            }
+                                            k += 1;
+                                            placed = true;
+                                            break;
+                                        }
+                                    }
+                                    if eobrun > 0 {
+                                        eobrun -= 1;
+                                        break;
+                                    }
+                                    if !placed && s != 0 {
+                                        return Err(ImgError::BadFormat);
                                     }
                                 }
                             }
+                            mcu_done += 1;
                         }
-
-                        // Write MCU into RGBX output
-                        let y_hs = comps[0].h_samp as usize;
-                        for py in 0..mcu_h {
-                            let gy = my * mcu_h + py;
-                            if gy >= height as usize { break; }
-                            for px in 0..mcu_w {
-                                let gx = mx * mcu_w + px;
-                                if gx >= width as usize { break; }
-                                let bx = (px / 8).min(y_hs - 1);
-                                let by = (py / 8).min(comps[0].v_samp as usize - 1);
-                                let yv = y_blocks[by * y_hs + bx][(py & 7) * 8 + (px & 7)];
-                                let (r, g, b) = if ncomp == 1 {
-                                    let v = yv.clamp(0, 255) as u8;
-                                    (v, v, v)
-                                } else {
-                                    let cx = (px * 8) / mcu_w;
-                                    let cy = (py * 8) / mcu_h;
-                                    let cb = cb_block[cy * 8 + cx] - 128;
-                                    let cr = cr_block[cy * 8 + cx] - 128;
-                                    let r = (yv + ((cr * 359) >> 8)).clamp(0, 255) as u8;
-                                    let g = (yv - ((cb * 88 + cr * 183) >> 8)).clamp(0, 255) as u8;
-                                    let b = (yv + ((cb * 454) >> 8)).clamp(0, 255) as u8;
-                                    (r, g, b)
-                                };
-                                rgbx[gy * width as usize + gx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                            }
-                        }
-                        mcu_done += 1;
                     }
                 }
-                return Ok(DecodedImage { width, height, rgbx });
+                pos = jb.scan_end_pos();
             }
             _ => {}
         }
+    }
+
+    if is_prog && seen_scan {
+        let npix = (width as usize).checked_mul(height as usize).ok_or(ImgError::TooBig)?;
+        let mut rgbx = vec![0u32; npix];
+        let mcu_w = max_h * 8;
+        let mcu_h = max_v * 8;
+        let y_hs = comps[0].h_samp as usize;
+        let y_vs = comps[0].v_samp as usize;
+        for my in 0..mcus_y {
+            for mx in 0..mcus_x {
+                let mut y_blocks = [[0i32; 64]; 4];
+                let mut cb_block = [128i32; 64];
+                let mut cr_block = [128i32; 64];
+                for ci in 0..ncomp {
+                    let hs = comps[ci].h_samp as usize;
+                    let vs = comps[ci].v_samp as usize;
+                    let stride_x = mcus_x * hs;
+                    let q = &qtables[comps[ci].qt_id as usize];
+                    for by in 0..vs {
+                        for bx in 0..hs {
+                            let bi = (my * vs + by) * stride_x + (mx * hs + bx);
+                            let mut coef = [0i32; 64];
+                            for k in 0..64 {
+                                coef[k] = (prog_planes[ci][bi][k] as i32).saturating_mul(q[k] as i32);
+                            }
+                            let pixels = idct_8x8(&coef);
+                            if ci == 0 {
+                                y_blocks[by * hs + bx] = pixels;
+                            } else if ci == 1 {
+                                cb_block = pixels;
+                            } else {
+                                cr_block = pixels;
+                            }
+                        }
+                    }
+                }
+                write_mcu_rgbx(
+                    &mut rgbx,
+                    width as usize,
+                    height as usize,
+                    mx,
+                    my,
+                    mcu_w,
+                    mcu_h,
+                    ncomp,
+                    y_hs,
+                    y_vs,
+                    &y_blocks,
+                    &cb_block,
+                    &cr_block,
+                );
+            }
+        }
+        return Ok(DecodedImage { width, height, rgbx });
     }
     Err(ImgError::Truncated)
 }
@@ -2027,4 +2375,47 @@ pub fn decode_webp(data: &[u8]) -> Result<DecodedImage, ImgError> {
     } else {
         Err(ImgError::BadFormat)
     }
+}
+
+/// Downscale an image proportionally with an integer box filter if either dimension exceeds `max_w` or `max_h`.
+pub fn fit_within(src: DecodedImage, max_w: u16, max_h: u16) -> DecodedImage {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let mw = max_w.max(1) as usize;
+    let mh = max_h.max(1) as usize;
+    if sw == 0 || sh == 0 || (sw <= mw && sh <= mh) || src.rgbx.len() < sw * sh {
+        return src;
+    }
+    // Scale preserving aspect ratio: find smaller scale ratio in fixed 16-bit denominator.
+    let (dw, dh) = if sw * mh >= sh * mw {
+        (mw, ((sh * mw) / sw).max(1))
+    } else {
+        (((sw * mh) / sh).max(1), mh)
+    };
+    let mut out = Vec::with_capacity(dw * dh);
+    for dy in 0..dh {
+        let sy0 = (dy * sh) / dh;
+        let sy1 = (((dy + 1) * sh) / dh).max(sy0 + 1).min(sh);
+        for dx in 0..dw {
+            let sx0 = (dx * sw) / dw;
+            let sx1 = (((dx + 1) * sw) / dw).max(sx0 + 1).min(sw);
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                let row = sy * sw;
+                for sx in sx0..sx1 {
+                    let px = src.rgbx[row + sx];
+                    sr += (px >> 16) & 0xFF;
+                    sg += (px >> 8) & 0xFF;
+                    sb += px & 0xFF;
+                    cnt += 1;
+                }
+            }
+            let c = cnt.max(1);
+            out.push(((sr / c) << 16) | ((sg / c) << 8) | (sb / c));
+        }
+    }
+    DecodedImage { width: dw as u16, height: dh as u16, rgbx: out }
 }

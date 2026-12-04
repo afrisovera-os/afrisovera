@@ -102,6 +102,7 @@ mod mesh;
 #[allow(dead_code)]
 #[path = "../nia.rs"]
 mod nia;
+mod nia_exec;
 #[path = "../keyseq.rs"]
 mod keyseq;
 #[path = "../appget.rs"]

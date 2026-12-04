@@ -647,7 +647,7 @@ unsafe fn key_byte(sc: u8) {
     }
     // A4: while a Nia app or Ring-3 Cell app runs (except while typing a Wi-Fi password),
     // keys reach the app as terminal sequences; Super with anything stays the desk's.
-    if !release && !SUPER && (crate::nia::app_running() || crate::desk::cell_owned()) && !crate::desk::wifi_typing_active() {
+    if !release && !SUPER && (crate::nia::app_running() || crate::desk::cell_owned()) && !crate::desk::wifi_typing_active() && !crate::desk::w18d_typing_active() {
         let mods = if SHIFT { crate::desk::cell_abi::SHIFT } else { 0 }
             | if ALT { crate::desk::cell_abi::ALT } else { 0 }
             | if CTRL { crate::desk::cell_abi::CTRL } else { 0 };
@@ -673,7 +673,9 @@ unsafe fn key_byte(sc: u8) {
         0x48 | 0x50 if ext && !release => crate::uart::history_key(code == 0x48), // Up/Down: shell history
         0x49 | 0x51 if ext && !release && SHIFT => crate::uart::console_page(code == 0x49), // Shift+PgUp/PgDn
         0x35 if ext && !release => {
-            crate::uart::inject(b'/');
+            if !crate::desk::push_hid_byte(b'/') {
+                crate::uart::inject(b'/');
+            }
             KEYS.fetch_add(1, Ordering::Relaxed);
         }
         _ if release || ext && code != 0x1C => {} // releases; Left/Right and the like
@@ -681,7 +683,10 @@ unsafe fn key_byte(sc: u8) {
             if let Some((plain, shifted)) = ascii(code) {
                 let letter = plain.is_ascii_lowercase();
                 let up = SHIFT ^ (caps_lock() && letter);
-                crate::uart::inject(if up { shifted } else { plain });
+                let c = if up { shifted } else { plain };
+                if !crate::desk::push_hid_byte(c) {
+                    crate::uart::inject(c);
+                }
                 KEYS.fetch_add(1, Ordering::Relaxed);
             }
         }

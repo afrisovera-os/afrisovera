@@ -22,6 +22,10 @@ pub mod check;
 // Pre-decoded fast bytecode execution engine (Wave 18 W18-C).
 #[path = "nia_bc.rs"]
 pub mod bc;
+// Native x86-64 AOT code generator (Wave 18 W18-C1).
+#[cfg(target_arch = "x86_64")]
+#[path = "nia_aot.rs"]
+pub mod aot;
 // On-OS Nia Script / WAT -> WASM 1.0 compiler for AfriSovera Studio (Wave 18 W18-C).
 #[path = "nia_wat.rs"]
 pub mod wat;
@@ -34,9 +38,9 @@ const MAX_FUNCS: usize = 128;
 const MAX_IMPORTS: usize = 16; // imported functions per module (8 until claude/nia-imports)
 const STACK_CAP: usize = 256;
 const LOCALS_CAP: usize = 32;
-const MAX_GLOBALS: usize = 16;
+pub(crate) const MAX_GLOBALS: usize = 16;
 const CTRL_CAP: usize = 32;
-const MEM_SIZE: usize = 65536; // 1 WASM page
+pub(crate) const MEM_SIZE: usize = 65536; // 1 WASM page
 // Nia guard (claude/nia-guard): how many WASM functions may be active at once
 // (`run` counts as one). Each level costs `invoke` + `run_body` frames on the
 // KERNEL stack, so recursion without a limit overran it. Host calls are not
@@ -619,9 +623,9 @@ fn keyq_pop() -> Option<u32> {
 fn loop_poll() -> Result<(), &'static str> {
     cell_forced_check()?;
     if gate_active() {
-        // SAFETY: single-threaded interpreter; checked every 1024 back-edges during gated runs.
+        // SAFETY: single-threaded interpreter; checked every 128 poll edges during gated runs.
         unsafe {
-            if (LOOP_BRANCHES & 1023) == 0 {
+            if (LOOP_BRANCHES & 127) == 0 {
                 gate_deadline_check()?;
             }
             LOOP_BRANCHES = LOOP_BRANCHES.wrapping_add(1);
@@ -1205,10 +1209,10 @@ fn mem_write64(addr: usize, v: i64) {
 }
 
 /// The trap for an access outside the app's 64 KiB of linear memory.
-const OOB: &str = "out of bounds memory access";
+pub(crate) const OOB: &str = "out of bounds memory access";
 /// The trap for an access inside the 64 KiB but past the app's `afri.memory` cap. It starts with OOB's text, so a
 /// grader looking for "out of bounds memory access" sees both.
-const CAP_OOB: &str = "out of bounds memory access (past the app's afri.memory cap)";
+pub(crate) const CAP_OOB: &str = "out of bounds memory access (past the app's afri.memory cap)";
 
 /// The running app's memory cap in bytes (afri.memory, OS_REQUESTS item 12): MEM_SIZE with no section and between
 /// runs. Set by run_app_body around `invoke` only; ea() reads it on every access.
@@ -5491,6 +5495,12 @@ impl<'a> Module<'a> {
                 &self.import_type,
             ) {
                 let mut host = BcHost { m: self };
+                #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+                if let Some(img) = aot::compile(&cm, self.run_index) {
+                    let r = crate::nia_exec::run(&img, &mut host);
+                    self.depth.set(0);
+                    return r;
+                }
                 let r = cm.exec(self.run_index, &mut host);
                 self.depth.set(0);
                 return r;

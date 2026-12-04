@@ -6,7 +6,10 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
-use super::style::{self, Ancestor, Display, FlexDir, Sheet, Style, TextAlign};
+use super::style::{
+    self, Ancestor, Display, FlexDir, Sheet, Style, TextAlign, ALIGN_CENTER, JUSTIFY_BETWEEN,
+    JUSTIFY_CENTER, JUSTIFY_END, JUSTIFY_START,
+};
 
 /// AFR-0001 Section 7.10 display-list limits and opcodes.
 pub const MAX_STREAM_BYTES: usize = 65_536;
@@ -25,7 +28,7 @@ pub const TAB_BAR_H: u16 = 22;
 pub const CHROME_H: u16 = NAV_BAR_H + TAB_BAR_H;
 pub const SCROLLBAR_W: u16 = 10;
 
-pub const MAX_BOXES: usize = 512;
+pub const MAX_BOXES: usize = 896;
 pub const TEXT_POOL_CAP: usize = 32 * 1024;
 pub const MAX_HITS: usize = 256;
 pub const MAX_IMG_SLOTS: usize = 32;
@@ -33,8 +36,8 @@ pub const MAX_FORMS: usize = 8;
 pub const MAX_INPUTS: usize = 16;
 const MAX_STACK: usize = 32;
 
-/// Built-in Dira 3.0 Start Page showcasing JS DOM, WebP, CSS Grid, custom variables, `calc()`, `:hover`, `@media`, inline SVG, and interactive form.
-pub const START_PAGE_HTML: &[u8] = br##"<style>:root { --gold: #F2C14E; --card: #1D1714; --surface: #120F0D; --text: #F2EADC; --line: #4A3B2F; } body { background-color: var(--surface); color: var(--text); } .hero { background-color: var(--card); border: 1px solid #C8963A; padding: 3px 8px; margin-bottom: 3px; border-radius: 8px; width: calc(100% - 2px); } .hero-row { display: flex; flex-direction: row; gap: 8px; } .hero-txt { width: calc(88% - 8px); } .hero h1 { color: var(--gold); font-size: large; margin-top: 0; margin-bottom: 0; } .sub { color: #B8A99A; font-size: small; margin-top: 0; margin-bottom: 0; } .searchbar { background-color: #181411; border: 1px solid var(--line); padding: 3px 6px; margin-top: 0; margin-bottom: 3px; display: flex; flex-direction: row; gap: 6px; width: calc(100% - 2px); } .searchbar input { width: 78%; background-color: #0E0B09; color: var(--text); border: 1px solid #5E4721; padding: 2px 6px; } .searchbar button { width: calc(22% - 6px); background-color: #2A211A; color: var(--gold); border: 1px solid #C8963A; padding: 2px 8px; } .sd { color: #E8DEC8; font-size: small; margin-top: 0; margin-bottom: 2px; } .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; } .dial { background-color: var(--card); border: 1px solid var(--line); padding: 2px 5px; border-radius: 6px; } .dial:hover { background-color: #2A211A; border-color: var(--gold); } .dial h3 { color: var(--gold); font-size: small; margin-top: 0; margin-bottom: 0; } .dial p { color: #9E8F80; font-size: small; margin-top: 0; margin-bottom: 0; } .tips { background-color: #181411; border: 1px solid #352A21; padding: 2px 6px; margin-top: 3px; color: #C4B6A4; font-size: small; width: calc(100% - 2px); } .tips p { margin-top: 0; margin-bottom: 0; } @media (max-width: 380px) { .grid { grid-template-columns: repeat(2, 1fr); } }</style><div class="hero"><div class="hero-row"><svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="12" fill="#120F0D" stroke="#F2C14E" stroke-width="1.5"/><polygon points="14,5 19,14 14,23 9,14" fill="#F2C14E"/><circle cx="14" cy="14" r="2.5" fill="#120F0D"/></svg><div class="hero-txt"><h1>Dira 3.0</h1><p class="sub">JS DOM, WebP, CSS Grid, SVG, Cookies, Forms and Tabs</p></div></div></div><form class="searchbar" action="https://lite.duckduckgo.com/lite/" method="get"><input type="text" name="q" placeholder="Search the web..."><button type="submit">Search</button></form><h3 class="sd">Speed Dial</h3><div class="grid"><a class="dial" href="https://lite.duckduckgo.com/lite/"><h3>DuckDuckGo</h3><p>duckduckgo.com</p></a><a class="dial" href="https://en.wikipedia.org/wiki/Main_Page"><h3>Wikipedia</h3><p>wikipedia.org</p></a><a class="dial" href="https://www.bbc.com/"><h3>BBC News</h3><p>bbc.com</p></a><a class="dial" href="https://github.com/"><h3>GitHub</h3><p>github.com</p></a><a class="dial" href="https://news.ycombinator.com/"><h3>Hacker News</h3><p>ycombinator.com</p></a><a class="dial" href="http://afrimail.local/"><h3>AfriCloud Webmail</h3><p>afrimail.local</p></a><a class="dial" href="http://afrihost.local/"><h3>AfriHost Local</h3><p>afrihost.local</p></a></div><div class="tips"><p>Click card or g: Go | Ctrl+T Tab | &lt; &gt; Back/Fwd | H Home | R Reload</p></div>"##;
+/// Built-in Dira 3.5 Start Page showcasing centered container, Flexbox, linear-gradient bar, box-shadow, SOF2 JPEG, JS/JSON DOM, WebP, CSS Grid, SVG, and interactive form.
+pub const START_PAGE_HTML: &[u8] = br##"<style>:root { --gold: #F2C14E; --card: #1D1714; --surface: #120F0D; --text: #F2EADC; --line: #4A3B2F; } body { background-color: var(--surface); color: var(--text); } .shell { width: 100%; max-width: 960px; margin: 0 auto; } .hero { background-color: var(--card); border: 1px solid #C8963A; padding: 3px 8px; margin-bottom: 3px; border-radius: 8px; width: calc(100% - 2px); box-shadow: 0 2px 6px rgba(0,0,0,0.4); } .hero-row { display: flex; flex-direction: row; align-items: center; gap: 8px; } .hero-txt { width: calc(88% - 8px); } .hero h1 { color: var(--gold); font-size: large; margin-top: 0; margin-bottom: 0; } .sub { color: #B8A99A; font-size: small; margin-top: 0; margin-bottom: 0; } .searchbar { background-color: #181411; border: 1px solid var(--line); padding: 3px 6px; margin-top: 0; margin-bottom: 3px; display: flex; flex-direction: row; justify-content: space-between; gap: 6px; width: calc(100% - 2px); } .searchbar input { width: 78%; background-color: #0E0B09; color: var(--text); border: 1px solid #5E4721; padding: 2px 6px; } .searchbar button { width: calc(22% - 6px); background-color: #2A211A; color: var(--gold); border: 1px solid #C8963A; padding: 2px 8px; } .sd { color: #E8DEC8; font-size: small; margin-top: 0; margin-bottom: 2px; } .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; } .dial { background-color: var(--card); border: 1px solid var(--line); padding: 2px 5px; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,0.35); } .dial:hover { background-color: #2A211A; border-color: var(--gold); } .dial h3 { color: var(--gold); font-size: small; margin-top: 0; margin-bottom: 0; } .dial p { color: #9E8F80; font-size: small; margin-top: 0; margin-bottom: 0; } .tips { background: linear-gradient(90deg, #1E1712, #14100D); border: 1px solid #352A21; padding: 2px 6px; margin-top: 3px; color: #C4B6A4; font-size: small; width: calc(100% - 2px); } .tips p { margin-top: 0; margin-bottom: 0; } @media (max-width: 380px) { .grid { grid-template-columns: repeat(2, 1fr); } }</style><div class="shell"><div class="hero"><div class="hero-row"><svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="12" fill="#120F0D" stroke="#F2C14E" stroke-width="1.5"/><polygon points="14,5 19,14 14,23 9,14" fill="#F2C14E"/><circle cx="14" cy="14" r="2.5" fill="#120F0D"/></svg><div class="hero-txt"><h1>Dira 3.5</h1><p class="sub">SOF2 JPEG, JS DOM, WebP, Flex/Grid, SVG and Tabs</p></div></div></div><form class="searchbar" action="https://lite.duckduckgo.com/lite/" method="get"><input type="text" name="q" placeholder="Search the web..."><button type="submit">Search</button></form><h3 class="sd">Speed Dial</h3><div class="grid"><a class="dial" href="https://lite.duckduckgo.com/lite/"><h3>DuckDuckGo</h3><p>duckduckgo.com</p></a><a class="dial" href="https://en.wikipedia.org/wiki/Main_Page"><h3>Wikipedia</h3><p>wikipedia.org</p></a><a class="dial" href="https://www.bbc.com/"><h3>BBC News</h3><p>bbc.com</p></a><a class="dial" href="https://github.com/"><h3>GitHub</h3><p>github.com</p></a><a class="dial" href="https://news.ycombinator.com/"><h3>Hacker News</h3><p>ycombinator.com</p></a><a class="dial" href="http://afrimail.local/"><h3>AfriCloud Webmail</h3><p>afrimail.local</p></a><a class="dial" href="http://afrihost.local/"><h3>AfriHost Local</h3><p>afrihost.local</p></a></div><div class="tips"><p>Click card or g: Go | Ctrl+T Tab | &lt; &gt; Back/Fwd | H Home | R Reload</p></div></div>"##;
 
 /// What a pointer click in the Dira graphical window hit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,6 +208,10 @@ struct StackFrame {
     flex_line_h: u16,
     flex_gap: u16,
     flex_cell_w: u16,
+    row_items: [(usize, usize, u16, u16); 12], // (box_start, hit_start, x_end, h)
+    n_row_items: usize,
+    child_box_start: usize,
+    child_hit_start: usize,
     is_tr: bool,
     tr_box_start: usize,
     grid_cols: u8,
@@ -233,6 +240,10 @@ impl StackFrame {
             flex_line_h: 0,
             flex_gap: 6,
             flex_cell_w: 0,
+            row_items: [(0, 0, 0, 0); 12],
+            n_row_items: 0,
+            child_box_start: 0,
+            child_hit_start: 0,
             is_tr: false,
             tr_box_start: 0,
             grid_cols: 0,
@@ -587,10 +598,20 @@ impl Document {
                             active_form = None;
                         }
                         if closing.flex_row && closing.flex_line_h > 0 {
+                            finalize_flex_row(
+                                &mut self.boxes[..self.nboxes],
+                                &mut self.hits[..self.nhits],
+                                closing.inner_x,
+                                closing.inner_w,
+                                closing.flex_line_h,
+                                closing.style.justify,
+                                closing.style.align_items,
+                                &closing.row_items[..closing.n_row_items],
+                            );
                             if closing.grid_cols > 0 && closing.grid_row_start < self.nboxes {
                                 let rh = closing.flex_line_h;
                                 for b in &mut self.boxes[closing.grid_row_start..self.nboxes] {
-                                    if b.y == closing.flex_line_y && b.h < rh && ((b.style.bg >> 24) != 0 || b.style.border_w > 0) {
+                                    if b.y == closing.flex_line_y && b.h < rh && ((b.style.bg >> 24) != 0 || (b.style.bg_grad >> 24) != 0 || b.style.border_w > 0) {
                                         b.h = rh;
                                     }
                                 }
@@ -606,6 +627,10 @@ impl Document {
                             }
                         }
                         cur_y = cur_y.saturating_add(closing.style.pad_bottom as u32 + closing.style.border_w as u32);
+                        let min_end = closing.start_y.saturating_add(closing.style.min_height_px as u32);
+                        if cur_y < min_end {
+                            cur_y = min_end;
+                        }
                         if let Some(bi) = closing.box_idx {
                             let total_h = cur_y.saturating_sub(closing.start_y).max(1).min(u16::MAX as u32) as u16;
                             self.boxes[bi].h = total_h;
@@ -622,10 +647,21 @@ impl Document {
                         depth -= 1;
                         let parent = &mut stack[depth];
                         if parent.flex_row {
-                            let item_w = closing.box_idx.map(|bi| self.boxes[bi].w).unwrap_or(closing.inner_w);
-                            let item_h = closing.box_idx.map(|bi| self.boxes[bi].h).unwrap_or_else(|| {
-                                cur_y.saturating_sub(closing.start_y).min(u16::MAX as u32) as u16
-                            });
+                            let (item_x, item_w, item_h) = if let Some(bi) = closing.box_idx {
+                                (self.boxes[bi].x, self.boxes[bi].w, self.boxes[bi].h)
+                            } else {
+                                let x0 = if closing.child_box_start < self.nboxes { self.boxes[closing.child_box_start].x } else { parent.flex_x };
+                                (x0, closing.inner_w, cur_y.saturating_sub(closing.start_y).min(u16::MAX as u32) as u16)
+                            };
+                            if parent.n_row_items < parent.row_items.len() {
+                                parent.row_items[parent.n_row_items] = (
+                                    closing.child_box_start,
+                                    closing.child_hit_start,
+                                    item_x.saturating_add(item_w),
+                                    item_h,
+                                );
+                                parent.n_row_items += 1;
+                            }
                             parent.flex_line_h = parent.flex_line_h.max(item_h);
                             parent.flex_x = parent.flex_x.saturating_add(item_w).saturating_add(parent.flex_gap);
                             if parent.grid_cols > 0 {
@@ -891,6 +927,8 @@ impl Document {
                     continue;
                 }
 
+                let open_box_idx = self.nboxes;
+                let open_hit_idx = self.nhits;
                 let parent = &mut stack[depth];
                 let mut box_x = parent.inner_x;
                 let mut box_w = parent.inner_w;
@@ -915,9 +953,26 @@ impl Document {
                         ((parent.inner_w.saturating_sub(gap)) / 2).max(80)
                     };
                     box_w = desired.min(parent.inner_w);
+                    if st.max_width_px > 0 {
+                        box_w = box_w.min(st.max_width_px);
+                    }
+                    if st.min_width_px > 0 {
+                        box_w = box_w.max(st.min_width_px).min(parent.inner_w);
+                    }
                     let wrap_grid = parent.grid_cols > 0 && parent.grid_col >= parent.grid_cols;
                     let wrap_flex = parent.style.flex_wrap && parent.flex_x > parent.inner_x && parent.flex_x.saturating_add(box_w) > right_lim;
                     if wrap_grid || (parent.grid_cols == 0 && wrap_flex) {
+                        finalize_flex_row(
+                            &mut self.boxes[..open_box_idx],
+                            &mut self.hits[..open_hit_idx],
+                            parent.inner_x,
+                            parent.inner_w,
+                            parent.flex_line_h,
+                            parent.style.justify,
+                            parent.style.align_items,
+                            &parent.row_items[..parent.n_row_items],
+                        );
+                        parent.n_row_items = 0;
                         parent.flex_line_y = parent.flex_line_y.saturating_add(parent.flex_line_h as u32 + gap as u32);
                         parent.flex_x = parent.inner_x;
                         parent.flex_line_h = 0;
@@ -935,13 +990,27 @@ impl Document {
                     } else if st.width_px > 0 {
                         box_w = st.width_px.min(parent.inner_w);
                     }
-                    if st.mar_left > 0 {
-                        let m = st.mar_left.min(box_w.saturating_sub(24));
-                        box_x = box_x.saturating_add(m);
-                        box_w = box_w.saturating_sub(m);
+                    if st.max_width_px > 0 {
+                        box_w = box_w.min(st.max_width_px).min(parent.inner_w);
                     }
-                    if st.mar_right > 0 {
-                        box_w = box_w.saturating_sub(st.mar_right).max(24);
+                    if st.min_width_px > 0 {
+                        box_w = box_w.max(st.min_width_px).min(parent.inner_w);
+                    }
+                    if st.mar_left_auto && st.mar_right_auto {
+                        let slack = parent.inner_w.saturating_sub(box_w);
+                        box_x = parent.inner_x.saturating_add(slack / 2);
+                    } else if st.mar_left_auto {
+                        let slack = parent.inner_w.saturating_sub(box_w);
+                        box_x = parent.inner_x.saturating_add(slack);
+                    } else {
+                        if st.mar_left > 0 {
+                            let m = st.mar_left.min(box_w.saturating_sub(24));
+                            box_x = box_x.saturating_add(m);
+                            box_w = box_w.saturating_sub(m);
+                        }
+                        if st.mar_right > 0 {
+                            box_w = box_w.saturating_sub(st.mar_right).max(24);
+                        }
                     }
                     if st.mar_top > 0 {
                         cur_y = cur_y.saturating_add(st.mar_top as u32);
@@ -992,6 +1061,8 @@ impl Document {
                         b.w = if st.width_pct > 0 || st.width_px > 0 { box_w } else if ikind == InputKind::Submit { box_w.min(140) } else { box_w.min(280) };
                         b.h = (st.cap_px as u16).saturating_add(st.pad_top + st.pad_bottom + 6);
                         b.style = st;
+                b.style.bg_grad = 0;
+                b.style.shadow = false;
                         if ikind == InputKind::Submit {
                             b.submit_form = fidx as u16;
                         } else if self.ninputs < MAX_INPUTS {
@@ -1032,6 +1103,8 @@ impl Document {
                 }
 
                 let is_container_box = (st.bg >> 24) != 0
+                    || (st.bg_grad >> 24) != 0
+                    || st.shadow
                     || st.border_w > 0
                     || st.pad_top > 0
                     || st.pad_left > 0
@@ -1119,7 +1192,7 @@ impl Document {
                     let g = st.gap;
                     let gaps = g.saturating_mul((grid_cols as u16).saturating_sub(1));
                     (inner_w.saturating_sub(gaps) / (grid_cols as u16).max(1)).max(40)
-                } else if is_flex_row {
+                } else if is_flex_row && st.justify == JUSTIFY_START && !st.flex_wrap {
                     let cols = count_row_children(&html[i..], tname);
                     if cols > 0 {
                         let gap = st.gap;
@@ -1153,6 +1226,10 @@ impl Document {
                     flex_line_h: 0,
                     flex_gap: st.gap.max(if style::eq_ic(tname, b"tr") { 0 } else { 6 }),
                     flex_cell_w,
+                    row_items: [(0, 0, 0, 0); 12],
+                    n_row_items: 0,
+                    child_box_start: open_box_idx,
+                    child_hit_start: open_hit_idx,
                     is_tr: style::eq_ic(tname, b"tr"),
                     tr_box_start: self.nboxes,
                     grid_cols,
@@ -1242,6 +1319,8 @@ impl Document {
                 b.w = avail_w;
                 b.h = line_h;
                 b.style = st;
+                b.style.bg_grad = 0;
+                b.style.shadow = false;
                 if frame.box_idx.is_some() {
                     b.style.bg = 0;
                     b.style.border_w = 0;
@@ -1547,7 +1626,33 @@ impl Document {
             };
             let draw_fg = if is_hov && (bx.hover_fg >> 24) != 0 { bx.hover_fg } else { bx.style.fg };
 
-            if (draw_bg >> 24) != 0 {
+            if bx.style.shadow {
+                let sx = bx.x.saturating_add(2).min(body_w.saturating_sub(1));
+                let sw = bx.w.min(body_w.saturating_sub(sx));
+                let sy = vtop.saturating_add(vh_vis).min(vh.saturating_sub(1));
+                let sh = 2u16.min(vh.saturating_sub(sy));
+                if sw > 0 && sh > 0 {
+                    enc.fill(sx, sy, sw, sh, 0x48_00_00_00);
+                }
+            }
+            if !is_hov && (bx.style.bg_grad >> 24) != 0 && (draw_bg >> 24) != 0 && vh_vis >= 2 {
+                let bands = vh_vis.min(8);
+                let mut cur_b = 0u16;
+                for k in 0..bands {
+                    let y0 = (k * vh_vis) / bands;
+                    let y1 = ((k + 1) * vh_vis) / bands;
+                    let bh = y1.saturating_sub(y0);
+                    if bh == 0 {
+                        continue;
+                    }
+                    let col = lerp_argb(draw_bg, bx.style.bg_grad, k as u32, (bands - 1).max(1) as u32);
+                    enc.fill(bx.x, vtop.saturating_add(y0), bx.w, bh, col);
+                    cur_b = y1;
+                }
+                if cur_b < vh_vis {
+                    enc.fill(bx.x, vtop.saturating_add(cur_b), bx.w, vh_vis - cur_b, bx.style.bg_grad);
+                }
+            } else if (draw_bg >> 24) != 0 {
                 enc.fill(bx.x, vtop, bx.w, vh_vis, draw_bg);
             }
             if bx.style.border_w > 0 && (draw_bd >> 24) != 0 {
@@ -1663,6 +1768,72 @@ fn parse_svg_viewbox_dims(inside: &[u8]) -> (Option<u16>, Option<u16>) {
         (Some(vals[2]), Some(vals[3]))
     } else {
         (None, None)
+    }
+}
+
+fn lerp_argb(c0: u32, c1: u32, num: u32, den: u32) -> u32 {
+    let den = den.max(1);
+    let mix = |shift: u32| -> u32 {
+        let a = (c0 >> shift) & 0xFF;
+        let b = (c1 >> shift) & 0xFF;
+        let v = (a * (den - num) + b * num) / den;
+        (v & 0xFF) << shift
+    };
+    mix(24) | mix(16) | mix(8) | mix(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_flex_row(
+    boxes: &mut [LayoutBox],
+    hits: &mut [HitLink],
+    inner_x: u16,
+    inner_w: u16,
+    line_h: u16,
+    justify: u8,
+    align_items: u8,
+    items: &[(usize, usize, u16, u16)],
+) {
+    if items.is_empty() || (justify == JUSTIFY_START && align_items != ALIGN_CENTER) {
+        return;
+    }
+    let right_lim = inner_x.saturating_add(inner_w);
+    let mut row_end = inner_x;
+    for &(_, _, x_end, _) in items {
+        row_end = row_end.max(x_end);
+    }
+    let slack = right_lim.saturating_sub(row_end);
+    let n = items.len();
+    for (idx, &(b0, h0, _, ih)) in items.iter().enumerate() {
+        let b1 = items.get(idx + 1).map_or(boxes.len(), |n| n.0).min(boxes.len());
+        let h1 = items.get(idx + 1).map_or(hits.len(), |n| n.1).min(hits.len());
+        let dx: u16 = match justify {
+            JUSTIFY_CENTER => slack / 2,
+            JUSTIFY_END => slack,
+            JUSTIFY_BETWEEN if n >= 2 => ((slack as usize * idx) / (n - 1)) as u16,
+            _ => 0,
+        };
+        let dy: u32 = if align_items == ALIGN_CENTER && line_h > ih {
+            ((line_h - ih) / 2) as u32
+        } else {
+            0
+        };
+        if dx == 0 && dy == 0 {
+            continue;
+        }
+        if b0 < b1 {
+            for b in &mut boxes[b0..b1] {
+                let max_x = right_lim.saturating_sub(b.w);
+                b.x = b.x.saturating_add(dx).min(max_x);
+                b.y = b.y.saturating_add(dy);
+            }
+        }
+        if h0 < h1 {
+            for h in &mut hits[h0..h1] {
+                let max_x = right_lim.saturating_sub(h.w);
+                h.x = h.x.saturating_add(dx).min(max_x);
+                h.y = h.y.saturating_add(dy);
+            }
+        }
     }
 }
 

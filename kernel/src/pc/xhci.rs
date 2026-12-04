@@ -2143,7 +2143,9 @@ pub fn poll() {
         if let Some((_, c)) = HELD {
             let now = crate::timer::cycles();
             if now >= REPEAT_AT {
-                crate::uart::inject(c);
+                if !crate::desk::push_hid_byte(c) {
+                    crate::uart::inject(c);
+                }
                 REPEATS += 1;
                 REPEAT_AT = now + crate::timer::hz() / 30;
             }
@@ -2276,7 +2278,11 @@ unsafe fn handle(ev: Trb) {
                 }
                 // A4: while a Nia app or Ring-3 Cell app runs (except while typing a Wi-Fi password),
                 // keys reach the app as terminal sequences; Super with anything stays the desk's.
-                if (crate::nia::app_running() || crate::desk::cell_owned()) && !crate::desk::wifi_typing_active() && !sup {
+                if (crate::nia::app_running() || crate::desk::cell_owned())
+                    && !crate::desk::wifi_typing_active()
+                    && !crate::desk::w18d_typing_active()
+                    && !sup
+                {
                     let ctrl = r[0] & 0x11 != 0;
                     let mods = if shift { crate::desk::cell_abi::SHIFT } else { 0 }
                         | if alt { crate::desk::cell_abi::ALT } else { 0 }
@@ -2311,7 +2317,9 @@ unsafe fn handle(ev: Trb) {
                 // Caps Lock turns letters only; Shift with it gives small letters
                 let up = if (0x04..=0x1D).contains(&k) { shift ^ crate::ps2::caps_lock() } else { shift };
                 if let Some(c) = ascii(k, up) {
-                    crate::uart::inject(c);
+                    if !crate::desk::push_hid_byte(c) {
+                        crate::uart::inject(c);
+                    }
                     KEYS += 1;
                     // the newest key pressed is the one that repeats while held
                     HELD = Some((k, c));

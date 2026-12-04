@@ -2173,6 +2173,58 @@ fn cell_glyph(cx: i32, y: i32, ch: u8, c: u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn draw_x_mark(cx: i32, cy: i32, color: u32) {
+    for d in -2..=2 {
+        rect(cx + d, cy + d, 1, 1, color);
+        rect(cx + d, cy - d, 1, 1, color);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kazi_panel_w18d_controls() {
+    let s = st();
+    let (x, y, w, h) = super::kazi_box();
+    let bot_y = y + h - 34;
+    rect(x + 2, bot_y, w - 4, 32, SURFACE);
+    rect(x + 10, bot_y, w - 20, 1, LINE);
+    let max_rows = super::kazi_max_rows();
+    super::kazi_for_each_visible(s.kazi_filter, max_rows, &mut |row, _done, prio, _txt| {
+        let pr = super::kazi_row_prio_rect(row);
+        chip(pr.0, pr.1, pr.2, pr.3, 2, if prio { GOLD_DARK } else { SURFACE2 });
+        cut_frame(pr.0, pr.1, pr.2, pr.3, 2, 2, 2, 2, if prio { GOLD } else { LINE });
+        text(pr.0 + (pr.2 - text_w(b"!", 1)) / 2, pr.1 + 4, b"!", if prio { GOLD_PALE } else { DIM }, 1);
+        let dr = super::kazi_row_del_rect(row);
+        chip(dr.0, dr.1, dr.2, dr.3, 2, SURFACE2);
+        cut_frame(dr.0, dr.1, dr.2, dr.3, 2, 2, 2, 2, RED);
+        draw_x_mark(dr.0 + dr.2 / 2, dr.1 + dr.3 / 2, RED);
+    });
+    let (draft, typing, prio) = super::kazi_input_snap();
+    let ir = super::kazi_input_rect();
+    rect(ir.0, ir.1, ir.2, ir.3, TERM_BG);
+    cut_frame(ir.0, ir.1, ir.2, ir.3, 2, 2, 2, 2, if typing { GOLD } else { LINE });
+    if draft.is_empty() && !typing {
+        let (hint, _) = fit(lang::t(lang::Msg::KaziHintShort), (ir.2 - 12).max(16), 1);
+        text(ir.0 + 6, ir.1 + 6, hint, DIM, 1);
+    } else {
+        let (lbl, _) = fit(draft, (ir.2 - 18).max(16), 1);
+        text(ir.0 + 6, ir.1 + 6, lbl, TEXT, 1);
+        if typing {
+            let cx = (ir.0 + 6 + text_w(lbl, 1) + 1).min(ir.0 + ir.2 - 5);
+            rect(cx, ir.1 + 4, 2, 12, GOLD);
+        }
+    }
+    let pr = super::kazi_prio_rect();
+    chip(pr.0, pr.1, pr.2, pr.3, 3, if prio { GOLD_DARK } else { SURFACE2 });
+    cut_frame(pr.0, pr.1, pr.2, pr.3, 3, 3, 3, 3, if prio { GOLD } else { LINE });
+    text(pr.0 + (pr.2 - text_w(b"!", 1)) / 2, pr.1 + 6, b"!", if prio { GOLD_PALE } else { TEXT }, 1);
+    let ar = super::kazi_add_rect();
+    chip(ar.0, ar.1, ar.2, ar.3, 3, GOLD_DARK);
+    cut_frame(ar.0, ar.1, ar.2, ar.3, 3, 3, 3, 3, GOLD);
+    let (albl, _) = fit(lang::t(lang::Msg::KaziAddShort), (ar.2 - 8).max(16), 1);
+    text(ar.0 + (ar.2 - text_w(albl, 1)) / 2, ar.1 + 6, albl, GOLD_PALE, 1);
+}
+
 fn files_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
     let s = st();
     let split = files_split(a);
@@ -2191,6 +2243,7 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
         }
     }
     rect(x + split, y, 1, foot - y, LINE);
+    let rows_bot = y + super::files_rows_bottom(a).min(foot - y);
     let mut order = [0usize; crate::vfs::MAX_FILES];
     let total = super::files_ordered(&mut order);
     let top = super::files_top().min(total);
@@ -2199,7 +2252,7 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
         let left = file_left_over(i);
         let rh = file_row_h();
         let ry = y + 22 + row * rh;
-        if ry + rh > foot {
+        if ry + rh > rows_bot {
             break;
         }
         let sel = s.files_sel == Some(i);
@@ -2244,6 +2297,28 @@ fn files_app(a: usize, x: i32, y: i32, w: i32, _h: i32) {
     }
     if row == 0 {
         text(x + 10, y + 30, lang::t(lang::Msg::FilesNone), DIM, 1);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sr = super::files_search_rect(a);
+        let (sx, sy, sw, sh) = (x + sr.0, y + sr.1, sr.2, sr.3);
+        let (q, active) = super::files_search_snap();
+        rect(sx, sy, sw, sh, TERM_BG);
+        cut_frame(sx, sy, sw, sh, 2, 2, 2, 2, if active { GOLD } else { LINE });
+        if q.is_empty() && !active {
+            let (hint, _) = fit(lang::t(lang::Msg::FilesSearchShort), (sw - 12).max(16), 1);
+            text(sx + 6, sy + 5, hint, DIM, 1);
+        } else {
+            let (lbl, _) = fit(q, (sw - 26).max(16), 1);
+            text(sx + 6, sy + 5, lbl, TEXT, 1);
+            if active {
+                let cx = (sx + 6 + text_w(lbl, 1) + 1).min(sx + sw - 18);
+                rect(cx, sy + 3, 2, 12, GOLD);
+            }
+            if !q.is_empty() {
+                draw_x_mark(sx + sw - 10, sy + sh / 2, DIM);
+            }
+        }
     }
     // the preview pane, above the foot
     let (px, pw) = (x + split + 1, w - split - 1);
@@ -3397,6 +3472,13 @@ pub(super) fn fit_report(l: lang::Lang, bad: &mut dyn FnMut(&str, i32, i32)) {
     }
     check(name(lang::Msg::KaziNone), w_of(lang::Msg::KaziNone), kw - 28);
     check(name(lang::Msg::KaziClose), w_of(lang::Msg::KaziClose), (super::kazi_close_rect().2 - 6).max(16));
+    check(name(lang::Msg::KaziAddShort), w_of(lang::Msg::KaziAddShort), (super::kazi_add_rect().2 - 8).max(16));
+    check(name(lang::Msg::KaziHintShort), w_of(lang::Msg::KaziHintShort), (super::kazi_input_rect().2 - 12).max(16));
+    check(
+        name(lang::Msg::FilesSearchShort),
+        w_of(lang::Msg::FilesSearchShort),
+        (super::files_search_rect(App::Files as usize).2 - 12).max(16),
+    );
     check(name(lang::Msg::PichaTitle), w_of(lang::Msg::PichaTitle), 56);
     let ptool_w = (super::picha_tool_rects()[0].2 - 4).max(16);
     for m in [
@@ -3961,6 +4043,8 @@ pub(super) fn draw() {
     }
     if s.kazi_open {
         kazi_panel();
+        #[cfg(target_arch = "x86_64")]
+        kazi_panel_w18d_controls();
     }
     if super::picha_snap().0 {
         picha_panel();
@@ -4065,6 +4149,8 @@ pub(super) fn draw_damage(boxes: &[Rect]) {
             }
             if s.kazi_open && touches(panel_box(kazi_box()), r) {
                 kazi_panel();
+                #[cfg(target_arch = "x86_64")]
+                kazi_panel_w18d_controls();
                 layers += 1;
             }
             if super::picha_snap().0 && touches(panel_box(picha_box()), r) {

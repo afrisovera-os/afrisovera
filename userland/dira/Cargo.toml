@@ -41,7 +41,8 @@ bench = false
 # overflow checks on (an arithmetic mistake stops at its line, as in the stick's build).
 [profile.dev]
 panic = "abort"
-opt-level = "s"
+opt-level = "z"
+lto = "thin"
 debug-assertions = true
 overflow-checks = true
 debug = false
