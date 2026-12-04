@@ -93,8 +93,8 @@ static mut INFO: Info = Info {
 const TEST_ID: (u16, u16) = (0x46F4, 0xAF02);
 /// Intel's legacy controllers (before the bootloader parts).
 const INTEL_LEGACY: [u16; 4] = [0x07DC, 0x0A2A, 0x0A2B, 0x0AA7];
-/// Intel Generation-2 TLV controllers (e.g. AX211 `8087:0033`), which do not use legacy `.bseq` patches (`W17-C`).
-const INTEL_GEN2_TLV: [u16; 1] = [0x0033];
+/// Intel Generation-2 TLV controllers (9260, AX200, AX201, AX210, AX211, BE200, 9560), which use TLV probes instead of legacy `.bseq` patches (`W17-C` / `W19-A2`).
+const INTEL_GEN2_TLV: [u16; 7] = [0x0025, 0x0026, 0x0029, 0x0032, 0x0033, 0x0036, 0x0AAA];
 
 /// One event packet from the interrupt endpoint (xhci.rs, timer interrupt).
 pub fn packet(pkt: &[u8]) {
@@ -595,6 +595,8 @@ fn start() -> bool {
             }
             _ => crate::kprintln!("bt: Intel Read Version failed"),
         }
+    } else if vid != 0 && vid != 0x8087 && (vid, pid) != TEST_ID {
+        info.fw = "ROM (vendor USB Bluetooth controller)";
     }
     info.started = true;
     true

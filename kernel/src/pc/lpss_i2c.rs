@@ -49,6 +49,18 @@ pub(crate) const BINDS: &[Part] = &[
     hwdb::pci(0x8086, 0x7ACD, "Intel Alder Lake-S Serial IO I2C 1"),
     hwdb::pci(0x8086, 0x7ACE, "Intel Alder Lake-S Serial IO I2C 2"),
     hwdb::pci(0x8086, 0x7ACF, "Intel Alder Lake-S Serial IO I2C 3"),
+    hwdb::pci(0x8086, 0x7A4C, "Intel Raptor Lake-S Serial IO I2C 0"),
+    hwdb::pci(0x8086, 0x7A4D, "Intel Raptor Lake-S Serial IO I2C 1"),
+    hwdb::pci(0x8086, 0x7A4E, "Intel Raptor Lake-S Serial IO I2C 2"),
+    hwdb::pci(0x8086, 0x7A4F, "Intel Raptor Lake-S Serial IO I2C 3"),
+    hwdb::pci(0x8086, 0x7A7C, "Intel Raptor Lake-S Serial IO I2C 4"),
+    hwdb::pci(0x8086, 0x7A7D, "Intel Raptor Lake-S Serial IO I2C 5"),
+    hwdb::pci(0x8086, 0x7E78, "Intel Meteor Lake-P Serial IO I2C 0"),
+    hwdb::pci(0x8086, 0x7E79, "Intel Meteor Lake-P Serial IO I2C 1"),
+    hwdb::pci(0x8086, 0x7E7A, "Intel Meteor Lake-P Serial IO I2C 2"),
+    hwdb::pci(0x8086, 0x7E7B, "Intel Meteor Lake-P Serial IO I2C 3"),
+    hwdb::pci(0x8086, 0x7E50, "Intel Meteor Lake-P Serial IO I2C 4"),
+    hwdb::pci(0x8086, 0x7E51, "Intel Meteor Lake-P Serial IO I2C 5"),
 ];
 
 const IC_CON: u64 = 0x00;

@@ -1140,7 +1140,27 @@ pub(crate) const SERIAL_BINDS: &[Part] = &[
     usb_class(0x02, 0x02, 0x02, 7, "CDC-ACM Serial (V.250)"),
 ];
 pub(crate) const BT_BINDS: &[Part] = &[
+    usb_id(0x8087, 0x0025, "Intel Wireless 9260 Bluetooth"),
+    usb_id(0x8087, 0x0026, "Intel Wi-Fi 6 AX201 Bluetooth"),
+    usb_id(0x8087, 0x0029, "Intel Wi-Fi 6 AX200 Bluetooth"),
+    usb_id(0x8087, 0x0032, "Intel Wi-Fi 6E AX210 Bluetooth"),
     usb_id(0x8087, 0x0033, "Intel AX211 Bluetooth"),
+    usb_id(0x8087, 0x0036, "Intel Wi-Fi 7 BE200 Bluetooth"),
+    usb_id(0x8087, 0x0AAA, "Intel Wireless 9560 Bluetooth"),
+    usb_id(0x0BDA, 0x8771, "Realtek RTL8761B Bluetooth"),
+    usb_id(0x0BDA, 0xB00A, "Realtek RTL8723DE Bluetooth"),
+    usb_id(0x0BDA, 0xB00C, "Realtek RTL8822CE Bluetooth"),
+    usb_id(0x0BDA, 0xB85B, "Realtek RTL8852BE Bluetooth"),
+    usb_id(0x0BDA, 0xC821, "Realtek RTL8821CE Bluetooth"),
+    usb_id(0x0BDA, 0xC822, "Realtek RTL8822CE Bluetooth"),
+    usb_id(0x0BDA, 0x2852, "Realtek RTL8852AE Bluetooth"),
+    usb_id(0x0E8D, 0x0608, "MediaTek MT7921K Bluetooth"),
+    usb_id(0x0E8D, 0x7961, "MediaTek MT7921 Bluetooth"),
+    usb_id(0x0E8D, 0x7922, "MediaTek MT7922 Bluetooth"),
+    usb_id(0x0A5C, 0x21E8, "Broadcom BCM20702A0 Bluetooth"),
+    usb_id(0x0A5C, 0x6412, "Broadcom BCM2045 Bluetooth"),
+    usb_id(0x0CF3, 0xE300, "Qualcomm QCA61x4 Bluetooth"),
+    usb_id(0x0CF3, 0xE007, "Qualcomm QCA9377 Bluetooth"),
     usb_class(0xE0, 1, 1, 7, "Bluetooth HCI"),
 ];
 pub(crate) const VIDEO_BINDS: &[Part] = &[usb_class(0x0E, 1, 0, 3, "USB Video Class")];

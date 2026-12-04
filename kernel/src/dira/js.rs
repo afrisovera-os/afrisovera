@@ -1,12 +1,13 @@
-//! Dira W18-B3 bounded, zero-unsafe JavaScript and DOM micro-engine.
+//! Dira W19-B bounded, zero-unsafe JavaScript and DOM micro-engine.
 //!
 //! Pure `#![no_std]` + `alloc` code (`#![forbid(unsafe_code)]`, zero writable statics):
 //! - Fuel-bounded (`MAX_STEPS = 8192`) and depth-bounded (`MAX_DEPTH = 16`).
-//! - Supports `var`/`let`/`const`, `function`, `if`/`else`, `while`/`for`, `return`,
-//!   arrays, arithmetic/logic operators, string concatenation, and DOM updates:
-//!   `document.getElementById`, `document.querySelector`, `document.title`,
-//!   `document.write`, `console.log`, and `.textContent`/`.innerText`/`.innerHTML`/
-//!   `.className`/`.value`/`.style.{display,color,background,backgroundColor}`/`.setAttribute`.
+//! - Supports `var`/`let`/`const`, `function`, arrow lambdas (`=>`), `if`/`else`,
+//!   `while`/`for`, `return`, arrays (`map`, `filter`, `forEach`, `join`, `push`),
+//!   `JSON.{parse,stringify}`, `Math.*`, `Boolean`, `location`/`window.location`,
+//!   origin-scoped `localStorage`/`sessionStorage`, and DOM updates
+//!   (`createElement`, `appendChild`, `remove`, `querySelectorAll`, `getElementById`,
+//!   `querySelector`, `write`, `.classList`, `.style`, `.setAttribute`, `addEventListener`).
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
@@ -21,6 +22,12 @@ const MAX_VARS: usize = 64;
 const MAX_FUNCS: usize = 32;
 const MAX_ARRAY: usize = 128;
 const MAX_LOGS: usize = 16;
+const MAX_STORE_KEYS: usize = 32;
+const MAX_KEY_BYTES: usize = 128;
+const MAX_VAL_BYTES: usize = 1024;
+const MAX_DETACHED: usize = 128;
+const MAX_JSON_OUT: usize = 16 * 1024;
+const MAX_URL_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Val {
@@ -97,9 +104,89 @@ struct FuncEntry {
     tokens: Vec<Tok>,
 }
 
+#[derive(Clone, Default)]
+struct MemStore {
+    entries: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+impl MemStore {
+    fn count(&self, origin: &[u8]) -> usize {
+        let mut n = 0usize;
+        for (o, _, _) in &self.entries {
+            if o.as_slice() == origin {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn exec(&mut self, origin: &[u8], method: &[u8], args: &[Val]) -> Val {
+        let a0 = args.first().map_or_else(Vec::new, |v| v.to_bytes());
+        match method {
+            b"getItem" => {
+                for (o, k, v) in &self.entries {
+                    if o.as_slice() == origin && k.as_slice() == a0.as_slice() {
+                        return Val::Str(v.clone());
+                    }
+                }
+                Val::Null
+            }
+            b"setItem" => {
+                if args.len() >= 2 {
+                    let k = &a0[..a0.len().min(MAX_KEY_BYTES)];
+                    let raw_v = args[1].to_bytes();
+                    let v = &raw_v[..raw_v.len().min(MAX_VAL_BYTES)];
+                    for (o, ek, ev) in &mut self.entries {
+                        if o.as_slice() == origin && ek.as_slice() == k {
+                            ev.clear();
+                            ev.extend_from_slice(v);
+                            return Val::Undefined;
+                        }
+                    }
+                    if self.entries.len() < MAX_STORE_KEYS {
+                        self.entries.push((origin.to_vec(), k.to_vec(), v.to_vec()));
+                    }
+                }
+                Val::Undefined
+            }
+            b"removeItem" => {
+                self.entries.retain(|(o, k, _)| !(o.as_slice() == origin && k.as_slice() == a0.as_slice()));
+                Val::Undefined
+            }
+            b"clear" => {
+                self.entries.retain(|(o, _, _)| o.as_slice() != origin);
+                Val::Undefined
+            }
+            b"key" => {
+                let want = args.first().map_or(-1, |v| v.to_int());
+                if want < 0 {
+                    return Val::Null;
+                }
+                let mut seen = 0usize;
+                for (o, k, _) in &self.entries {
+                    if o.as_slice() == origin {
+                        if seen == want as usize {
+                            return Val::Str(k.clone());
+                        }
+                        seen += 1;
+                    }
+                }
+                Val::Null
+            }
+            _ => Val::Undefined,
+        }
+    }
+}
+
 pub struct JsRuntime {
     vars: Vec<VarEntry>,
     funcs: Vec<FuncEntry>,
+    detached: Vec<(u64, Vec<u8>)>,
+    next_node_id: u64,
+    local_store: MemStore,
+    session_store: MemStore,
+    pub page_url: Vec<u8>,
+    pub nav_url: Option<Vec<u8>>,
     pub logs: Vec<Vec<u8>>,
     pub steps_used: usize,
     pub fuel_exhausted: bool,
@@ -110,6 +197,12 @@ impl JsRuntime {
         Self {
             vars: Vec::new(),
             funcs: Vec::new(),
+            detached: Vec::new(),
+            next_node_id: 0,
+            local_store: MemStore::default(),
+            session_store: MemStore::default(),
+            page_url: Vec::new(),
+            nav_url: None,
             logs: Vec::new(),
             steps_used: 0,
             fuel_exhausted: false,
@@ -119,9 +212,24 @@ impl JsRuntime {
     pub fn reset(&mut self) {
         self.vars.clear();
         self.funcs.clear();
+        self.detached.clear();
+        self.next_node_id = 0;
+        self.nav_url = None;
         self.logs.clear();
         self.steps_used = 0;
         self.fuel_exhausted = false;
+    }
+
+    /// Record the active document URL exposed via `location.href` / `window.location.href`.
+    pub fn set_location(&mut self, url: &[u8]) {
+        self.page_url.clear();
+        let take = url.len().min(MAX_URL_BYTES);
+        self.page_url.extend_from_slice(&url[..take]);
+    }
+
+    /// Active document URL exposed to page scripts.
+    pub fn location(&self) -> &[u8] {
+        &self.page_url
     }
 
     fn get_var(&self, name: &[u8]) -> Option<Val> {
@@ -387,6 +495,7 @@ enum Tok {
     Bang,
     AndAnd,
     OrOr,
+    Arrow,
 }
 
 fn lex(src: &[u8]) -> Vec<Tok> {
@@ -488,6 +597,9 @@ fn lex(src: &[u8]) -> Vec<Tok> {
             i += 2;
         } else if &two == b"-=" {
             out.push(Tok::MinusEq);
+            i += 2;
+        } else if &two == b"=>" {
+            out.push(Tok::Arrow);
             i += 2;
         } else if &two == b"==" {
             out.push(Tok::EqEq);
@@ -823,29 +935,13 @@ impl<'a> Exec<'a> {
         if !self.consume(&Tok::LBrace) {
             return;
         }
-        let body_start = self.pos;
-        let mut d = 1usize;
-        while self.pos < self.toks.len() && d > 0 {
-            match self.toks[self.pos] {
-                Tok::LBrace => d += 1,
-                Tok::RBrace => {
-                    d -= 1;
-                    if d == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            self.pos += 1;
-        }
-        let body_end = self.pos;
-        let _ = self.consume(&Tok::RBrace);
+        let body = self.scan_braced_body();
         let entry = FuncEntry {
             name: name.clone(),
             params,
             body_start: 0,
-            body_end: body_end - body_start,
-            tokens: self.toks[body_start..body_end].to_vec(),
+            body_end: body.len(),
+            tokens: body,
         };
         for f in &mut self.rt.funcs {
             if f.name == name {
@@ -1120,6 +1216,14 @@ impl<'a> Exec<'a> {
                                 direct_var = None;
                                 continue;
                             }
+                        } else if prop == b"pop" {
+                            if let (Some(ref vname), Val::Array(mut arr)) = (&direct_var, val.clone()) {
+                                let popped = arr.pop().unwrap_or(Val::Undefined);
+                                self.rt.set_var(vname, Val::Array(arr));
+                                val = popped;
+                                direct_var = None;
+                                continue;
+                            }
                         }
                         val = self.call_method(val, &prop, &args);
                     } else {
@@ -1177,6 +1281,9 @@ impl<'a> Exec<'a> {
             }
             Tok::LParen => {
                 self.pos += 1;
+                if let Some(arrow) = self.try_parse_arrow_parens() {
+                    return arrow;
+                }
                 let v = self.eval_expr();
                 let _ = self.consume(&Tok::RParen);
                 v
@@ -1239,37 +1346,8 @@ impl<'a> Exec<'a> {
                         }
                     }
                     if self.consume(&Tok::LBrace) {
-                        let body_start = self.pos;
-                        let mut d = 1usize;
-                        while self.pos < self.toks.len() && d > 0 {
-                            match self.toks[self.pos] {
-                                Tok::LBrace => d += 1,
-                                Tok::RBrace => {
-                                    d -= 1;
-                                    if d == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            self.pos += 1;
-                        }
-                        let body_end = self.pos;
-                        let _ = self.consume(&Tok::RBrace);
-                        if self.rt.funcs.len() < MAX_FUNCS {
-                            let mut anon = b"__fn".to_vec();
-                            anon.extend_from_slice(&fmt_i64(self.rt.funcs.len() as i64));
-                            self.rt.funcs.push(FuncEntry {
-                                name: anon.clone(),
-                                params,
-                                body_start,
-                                body_end,
-                                tokens: self.toks.to_vec(),
-                            });
-                            let mut tag = b"__fn:".to_vec();
-                            tag.extend_from_slice(&anon);
-                            return Val::Str(tag);
-                        }
+                        let body = self.scan_braced_body();
+                        return self.register_anon_func(params, body);
                     }
                     return Val::Undefined;
                 }
@@ -1282,7 +1360,15 @@ impl<'a> Exec<'a> {
                     b"console" => return Val::Str(b"__con__".to_vec()),
                     b"JSON" => return Val::Str(b"__json__".to_vec()),
                     b"Array" => return Val::Str(b"__arr__".to_vec()),
+                    b"Math" => return Val::Str(b"__math__".to_vec()),
+                    b"window" | b"self" | b"globalThis" => return Val::Str(b"__win__".to_vec()),
+                    b"location" => return Val::Str(b"__loc__".to_vec()),
+                    b"localStorage" => return Val::Str(b"__ls__".to_vec()),
+                    b"sessionStorage" => return Val::Str(b"__ss__".to_vec()),
                     _ => {}
+                }
+                if self.consume(&Tok::Arrow) {
+                    return self.parse_arrow_func(alloc::vec![name]);
                 }
                 if self.consume(&Tok::LParen) {
                     let args = self.parse_args();
@@ -1305,6 +1391,109 @@ impl<'a> Exec<'a> {
         }
     }
 
+    fn try_parse_arrow_parens(&mut self) -> Option<Val> {
+        let saved = self.pos;
+        let mut params = Vec::new();
+        while let Some(tok) = self.peek().cloned() {
+            if tok == Tok::RParen {
+                self.pos += 1;
+                if self.consume(&Tok::Arrow) {
+                    return Some(self.parse_arrow_func(params));
+                }
+                self.pos = saved;
+                return None;
+            }
+            if let Tok::Ident(pn) = tok {
+                params.push(pn);
+                self.pos += 1;
+                if self.peek() == Some(&Tok::Comma) {
+                    self.pos += 1;
+                }
+            } else {
+                self.pos = saved;
+                return None;
+            }
+        }
+        self.pos = saved;
+        None
+    }
+
+    fn scan_braced_body(&mut self) -> Vec<Tok> {
+        let body_start = self.pos;
+        let mut d = 1usize;
+        while self.pos < self.toks.len() && d > 0 {
+            match self.toks[self.pos] {
+                Tok::LBrace => d += 1,
+                Tok::RBrace => {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let body_end = self.pos;
+        let _ = self.consume(&Tok::RBrace);
+        self.toks[body_start..body_end].to_vec()
+    }
+
+    fn parse_arrow_func(&mut self, params: Vec<Vec<u8>>) -> Val {
+        if self.consume(&Tok::LBrace) {
+            let body = self.scan_braced_body();
+            return self.register_anon_func(params, body);
+        }
+        // Concise arrow expression: capture balanced expression tokens and wrap in `return <expr>`.
+        let expr_start = self.pos;
+        let (mut p, mut b, mut br) = (0usize, 0usize, 0usize);
+        while self.pos < self.toks.len() {
+            match &self.toks[self.pos] {
+                Tok::LParen => p += 1,
+                Tok::RParen => {
+                    if p == 0 { break; }
+                    p -= 1;
+                }
+                Tok::LBrack => b += 1,
+                Tok::RBrack => {
+                    if b == 0 { break; }
+                    b -= 1;
+                }
+                Tok::LBrace => br += 1,
+                Tok::RBrace => {
+                    if br == 0 { break; }
+                    br -= 1;
+                }
+                Tok::Comma | Tok::Semi if p == 0 && b == 0 && br == 0 => break,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let mut body = Vec::with_capacity(self.pos - expr_start + 1);
+        body.push(Tok::Ident(b"return".to_vec()));
+        body.extend_from_slice(&self.toks[expr_start..self.pos]);
+        self.register_anon_func(params, body)
+    }
+
+    fn register_anon_func(&mut self, params: Vec<Vec<u8>>, body_toks: Vec<Tok>) -> Val {
+        if self.rt.funcs.len() >= MAX_FUNCS {
+            return Val::Undefined;
+        }
+        let mut anon = b"__fn".to_vec();
+        anon.extend_from_slice(&fmt_i64(self.rt.funcs.len() as i64));
+        let body_end = body_toks.len();
+        self.rt.funcs.push(FuncEntry {
+            name: anon.clone(),
+            params,
+            body_start: 0,
+            body_end,
+            tokens: body_toks,
+        });
+        let mut tag = b"__fn:".to_vec();
+        tag.extend_from_slice(&anon);
+        Val::Str(tag)
+    }
+
     fn parse_args(&mut self) -> Vec<Val> {
         let mut args = Vec::new();
         while self.pos < self.toks.len() && self.peek() != Some(&Tok::RParen) {
@@ -1318,19 +1507,26 @@ impl<'a> Exec<'a> {
     }
 
     fn call_fn(&mut self, name: &[u8], args: &[Val]) -> Val {
-        if name == b"parseInt" {
+        if name == b"parseInt" || name == b"Number" {
             return Val::Int(args.first().map_or(0, |v| v.to_int()));
         }
         if name == b"String" {
             return Val::Str(args.first().map_or_else(Vec::new, |v| v.to_bytes()));
         }
-        if name == b"Number" {
-            return Val::Int(args.first().map_or(0, |v| v.to_int()));
+        if name == b"Boolean" {
+            return Val::Bool(args.first().is_some_and(|v| v.to_bool()));
         }
         if self.depth >= MAX_DEPTH || self.rt.fuel_exhausted {
             return Val::Undefined;
         }
-        let found = self.rt.funcs.iter().find(|f| f.name == name).cloned();
+        let mut found = self.rt.funcs.iter().find(|f| f.name == name).cloned();
+        if found.is_none() {
+            if let Some(Val::Str(tag)) = self.rt.get_var(name) {
+                if let Some(fname) = tag.strip_prefix(b"__fn:") {
+                    found = self.rt.funcs.iter().find(|f| f.name == fname).cloned();
+                }
+            }
+        }
         let Some(f) = found else {
             return Val::Undefined;
         };
@@ -1354,7 +1550,11 @@ impl<'a> Exec<'a> {
             sub.exec_stmt();
         }
         let ret = sub.ret_val.unwrap_or(Val::Undefined);
-        // Preserve mutations to existing outer variables, restore only shadow/param vars
+        // Preserve mutations to existing outer variables; restore shadowed params and drop local param slots.
+        self.rt.vars.retain(|v| {
+            !f.params.iter().any(|p| p == &v.name)
+                || saved_vars.iter().any(|sv| sv.name == v.name)
+        });
         for v in &mut self.rt.vars {
             if f.params.iter().any(|p| p == &v.name) {
                 if let Some(old) = saved_vars.iter().rev().find(|sv| sv.name == v.name) {
@@ -1363,6 +1563,118 @@ impl<'a> Exec<'a> {
             }
         }
         ret
+    }
+
+    fn invoke_callback(&mut self, cb: &Val, args: &[Val]) -> Val {
+        if let Val::Str(s) = cb {
+            if let Some(fname) = s.strip_prefix(b"__fn:") {
+                return self.call_fn(fname, args);
+            }
+        }
+        Val::Undefined
+    }
+
+    fn detached_idx(&self, sel: &[u8]) -> Option<usize> {
+        let id_bytes = sel.strip_prefix(b"__de:")?;
+        if find_dom_elem(self.dom, sel).is_some() {
+            return None;
+        }
+        let id = parse_i64_bytes(id_bytes).filter(|&v| v >= 0)? as u64;
+        self.rt.detached.iter().position(|(did, _)| *did == id)
+    }
+
+    fn target_buf(&self, sel: &[u8]) -> &[u8] {
+        match self.detached_idx(sel) {
+            Some(i) => &self.rt.detached[i].1,
+            None => self.dom,
+        }
+    }
+
+    fn target_set_attr(&mut self, sel: &[u8], k: &[u8], v: &[u8]) -> bool {
+        if let Some(i) = self.detached_idx(sel) {
+            set_elem_attr(&mut self.rt.detached[i].1, sel, k, v)
+        } else {
+            let ok = set_elem_attr(self.dom, sel, k, v);
+            if ok { *self.dom_changed = true; }
+            ok
+        }
+    }
+
+    fn target_set_inner(&mut self, sel: &[u8], inner: &[u8]) -> bool {
+        if let Some(i) = self.detached_idx(sel) {
+            set_elem_inner(&mut self.rt.detached[i].1, sel, inner)
+        } else {
+            let ok = set_elem_inner(self.dom, sel, inner);
+            if ok { *self.dom_changed = true; }
+            ok
+        }
+    }
+
+    fn target_set_style(&mut self, sel: &[u8], k: &[u8], v: &[u8]) -> bool {
+        if let Some(i) = self.detached_idx(sel) {
+            set_elem_inline_style(&mut self.rt.detached[i].1, sel, k, v)
+        } else {
+            let ok = set_elem_inline_style(self.dom, sel, k, v);
+            if ok { *self.dom_changed = true; }
+            ok
+        }
+    }
+
+    fn dom_remove_elem(&mut self, sel: &[u8]) -> bool {
+        if let Some((s, e)) = elem_outer_span(self.dom, sel) {
+            if replace_range(self.dom, s, e, b"") {
+                *self.dom_changed = true;
+                return true;
+            }
+        } else if let Some(i) = self.detached_idx(sel) {
+            self.rt.detached.remove(i);
+            return true;
+        }
+        false
+    }
+
+    fn dom_append_child(&mut self, parent_sel: &[u8], child_sel: &[u8]) -> bool {
+        if parent_sel == child_sel {
+            return false;
+        }
+        let parent_has_slot = find_dom_elem(self.target_buf(parent_sel), parent_sel)
+            .and_then(|sp| sp.inner_end)
+            .is_some();
+        if !parent_has_slot {
+            return false;
+        }
+        if let Some(cidx) = self.detached_idx(child_sel) {
+            let (_, child_html) = self.rt.detached.remove(cidx);
+            return if let Some(pidx) = self.detached_idx(parent_sel) {
+                insert_before_elem_close(&mut self.rt.detached[pidx].1, parent_sel, &child_html)
+            } else {
+                let ok = insert_before_elem_close(self.dom, parent_sel, &child_html);
+                if ok { *self.dom_changed = true; }
+                ok
+            };
+        }
+        if child_sel.starts_with(b"__de:") {
+            return false;
+        }
+        let Some((cs, ce)) = elem_outer_span(self.dom, child_sel) else {
+            return false;
+        };
+        let Some(psp) = find_dom_elem(self.dom, parent_sel) else {
+            return false;
+        };
+        let Some(pe) = psp.inner_end else {
+            return false;
+        };
+        if cs <= psp.tag_open && pe <= ce {
+            return false;
+        }
+        let child_html = self.dom[cs..ce].to_vec();
+        if replace_range(self.dom, cs, ce, b"") {
+            let ok = insert_before_elem_close(self.dom, parent_sel, &child_html);
+            if ok { *self.dom_changed = true; }
+            return ok;
+        }
+        false
     }
 
     fn call_method(&mut self, recv: Val, method: &[u8], args: &[Val]) -> Val {
@@ -1388,6 +1700,56 @@ impl<'a> Exec<'a> {
                             Val::Null
                         };
                     }
+                    b"querySelectorAll" => {
+                        let sel = args.first().map_or_else(Vec::new, |v| v.to_bytes());
+                        let total = count_dom_elems(self.dom, &sel, MAX_ARRAY);
+                        let mut out = Vec::with_capacity(total);
+                        for idx in 0..total {
+                            let mut h = b"__nth:".to_vec();
+                            h.extend_from_slice(&fmt_i64(idx as i64));
+                            h.push(b':');
+                            h.extend_from_slice(&sel);
+                            out.push(Val::Elem(h));
+                        }
+                        return Val::Array(out);
+                    }
+                    b"createElement" => {
+                        if self.rt.detached.len() >= MAX_DETACHED {
+                            return Val::Null;
+                        }
+                        let raw_tag = args.first().map_or_else(Vec::new, |v| v.to_bytes());
+                        let mut tname = Vec::new();
+                        for &b in &raw_tag {
+                            if (b.is_ascii_alphanumeric() || b == b'-') && tname.len() < 16 {
+                                tname.push(b.to_ascii_lowercase());
+                            }
+                        }
+                        if tname.is_empty() {
+                            tname.extend_from_slice(b"div");
+                        }
+                        let id = self.rt.next_node_id;
+                        self.rt.next_node_id += 1;
+                        let id_s = fmt_i64(id as i64);
+                        let is_void = matches!(
+                            tname.as_slice(),
+                            b"br" | b"hr" | b"img" | b"input" | b"meta" | b"link"
+                        );
+                        let mut html = Vec::with_capacity(tname.len() * 2 + id_s.len() + 20);
+                        html.push(b'<');
+                        html.extend_from_slice(&tname);
+                        html.extend_from_slice(b" data-dj=\"");
+                        html.extend_from_slice(&id_s);
+                        html.extend_from_slice(b"\">");
+                        if !is_void {
+                            html.extend_from_slice(b"</");
+                            html.extend_from_slice(&tname);
+                            html.push(b'>');
+                        }
+                        self.rt.detached.push((id, html));
+                        let mut sel = b"__de:".to_vec();
+                        sel.extend_from_slice(&id_s);
+                        return Val::Elem(sel);
+                    }
                     b"write" => {
                         let mut chunk = Vec::new();
                         for a in args {
@@ -1412,19 +1774,122 @@ impl<'a> Exec<'a> {
                 self.rt.log_line(line);
                 return Val::Undefined;
             }
-            if tag == b"__json__" && method == b"parse" {
-                let raw = args.first().map_or_else(Vec::new, |v| v.to_bytes());
-                let mut ji = 0usize;
-                return parse_json_val(&raw, &mut ji, 0).unwrap_or(Val::Null);
+            if tag == b"__json__" {
+                match method {
+                    b"parse" => {
+                        let raw = args.first().map_or_else(Vec::new, |v| v.to_bytes());
+                        let mut ji = 0usize;
+                        return parse_json_val(&raw, &mut ji, 0).unwrap_or(Val::Null);
+                    }
+                    b"stringify" => {
+                        let Some(v) = args.first() else {
+                            return Val::Undefined;
+                        };
+                        if matches!(v, Val::Undefined) {
+                            return Val::Undefined;
+                        }
+                        let mut out = Vec::new();
+                        json_write_val(v, 0, &mut out);
+                        return Val::Str(out);
+                    }
+                    _ => return Val::Undefined,
+                }
+            }
+            if tag == b"__math__" {
+                return eval_math_method(method, args);
+            }
+            if tag == b"__ls__" || tag == b"__ss__" {
+                let origin = url_part(&self.rt.page_url, b'o').to_vec();
+                let store = if tag == b"__ls__" {
+                    &mut self.rt.local_store
+                } else {
+                    &mut self.rt.session_store
+                };
+                return store.exec(&origin, method, args);
             }
             if tag == b"__arr__" && method == b"isArray" {
                 return Val::Bool(matches!(args.first(), Some(Val::Array(_))));
             }
         }
+        if let Val::Array(ref arr) = recv {
+            match method {
+                b"forEach" => {
+                    if let Some(cb) = args.first() {
+                        for (i, item) in arr.iter().enumerate() {
+                            if !self.tick() || self.depth >= MAX_DEPTH {
+                                break;
+                            }
+                            let _ = self.invoke_callback(cb, &[item.clone(), Val::Int(i as i64)]);
+                        }
+                    }
+                    return Val::Undefined;
+                }
+                b"map" => {
+                    let mut out = Vec::new();
+                    if let Some(cb) = args.first() {
+                        for (i, item) in arr.iter().enumerate().take(MAX_ARRAY) {
+                            if !self.tick() || self.depth >= MAX_DEPTH {
+                                break;
+                            }
+                            out.push(self.invoke_callback(cb, &[item.clone(), Val::Int(i as i64)]));
+                        }
+                    }
+                    return Val::Array(out);
+                }
+                b"filter" => {
+                    let mut out = Vec::new();
+                    if let Some(cb) = args.first() {
+                        for (i, item) in arr.iter().enumerate().take(MAX_ARRAY) {
+                            if !self.tick() || self.depth >= MAX_DEPTH {
+                                break;
+                            }
+                            if self.invoke_callback(cb, &[item.clone(), Val::Int(i as i64)]).to_bool() {
+                                out.push(item.clone());
+                            }
+                        }
+                    }
+                    return Val::Array(out);
+                }
+                b"join" => {
+                    let sep = args.first().map_or_else(|| b",".to_vec(), |v| v.to_bytes());
+                    let mut out = Vec::new();
+                    for (i, item) in arr.iter().enumerate() {
+                        if i > 0 {
+                            let room = MAX_JSON_OUT.saturating_sub(out.len());
+                            out.extend_from_slice(&sep[..sep.len().min(room)]);
+                        }
+                        let b = item.to_bytes();
+                        let room = MAX_JSON_OUT.saturating_sub(out.len());
+                        out.extend_from_slice(&b[..b.len().min(room)]);
+                        if out.len() >= MAX_JSON_OUT {
+                            break;
+                        }
+                    }
+                    return Val::Str(out);
+                }
+                b"includes" => {
+                    let Some(needle) = args.first() else {
+                        return Val::Bool(false);
+                    };
+                    return Val::Bool(arr.iter().any(|x| vals_eq(x, needle)));
+                }
+                b"indexOf" => {
+                    let Some(needle) = args.first() else {
+                        return Val::Int(-1);
+                    };
+                    return Val::Int(arr.iter().position(|x| vals_eq(x, needle)).map_or(-1, |i| i as i64));
+                }
+                b"slice" => {
+                    let (a, b) = norm_slice_bounds(arr.len(), args);
+                    return Val::Array(if a < b { arr[a..b].to_vec() } else { Vec::new() });
+                }
+                _ => return Val::Undefined,
+            }
+        }
         if let Val::Elem(ref sel) = recv {
             if let Some(elem_sel) = sel.strip_prefix(b"__cl:") {
                 let cls = args.first().map_or_else(Vec::new, |v| v.to_bytes());
-                let cur = get_elem_attr(self.dom, elem_sel, b"class").unwrap_or_default();
+                let cur = get_elem_attr(self.target_buf(elem_sel), elem_sel, b"class").unwrap_or_default();
                 let has = !cls.is_empty() && cur.split(|b| b.is_ascii_whitespace()).any(|w| w == cls.as_slice());
                 match method {
                     b"contains" => return Val::Bool(has),
@@ -1435,9 +1900,7 @@ impl<'a> Exec<'a> {
                                 next.push(b' ');
                             }
                             next.extend_from_slice(&cls);
-                            if set_elem_attr(self.dom, elem_sel, b"class", &next) {
-                                *self.dom_changed = true;
-                            }
+                            let _ = self.target_set_attr(elem_sel, b"class", &next);
                         }
                         return Val::Undefined;
                     }
@@ -1450,9 +1913,7 @@ impl<'a> Exec<'a> {
                                     next.extend_from_slice(w);
                                 }
                             }
-                            if set_elem_attr(self.dom, elem_sel, b"class", &next) {
-                                *self.dom_changed = true;
-                            }
+                            let _ = self.target_set_attr(elem_sel, b"class", &next);
                         }
                         return Val::Undefined;
                     }
@@ -1470,9 +1931,7 @@ impl<'a> Exec<'a> {
                             if !next.is_empty() && !cls.is_empty() { next.push(b' '); }
                             next.extend_from_slice(&cls);
                         }
-                        if set_elem_attr(self.dom, elem_sel, b"class", &next) {
-                            *self.dom_changed = true;
-                        }
+                        let _ = self.target_set_attr(elem_sel, b"class", &next);
                         return Val::Bool(!has);
                     }
                     _ => return Val::Undefined,
@@ -1481,7 +1940,7 @@ impl<'a> Exec<'a> {
             match method {
                 b"getAttribute" => {
                     let key = args.first().map_or_else(Vec::new, |v| v.to_bytes());
-                    return get_elem_attr(self.dom, sel, &key)
+                    return get_elem_attr(self.target_buf(sel), sel, &key)
                         .map(Val::Str)
                         .unwrap_or(Val::Null);
                 }
@@ -1489,9 +1948,25 @@ impl<'a> Exec<'a> {
                     if args.len() >= 2 {
                         let k = args[0].to_bytes();
                         let v = args[1].to_bytes();
-                        if set_elem_attr(self.dom, sel, &k, &v) {
-                            *self.dom_changed = true;
-                        }
+                        let _ = self.target_set_attr(sel, &k, &v);
+                    }
+                    return Val::Undefined;
+                }
+                b"appendChild" => {
+                    if let Some(Val::Elem(ref csel)) = args.first() {
+                        let _ = self.dom_append_child(sel, csel);
+                        return Val::Elem(csel.clone());
+                    }
+                    return Val::Undefined;
+                }
+                b"remove" => {
+                    let _ = self.dom_remove_elem(sel);
+                    return Val::Undefined;
+                }
+                b"removeChild" => {
+                    if let Some(Val::Elem(ref csel)) = args.first() {
+                        let _ = self.dom_remove_elem(csel);
+                        return Val::Elem(csel.clone());
                     }
                     return Val::Undefined;
                 }
@@ -1507,8 +1982,8 @@ impl<'a> Exec<'a> {
                             } else {
                                 h
                             };
-                            if !code.is_empty() && set_elem_attr(self.dom, sel, b"onclick", &code) {
-                                *self.dom_changed = true;
+                            if !code.is_empty() {
+                                let _ = self.target_set_attr(sel, b"onclick", &code);
                             }
                         }
                     }
@@ -1535,12 +2010,7 @@ impl<'a> Exec<'a> {
                     return Val::Int(s.windows(sub.len()).position(|w| w == sub.as_slice()).map_or(-1, |i| i as i64));
                 }
                 b"slice" => {
-                    let n = s.len() as i64;
-                    let norm = |idx: i64| -> usize {
-                        if idx < 0 { (n + idx).max(0).min(n) as usize } else { idx.min(n) as usize }
-                    };
-                    let a = norm(args.first().map_or(0, |v| v.to_int()));
-                    let b = norm(args.get(1).map_or(n, |v| v.to_int()));
+                    let (a, b) = norm_slice_bounds(s.len(), args);
                     return Val::Str(if a < b { s[a..b].to_vec() } else { Vec::new() });
                 }
                 b"split" => {
@@ -1590,30 +2060,65 @@ impl<'a> Exec<'a> {
         match recv {
             Val::Array(a) if prop == b"length" => Val::Int(a.len() as i64),
             Val::Obj(entries) => entries.into_iter().rev().find(|(k, _)| k == prop).map_or(Val::Undefined, |(_, v)| v),
-            Val::Str(ref tag) if tag == b"__doc__" && prop == b"title" => {
-                Val::Str(read_doc_title(self.dom).unwrap_or_default())
-            }
-            Val::Str(s) if prop == b"length" => Val::Int(s.len() as i64),
-            Val::Elem(sel) => match prop {
-                b"textContent" | b"innerText" | b"innerHTML" => {
-                    Val::Str(get_elem_inner(self.dom, &sel).unwrap_or_default())
-                }
-                b"className" => Val::Str(get_elem_attr(self.dom, &sel, b"class").unwrap_or_default()),
-                b"value" => Val::Str(get_elem_attr(self.dom, &sel, b"value").unwrap_or_default()),
-                b"classList" => Val::Elem({
-                    let mut cl = Vec::with_capacity(sel.len() + 5);
-                    cl.extend_from_slice(b"__cl:");
-                    cl.extend_from_slice(&sel);
-                    cl
-                }),
-                b"style" => Val::Elem({
-                    let mut st = Vec::with_capacity(sel.len() + 8);
-                    st.extend_from_slice(b"__sty:");
-                    st.extend_from_slice(&sel);
-                    st
-                }),
+            Val::Str(ref tag) if tag == b"__win__" => match prop {
+                b"location" => Val::Str(b"__loc__".to_vec()),
+                b"document" => Val::Str(b"__doc__".to_vec()),
+                b"localStorage" => Val::Str(b"__ls__".to_vec()),
+                b"sessionStorage" => Val::Str(b"__ss__".to_vec()),
+                b"console" => Val::Str(b"__con__".to_vec()),
+                b"JSON" => Val::Str(b"__json__".to_vec()),
+                b"Math" => Val::Str(b"__math__".to_vec()),
                 _ => Val::Undefined,
             },
+            Val::Str(ref tag) if tag == b"__loc__" => {
+                let u = &self.rt.page_url;
+                let k = match prop {
+                    b"href" => return Val::Str(u.clone()),
+                    b"origin" => b'o',
+                    b"protocol" => b'p',
+                    b"host" => b'h',
+                    b"hostname" => b'n',
+                    b"pathname" => b'/',
+                    b"search" => b'?',
+                    b"hash" => b'#',
+                    _ => return Val::Undefined,
+                };
+                Val::Str(url_part(u, k).to_vec())
+            }
+            Val::Str(ref tag) if tag == b"__ls__" || tag == b"__ss__" => {
+                if prop == b"length" {
+                    let origin = url_part(&self.rt.page_url, b'o');
+                    let store = if tag == b"__ls__" { &self.rt.local_store } else { &self.rt.session_store };
+                    Val::Int(store.count(origin) as i64)
+                } else {
+                    Val::Undefined
+                }
+            }
+            Val::Str(ref tag) if tag == b"__doc__" => match prop {
+                b"title" => Val::Str(read_doc_title(self.dom).unwrap_or_default()),
+                b"URL" => Val::Str(self.rt.page_url.clone()),
+                b"body" => {
+                    if find_dom_elem(self.dom, b"body").is_some() {
+                        Val::Elem(b"body".to_vec())
+                    } else {
+                        Val::Null
+                    }
+                }
+                _ => Val::Undefined,
+            },
+            Val::Str(s) if prop == b"length" => Val::Int(s.len() as i64),
+            Val::Elem(sel) => {
+                let buf = self.target_buf(&sel);
+                match prop {
+                    b"textContent" | b"innerText" | b"innerHTML" => Val::Str(get_elem_inner(buf, &sel).unwrap_or_default()),
+                    b"className" => Val::Str(get_elem_attr(buf, &sel, b"class").unwrap_or_default()),
+                    b"value" => Val::Str(get_elem_attr(buf, &sel, b"value").unwrap_or_default()),
+                    b"id" => Val::Str(get_elem_attr(buf, &sel, b"id").unwrap_or_default()),
+                    b"classList" => Val::Elem([b"__cl:".as_slice(), &sel].concat()),
+                    b"style" => Val::Elem([b"__sty:".as_slice(), &sel].concat()),
+                    _ => Val::Undefined,
+                }
+            }
             _ => Val::Undefined,
         }
     }
@@ -1623,6 +2128,16 @@ impl<'a> Exec<'a> {
             return None;
         };
         self.pos += 1;
+        if self.consume(&Tok::LBrack) {
+            let idx = self.eval_expr();
+            if !self.consume(&Tok::RBrack) {
+                return None;
+            }
+            if !matches!(self.peek(), Some(Tok::Eq) | Some(Tok::PlusEq) | Some(Tok::MinusEq)) {
+                return None;
+            }
+            return Some(LValue::Index(root, idx));
+        }
         if !self.consume(&Tok::Dot) {
             return Some(LValue::Var(root));
         }
@@ -1633,7 +2148,30 @@ impl<'a> Exec<'a> {
         if root == b"document" && p1 == b"title" {
             return Some(LValue::DocTitle);
         }
-        let (sel, prop) = if root == b"document" && (p1 == b"getElementById" || p1 == b"querySelector") {
+        if root == b"location" && p1 == b"href" {
+            return Some(LValue::LocationHref);
+        }
+        if root == b"window" && p1 == b"location" {
+            if self.consume(&Tok::Dot) {
+                if let Some(Tok::Ident(p2)) = self.peek().cloned() {
+                    self.pos += 1;
+                    if p2 == b"href" {
+                        return Some(LValue::LocationHref);
+                    }
+                }
+            }
+            return None;
+        }
+        let (sel, prop) = if root == b"document" && p1 == b"body" {
+            if !self.consume(&Tok::Dot) {
+                return None;
+            }
+            let Tok::Ident(prop) = self.peek()?.clone() else {
+                return None;
+            };
+            self.pos += 1;
+            (b"body".to_vec(), prop)
+        } else if root == b"document" && (p1 == b"getElementById" || p1 == b"querySelector") {
             if !self.consume(&Tok::LParen) {
                 return None;
             }
@@ -1653,10 +2191,11 @@ impl<'a> Exec<'a> {
             self.pos += 1;
             (s, prop)
         } else {
-            let Some(Val::Elem(s)) = self.rt.get_var(&root) else {
-                return None;
-            };
-            (s, p1)
+            match self.rt.get_var(&root) {
+                Some(Val::Elem(s)) => (s, p1),
+                Some(Val::Obj(_)) => return Some(LValue::ObjProp(root, p1)),
+                _ => return None,
+            }
         };
         if prop == b"style" {
             if !self.consume(&Tok::Dot) {
@@ -1675,14 +2214,32 @@ impl<'a> Exec<'a> {
         match lv {
             LValue::Var(n) => self.rt.get_var(n).unwrap_or(Val::Undefined),
             LValue::DocTitle => Val::Str(read_doc_title(self.dom).unwrap_or_default()),
-            LValue::ElemProp(sel, p) => match p.as_slice() {
-                b"textContent" | b"innerText" | b"innerHTML" => {
-                    Val::Str(get_elem_inner(self.dom, sel).unwrap_or_default())
-                }
-                b"className" => Val::Str(get_elem_attr(self.dom, sel, b"class").unwrap_or_default()),
-                b"value" => Val::Str(get_elem_attr(self.dom, sel, b"value").unwrap_or_default()),
+            LValue::LocationHref => Val::Str(self.rt.page_url.clone()),
+            LValue::ObjProp(root, key) => match self.rt.get_var(root) {
+                Some(Val::Obj(entries)) => entries.into_iter().rev().find(|(k, _)| k == key).map_or(Val::Undefined, |(_, v)| v),
                 _ => Val::Undefined,
             },
+            LValue::Index(root, idx) => match self.rt.get_var(root) {
+                Some(Val::Array(arr)) => {
+                    let i = idx.to_int();
+                    if i >= 0 && (i as usize) < arr.len() { arr[i as usize].clone() } else { Val::Undefined }
+                }
+                Some(Val::Obj(entries)) => {
+                    let k = idx.to_bytes();
+                    entries.into_iter().rev().find(|(ek, _)| ek == &k).map_or(Val::Undefined, |(_, v)| v)
+                }
+                _ => Val::Undefined,
+            },
+            LValue::ElemProp(sel, p) => {
+                let buf = self.target_buf(sel);
+                match p.as_slice() {
+                    b"textContent" | b"innerText" | b"innerHTML" => Val::Str(get_elem_inner(buf, sel).unwrap_or_default()),
+                    b"className" => Val::Str(get_elem_attr(buf, sel, b"class").unwrap_or_default()),
+                    b"value" => Val::Str(get_elem_attr(buf, sel, b"value").unwrap_or_default()),
+                    b"id" => Val::Str(get_elem_attr(buf, sel, b"id").unwrap_or_default()),
+                    _ => Val::Undefined,
+                }
+            }
             LValue::ElemStyle(_, _) => Val::Str(Vec::new()),
         }
     }
@@ -1697,28 +2254,60 @@ impl<'a> Exec<'a> {
                 }
                 *self.title_out = Some(bytes);
             }
+            LValue::LocationHref => {
+                let bytes = v.to_bytes();
+                self.rt.set_location(&bytes);
+                self.rt.nav_url = Some(bytes);
+            }
+            LValue::ObjProp(root, key) => {
+                if let Some(Val::Obj(mut entries)) = self.rt.get_var(root) {
+                    if let Some((_, slot)) = entries.iter_mut().rev().find(|(k, _)| k == key) {
+                        *slot = v;
+                    } else if entries.len() < 32 {
+                        entries.push((key.clone(), v));
+                    }
+                    self.rt.set_var(root, Val::Obj(entries));
+                }
+            }
+            LValue::Index(root, idx) => match self.rt.get_var(root) {
+                Some(Val::Array(mut arr)) => {
+                    let i = idx.to_int();
+                    if i >= 0 {
+                        let u = i as usize;
+                        if u < arr.len() {
+                            arr[u] = v;
+                        } else if u == arr.len() && u < MAX_ARRAY {
+                            arr.push(v);
+                        }
+                        self.rt.set_var(root, Val::Array(arr));
+                    }
+                }
+                Some(Val::Obj(mut entries)) => {
+                    let key = idx.to_bytes();
+                    if let Some((_, slot)) = entries.iter_mut().rev().find(|(k, _)| k == &key) {
+                        *slot = v;
+                    } else if entries.len() < 32 {
+                        entries.push((key, v));
+                    }
+                    self.rt.set_var(root, Val::Obj(entries));
+                }
+                _ => {}
+            },
             LValue::ElemProp(sel, prop) => {
                 let bytes = v.to_bytes();
-                let ok = match prop.as_slice() {
-                    b"textContent" | b"innerText" => set_elem_inner(self.dom, sel, &escape_html(&bytes)),
-                    b"innerHTML" => set_elem_inner(self.dom, sel, &bytes),
-                    b"className" => set_elem_attr(self.dom, sel, b"class", &bytes),
-                    b"value" => set_elem_attr(self.dom, sel, b"value", &bytes),
+                let _ = match prop.as_slice() {
+                    b"textContent" | b"innerText" => self.target_set_inner(sel, &escape_html(&bytes)),
+                    b"innerHTML" => self.target_set_inner(sel, &bytes),
+                    b"className" => self.target_set_attr(sel, b"class", &bytes),
+                    b"value" => self.target_set_attr(sel, b"value", &bytes),
+                    b"id" => self.target_set_attr(sel, b"id", &bytes),
                     _ => false,
                 };
-                if ok {
-                    *self.dom_changed = true;
-                }
             }
             LValue::ElemStyle(sel, prop) => {
                 let bytes = v.to_bytes();
-                let css_k = match prop.as_slice() {
-                    b"backgroundColor" => b"background-color".as_slice(),
-                    other => other,
-                };
-                if set_elem_inline_style(self.dom, sel, css_k, &bytes) {
-                    *self.dom_changed = true;
-                }
+                let css_k = if prop == b"backgroundColor" { b"background-color".as_slice() } else { prop };
+                let _ = self.target_set_style(sel, css_k, &bytes);
             }
         }
     }
@@ -1727,6 +2316,9 @@ impl<'a> Exec<'a> {
 enum LValue {
     Var(Vec<u8>),
     DocTitle,
+    LocationHref,
+    ObjProp(Vec<u8>, Vec<u8>),
+    Index(Vec<u8>, Val),
     ElemProp(Vec<u8>, Vec<u8>),
     ElemStyle(Vec<u8>, Vec<u8>),
 }
@@ -1766,23 +2358,67 @@ struct ElemSpan {
     inner_end: Option<usize>, // start of '</tag>'
 }
 
-fn find_dom_elem(html: &[u8], sel: &[u8]) -> Option<ElemSpan> {
-    let sel = trim_ascii(sel);
-    if sel.is_empty() {
-        return None;
+fn parse_nth_sel(sel: &[u8]) -> (usize, &[u8]) {
+    if let Some(rest) = sel.strip_prefix(b"__nth:") {
+        if let Some(colon) = find_byte(rest, 0, b':') {
+            if let Some(n) = parse_i64_bytes(&rest[..colon]).filter(|&v| v >= 0) {
+                return (n as usize, &rest[colon + 1..]);
+            }
+        }
     }
-    let (mode, target) = if sel[0] == b'#' {
-        (0u8, &sel[1..])
-    } else if sel[0] == b'.' {
-        (1u8, &sel[1..])
-    } else {
-        (2u8, sel)
-    };
-    if target.is_empty() {
-        return None;
+    (0, sel)
+}
+
+fn single_sel_matches(inside: &[u8], tname: &[u8], part: &[u8]) -> bool {
+    if part.is_empty() {
+        return false;
     }
+    if let Some(id) = part.strip_prefix(b"__de:") {
+        return find_attr(inside, b"data-dj").is_some_and(|v| v == id);
+    }
+    if part[0] == b'#' {
+        return part.len() > 1 && find_attr(inside, b"id").is_some_and(|v| v == &part[1..]);
+    }
+    if part[0] == b'.' {
+        let want = &part[1..];
+        return !want.is_empty()
+            && find_attr(inside, b"class").is_some_and(|cls| {
+                cls.split(|&c| c.is_ascii_whitespace()).any(|w| w == want)
+            });
+    }
+    if let Some(dot) = part.iter().position(|&b| b == b'.') {
+        let tag = &part[..dot];
+        let cls_want = &part[dot + 1..];
+        return eq_ic(tname, tag)
+            && !cls_want.is_empty()
+            && find_attr(inside, b"class").is_some_and(|cls| {
+                cls.split(|&c| c.is_ascii_whitespace()).any(|w| w == cls_want)
+            });
+    }
+    if let Some(hash) = part.iter().position(|&b| b == b'#') {
+        let tag = &part[..hash];
+        let id_want = &part[hash + 1..];
+        return eq_ic(tname, tag)
+            && !id_want.is_empty()
+            && find_attr(inside, b"id").is_some_and(|v| v == id_want);
+    }
+    eq_ic(tname, part)
+}
+
+fn elem_matches_sel(inside: &[u8], tname: &[u8], raw_sel: &[u8]) -> bool {
+    raw_sel
+        .split(|&b| b == b',')
+        .any(|part| single_sel_matches(inside, tname, trim_ascii(part)))
+}
+
+fn scan_dom_elem(html: &[u8], raw_sel: &[u8], target_nth: Option<usize>, cap: usize) -> (usize, Option<ElemSpan>) {
+    let raw_sel = trim_ascii(raw_sel);
+    if raw_sel.is_empty() {
+        return (0, None);
+    }
+    let mut seen = 0usize;
     let mut i = 0usize;
-    while i < html.len() {
+    while i < html.len() && seen < cap {
         if html[i] != b'<' {
             i += 1;
             continue;
@@ -1797,29 +2433,58 @@ fn find_dom_elem(html: &[u8], sel: &[u8]) -> Option<ElemSpan> {
         let inside = trim_ascii(&html[i + 1..gt]);
         if !inside.is_empty() && inside[0] != b'/' && inside[0] != b'!' {
             let tname = first_word(inside);
-            let matched = match mode {
-                0 => find_attr(inside, b"id").is_some_and(|v| v == target),
-                1 => find_attr(inside, b"class").is_some_and(|cls| {
-                    cls.split(|&c| c.is_ascii_whitespace()).any(|w| w == target)
-                }),
-                _ => eq_ic(tname, target),
-            };
-            if matched {
-                let inner_end = if inside.last() == Some(&b'/') {
-                    None
-                } else {
-                    find_matching_close(html, gt + 1, tname)
-                };
-                return Some(ElemSpan {
-                    tag_open: i,
-                    tag_close: gt + 1,
-                    inner_end,
-                });
+            if elem_matches_sel(inside, tname, raw_sel) {
+                if target_nth == Some(seen) {
+                    let inner_end = if inside.last() == Some(&b'/') {
+                        None
+                    } else {
+                        find_matching_close(html, gt + 1, tname)
+                    };
+                    return (
+                        seen + 1,
+                        Some(ElemSpan {
+                            tag_open: i,
+                            tag_close: gt + 1,
+                            inner_end,
+                        }),
+                    );
+                }
+                seen += 1;
             }
         }
         i = gt + 1;
     }
-    None
+    (seen, None)
+}
+
+fn find_dom_elem(html: &[u8], sel: &[u8]) -> Option<ElemSpan> {
+    let (nth, raw) = parse_nth_sel(trim_ascii(sel));
+    scan_dom_elem(html, raw, Some(nth), usize::MAX).1
+}
+
+fn count_dom_elems(html: &[u8], sel: &[u8], cap: usize) -> usize {
+    let (_, raw) = parse_nth_sel(trim_ascii(sel));
+    scan_dom_elem(html, raw, None, cap).0
+}
+
+fn elem_outer_span(html: &[u8], sel: &[u8]) -> Option<(usize, usize)> {
+    let sp = find_dom_elem(html, sel)?;
+    if let Some(inner_end) = sp.inner_end {
+        let close_gt = find_byte(html, inner_end, b'>')?;
+        Some((sp.tag_open, close_gt + 1))
+    } else {
+        Some((sp.tag_open, sp.tag_close))
+    }
+}
+
+fn insert_before_elem_close(dom: &mut Vec<u8>, sel: &[u8], chunk: &[u8]) -> bool {
+    let Some(sp) = find_dom_elem(dom, sel) else {
+        return false;
+    };
+    let Some(end) = sp.inner_end else {
+        return false;
+    };
+    replace_range(dom, end, end, chunk)
 }
 
 fn find_matching_close(html: &[u8], start: usize, tname: &[u8]) -> Option<usize> {
@@ -2208,6 +2873,175 @@ fn find_close_tag(html: &[u8], mut i: usize, name: &[u8]) -> Option<(usize, usiz
         i += 1;
     }
     None
+}
+
+fn norm_slice_bounds(len: usize, args: &[Val]) -> (usize, usize) {
+    let n = len as i64;
+    let norm = |idx: i64| -> usize {
+        if idx < 0 { (n + idx).max(0).min(n) as usize } else { idx.min(n) as usize }
+    };
+    let a = norm(args.first().map_or(0, |v| v.to_int()));
+    let b = norm(args.get(1).map_or(n, |v| v.to_int()));
+    (a, b)
+}
+
+fn eval_math_method(method: &[u8], args: &[Val]) -> Val {
+    match method {
+        b"abs" => Val::Int(args.first().map_or(0, |v| v.to_int().wrapping_abs())),
+        b"min" | b"max" => {
+            if args.is_empty() {
+                return Val::Int(0);
+            }
+            let mut m = args[0].to_int();
+            for a in &args[1..] {
+                let x = a.to_int();
+                m = if method == b"min" { m.min(x) } else { m.max(x) };
+            }
+            Val::Int(m)
+        }
+        b"floor" | b"ceil" | b"round" | b"trunc" => {
+            let Some(arg) = args.first() else {
+                return Val::Int(0);
+            };
+            let Val::Str(s) = arg else {
+                return Val::Int(arg.to_int());
+            };
+            let t = trim_ascii(s);
+            let Some(n) = parse_i64_bytes(t) else {
+                return Val::Int(0);
+            };
+            let neg = t.first() == Some(&b'-');
+            let frac = find_byte(t, 0, b'.').map_or(b"".as_slice(), |d| &t[d + 1..]);
+            let f0 = frac.first().filter(|b| b.is_ascii_digit()).map_or(0, |b| b - b'0');
+            let any_nz = frac.iter().any(|&b| b > b'0' && b <= b'9');
+            let rest_nz = frac.get(1..).is_some_and(|r| r.iter().any(|&b| b > b'0' && b <= b'9'));
+            Val::Int(match method {
+                b"floor" if neg && any_nz => n.wrapping_sub(1),
+                b"ceil" if !neg && any_nz => n.wrapping_add(1),
+                b"round" if !neg && f0 >= 5 => n.wrapping_add(1),
+                b"round" if neg && (f0 > 5 || (f0 == 5 && rest_nz)) => n.wrapping_sub(1),
+                _ => n,
+            })
+        }
+        _ => Val::Undefined,
+    }
+}
+
+fn json_push_str(s: &[u8], out: &mut Vec<u8>) {
+    if out.len() >= MAX_JSON_OUT {
+        return;
+    }
+    out.push(b'"');
+    for &b in s {
+        if out.len() + 6 >= MAX_JSON_OUT {
+            break;
+        }
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0..=0x1F => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(b >> 4) as usize]);
+                out.push(HEX[(b & 0xF) as usize]);
+            }
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+fn json_write_val(v: &Val, depth: usize, out: &mut Vec<u8>) {
+    if depth >= MAX_DEPTH || out.len() >= MAX_JSON_OUT {
+        return;
+    }
+    match v {
+        Val::Undefined | Val::Null => out.extend_from_slice(b"null"),
+        Val::Bool(true) => out.extend_from_slice(b"true"),
+        Val::Bool(false) => out.extend_from_slice(b"false"),
+        Val::Int(n) => out.extend_from_slice(&fmt_i64(*n)),
+        Val::Str(s) => json_push_str(s, out),
+        Val::Elem(_) => out.extend_from_slice(b"{}"),
+        Val::Array(arr) => {
+            out.push(b'[');
+            for (i, item) in arr.iter().enumerate() {
+                if out.len() >= MAX_JSON_OUT {
+                    break;
+                }
+                if i > 0 {
+                    out.push(b',');
+                }
+                json_write_val(item, depth + 1, out);
+            }
+            out.push(b']');
+        }
+        Val::Obj(entries) => {
+            out.push(b'{');
+            let mut first = true;
+            for (k, val) in entries {
+                if matches!(val, Val::Undefined) {
+                    continue;
+                }
+                if out.len() >= MAX_JSON_OUT {
+                    break;
+                }
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                json_push_str(k, out);
+                out.push(b':');
+                json_write_val(val, depth + 1, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+fn url_part(url: &[u8], kind: u8) -> &[u8] {
+    if kind == b'p' {
+        return find_byte(url, 0, b':').map_or(b"".as_slice(), |c| &url[..=c]);
+    }
+    if kind == b'?' || kind == b'#' {
+        let Some(pos) = find_byte(url, 0, kind) else {
+            return b"";
+        };
+        let end = if kind == b'?' { find_byte(url, pos + 1, b'#').unwrap_or(url.len()) } else { url.len() };
+        return &url[pos..end];
+    }
+    let auth_start = url.windows(3).position(|w| w == b"://").map(|p| p + 3);
+    let auth_end = match auth_start {
+        Some(s) => {
+            let mut e = s;
+            while e < url.len() && !matches!(url[e], b'/' | b'?' | b'#') {
+                e += 1;
+            }
+            Some((s, e))
+        }
+        None => None,
+    };
+    match kind {
+        b'o' => auth_end.map_or_else(
+            || if url.starts_with(b"file:") { b"file:".as_slice() } else { b"".as_slice() },
+            |(_, e)| &url[..e],
+        ),
+        b'h' | b'n' => {
+            let Some((s, e)) = auth_end else { return b""; };
+            let h = &url[s..e];
+            if kind == b'n' { find_byte(h, 0, b':').map_or(h, |c| &h[..c]) } else { h }
+        }
+        b'/' => {
+            let start = auth_end.map_or(if url.starts_with(b"file:") { 5 } else { 0 }, |(_, e)| e);
+            let rest = &url[start..];
+            let end = rest.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(rest.len());
+            let p = &rest[..end];
+            if p.is_empty() && auth_end.is_some() { b"/" } else { p }
+        }
+        _ => b"",
+    }
 }
 
 fn find_attr_span(tag: &[u8], want: &[u8]) -> Option<(usize, usize)> {

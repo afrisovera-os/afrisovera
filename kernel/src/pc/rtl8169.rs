@@ -25,12 +25,14 @@ pub const MAX_UNITS: usize = 4;
 pub(crate) const BINDS: &[hwdb::Part] = &[
     hwdb::pci_rev(0x10EC, 0x8139, 0x20, "RTL8139C+ (8139cp)"),
     hwdb::pci(0x10EC, 0x8168, "RTL8111/8168 (r8169)"),
+    hwdb::pci(0x10EC, 0x8162, "RTL8111/8168 (r8169)"),
     hwdb::pci(0x10EC, 0x8161, "RTL8111/8168 (r8169)"),
     hwdb::pci(0x10EC, 0x8136, "RTL8101/8102/8103 (r8169)"),
     hwdb::pci(0x10EC, 0x8169, "RTL8169/8110 (r8169)"),
     hwdb::pci(0x10EC, 0x8167, "RTL8169SC/8110SC (r8169)"),
     hwdb::pci(0x10EC, 0x8125, "RTL8125 2.5GbE (rge)"),
     hwdb::pci(0x10EC, 0x8126, "RTL8126 5GbE (rge)"),
+    hwdb::pci(0x10EC, 0x3000, "Killer E3000 2.5GbE (rge)"),
     hwdb::pci(0x1186, 0x4300, "D-Link DGE-528T, RTL8169 (r8169)"),
     hwdb::pci(0x1186, 0x4302, "D-Link DGE-530T, RTL8169 (r8169)"),
 ];
@@ -110,7 +112,7 @@ pub const fn reg_layout(dev_id: u16) -> RtlRegLayout {
             isr: INTR_STATUS_V1,
             imr_is_32: false,
         }
-    } else if dev_id == 0x8125 || dev_id == 0x8126 {
+    } else if dev_id == 0x8125 || dev_id == 0x8126 || dev_id == 0x3000 {
         RtlRegLayout {
             is_8139: false,
             is_8125: true,
@@ -771,8 +773,12 @@ pub fn selftest() -> bool {
         && !l8168.imr_is_32
         && l8139.is_8139
         && l8139.tppoll == 0x00D9
+        && reg_layout(0x3000) == l8125
+        && reg_layout(0x8162) == l8168
         && BINDS.iter().any(|p| matches!(p.bind, hwdb::Bind::PciId { vendor: 0x10EC, device: 0x8125, .. }))
-        && BINDS.iter().any(|p| matches!(p.bind, hwdb::Bind::PciId { vendor: 0x10EC, device: 0x8126, .. }));
+        && BINDS.iter().any(|p| matches!(p.bind, hwdb::Bind::PciId { vendor: 0x10EC, device: 0x8126, .. }))
+        && BINDS.iter().any(|p| matches!(p.bind, hwdb::Bind::PciId { vendor: 0x10EC, device: 0x3000, .. }))
+        && BINDS.iter().any(|p| matches!(p.bind, hwdb::Bind::PciId { vendor: 0x10EC, device: 0x8162, .. }));
     crate::kprintln!(
         "[rtl] selftest (8125/8126 rge layout, 16-byte Desc, TPPOLL=0x90 IMR_V2=0x38 ISR_V2=0x3C): {}",
         if ok { "PASS" } else { "FAIL" }

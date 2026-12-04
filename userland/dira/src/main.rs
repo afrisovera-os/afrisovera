@@ -749,9 +749,21 @@ fn apply_js_result(res: js::JsResult, tag: &[u8]) -> bool {
     changed
 }
 
+fn sync_js_location() {
+    let s = b();
+    if let Some(ref l) = s.loc {
+        let mut sh = Shown::new();
+        loc_text(l, &mut sh);
+        s.js_rt.set_location(sh.get());
+    } else {
+        s.js_rt.set_location(b"");
+    }
+}
+
 fn run_loaded_scripts() {
     let s = b();
     s.js_rt.reset();
+    sync_js_location();
     if !s.web2_mode || s.raw_html.is_empty() || !js::has_script_tag(&s.raw_html) {
         return;
     }
@@ -781,6 +793,7 @@ fn run_onclick_handler(w: &mut Win, code: &[u8]) {
     if s.raw_html.is_empty() || code.is_empty() {
         return;
     }
+    sync_js_location();
     let src = s.raw_html.clone();
     let res = js::run_onclick(&src, code, &mut s.js_rt);
     if apply_js_result(res, b"onclick") {

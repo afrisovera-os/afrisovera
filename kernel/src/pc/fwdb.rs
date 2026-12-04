@@ -94,17 +94,19 @@ const INTEL_7265D: [Dev; 4] = [
     Dev::PciId { vendor: 0x8086, device: 0x3165 },
     Dev::PciId { vendor: 0x8086, device: 0x3166 },
 ];
+const INTEL_3168: [Dev; 1] = [Dev::PciId { vendor: 0x8086, device: 0x24FB }];
 
 /// Every firmware file AfriSovera may send, one row per firmware/MANIFEST row (fwtool.py check compares them).
-const ROWS: [Fw; 6] = [
+const ROWS: [Fw; 7] = [
     Fw { name: "fwtest.bin", size: 70000, sha256: hex("738d796683b53552914356087ff339feb1be5d8b796cff59925bbaf9e7320fa8"), devs: &[Dev::SelfTest] },
     // pc-bt's test patches, for the test Bluetooth controller only (scripts/ci/qemu-hci-test.patch, 46f4:af02)
     Fw { name: "ibt-hw-37.8.10-fw-1.1.1.2c.13.bseq", size: 120, sha256: hex("3e0d0db38c76db7491137442176a40d53e66184bdf4a73430a6f025fa0a3bc3d"), devs: &[BT_TEST] },
     Fw { name: "ibt-hw-37.8.10-fw-1.1.2.2c.13.bseq", size: 120, sha256: hex("14f39d19030c5be4630030e300997db261a6ddd56dfc0a73f39e2f9ef1929fab"), devs: &[BT_TEST] },
     Fw { name: "ibt-hw-37.8.10-fw-1.1.4.2c.13.bseq", size: 120, sha256: hex("d6b5018633ca5a188f5db1e54d13db103900c2a4bd870632dc53cb024d22f143"), devs: &[BT_TEST] },
-    // Intel Wi-Fi (W5): linux-firmware f8817f93, licence LICENCE.iwlwifi_firmware (binary redistribution, unchanged)
+    // Intel Wi-Fi (W5/W19): linux-firmware f8817f93, licence LICENCE.iwlwifi_firmware (binary redistribution, unchanged)
     Fw { name: "iwlwifi-7265D-29.ucode", size: 1036312, sha256: hex("c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e"), devs: &INTEL_7265D },
     Fw { name: "iwlwifi-7265-17.ucode", size: 1180412, sha256: hex("91f699308f102a9ed90217d813bfdb355464ece958a4f8ac96bba5e9d77fe870"), devs: &INTEL_7265 },
+    Fw { name: "iwlwifi-3168-29.ucode", size: 1036288, sha256: hex("3afae7bf4bb5fbb83a895ec7ad097b9fd20b7d8794f405c2823cbea5284e65c3"), devs: &INTEL_3168 },
 ];
 pub static FIRMWARE: [Fw; ROWS.len()] = ROWS;
 

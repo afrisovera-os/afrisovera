@@ -458,6 +458,7 @@ pub fn nvm_read_payload(section: u16, offset: u16, length: u16) -> [u8; 8] {
 /// takes 7265-17. None for any other device.
 pub fn firmware_for(device: u16, hw_rev: u32) -> Option<&'static str> {
     match device {
+        0x24FB => Some("iwlwifi-3168-29.ucode"),
         0x3165 | 0x3166 => Some("iwlwifi-7265D-29.ucode"),
         0x095A | 0x095B if hw_rev & 0xFFF0 == 0x210 => Some("iwlwifi-7265D-29.ucode"),
         0x095A | 0x095B => Some("iwlwifi-7265-17.ucode"),
@@ -621,6 +622,7 @@ mod tests {
         assert_eq!(firmware_for(0x095B, 0x21C), Some("iwlwifi-7265D-29.ucode"), "step and dash bits do not matter");
         assert_eq!(firmware_for(0x095A, 0x144), Some("iwlwifi-7265-17.ucode"));
         assert_eq!(firmware_for(0x3165, 0), Some("iwlwifi-7265D-29.ucode"));
+        assert_eq!(firmware_for(0x24FB, 0x220), Some("iwlwifi-3168-29.ucode"));
         assert_eq!(firmware_for(0x08B1, 0x210), None, "a 7260 is not driven");
     }
 

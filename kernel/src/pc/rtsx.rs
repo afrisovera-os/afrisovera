@@ -28,9 +28,12 @@ use crate::rtsx_proto::{
 };
 use crate::{mem, mmio, pci, timer};
 
-/// Exact PCI match table (`10ec:522a` Realtek RTS522A only; never a broad `10ec` mask).
+/// Exact PCI match table (Realtek RTS522A/5227/5229/525A PCIe card readers; never a broad `10ec` mask).
 pub(crate) const BINDS: &[Part] = &[
     hwdb::pci(0x10EC, 0x522A, "Realtek RTS522A PCIe card reader"),
+    hwdb::pci(0x10EC, 0x5227, "Realtek RTS5227 PCIe card reader"),
+    hwdb::pci(0x10EC, 0x5229, "Realtek RTS5229 PCIe card reader"),
+    hwdb::pci(0x10EC, 0x525A, "Realtek RTS525A PCIe card reader"),
 ];
 
 const BAR0_LEN: u64 = 0x1000;

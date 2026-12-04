@@ -42,7 +42,7 @@ bench = false
 [profile.dev]
 panic = "abort"
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 debug-assertions = true
 overflow-checks = true
 debug = false

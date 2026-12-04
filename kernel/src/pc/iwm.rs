@@ -38,6 +38,7 @@ pub(crate) const BINDS: &[crate::hwdb::Part] = &[
     crate::hwdb::pci(0x8086, 0x095B, "Intel Wireless 7265"),
     crate::hwdb::pci(0x8086, 0x3165, "Intel Wireless 3165"),
     crate::hwdb::pci(0x8086, 0x3166, "Intel Wireless 3165"),
+    crate::hwdb::pci(0x8086, 0x24FB, "Intel Dual Band Wireless-AC 3168"),
 ];
 
 // ---- timing ---------------------------------------------------------------------------------------------------------
