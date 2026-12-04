@@ -29,6 +29,11 @@ fn present() -> bool {
     &sig == b"QEMU"
 }
 
+/// True when running under QEMU (`fw_cfg` signature matches); false on bare-metal PCs.
+pub fn is_qemu() -> bool {
+    present()
+}
+
 #[cfg(feature = "release")]
 #[inline]
 fn is_test_rig_fw_cfg(name: &[u8]) -> bool {

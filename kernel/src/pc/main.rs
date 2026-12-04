@@ -498,15 +498,102 @@ static mut EARLY: Option<Screen> = None;
 static mut EARLY_ROW: usize = 0;
 static mut EARLY_COL: usize = 0;
 static EARLY_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static EARLY_SPLASH_ONLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const EARLY_TOP: usize = 160;
 const EARLY_BG: u32 = 0x10_2018;
+const SPLASH_BG: u32 = 0x0E_0B_09;
+const SPLASH_GOLD: u32 = 0xF2_C1_4E;
 
 fn early_scale(s: &Screen) -> usize {
     if s.w >= 1600 { 2 } else { 1 }
 }
 
+fn fill_diamond(s: &Screen, cx: usize, cy: usize, r: usize, rgb: u32) {
+    if r == 0 {
+        return;
+    }
+    for dy in 0..=r {
+        let span = r - dy;
+        let x0 = cx.saturating_sub(span);
+        let w = (cx + span + 1).min(s.w).saturating_sub(x0);
+        if cy >= dy {
+            s.fill(x0, cy - dy, w, 1, rgb);
+        }
+        if dy > 0 && cy + dy < s.h {
+            s.fill(x0, cy + dy, w, 1, rgb);
+        }
+    }
+}
+
+fn draw_splash_bar(s: &Screen, pct: usize) {
+    let sc = early_scale(s);
+    let cy = s.h / 2;
+    let ty = cy + 8 * sc;
+    let t_sc = sc + 1;
+    let sy = ty + 14 * t_sc;
+    let bw = (s.w / 3).clamp(220, 420 * sc).min(s.w.saturating_sub(48));
+    let bh = (8 * sc).max(6);
+    let bx = (s.w.saturating_sub(bw)) / 2;
+    let by = sy + 24 * sc;
+    s.fill(bx, by, bw, bh, 0x4A_3B_2E);
+    if bw > 2 && bh > 2 {
+        s.fill(bx + 1, by + 1, bw - 2, bh - 2, 0x1D_17_14);
+        let fill_w = ((bw - 2) * pct.min(100)) / 100;
+        if fill_w > 0 {
+            s.fill(bx + 1, by + 1, fill_w, bh - 2, SPLASH_GOLD);
+        }
+    }
+}
+
+fn draw_boot_splash(s: &Screen, pct: usize) {
+    let sc = early_scale(s);
+    s.fill(0, 0, s.w, s.h, SPLASH_BG);
+    s.fill(0, 0, s.w, (4 * sc).min(6), SPLASH_GOLD);
+    let cx = s.w / 2;
+    let cy = s.h / 2;
+    let eco_y = cy.saturating_sub(40 * sc);
+    fill_diamond(s, cx, eco_y, 40 * sc, 0xC8_96_3A);
+    fill_diamond(s, cx, eco_y, 38 * sc, 0x17_12_0F);
+    fill_diamond(s, cx, eco_y, 24 * sc, SPLASH_GOLD);
+    fill_diamond(s, cx, eco_y, 6 * sc, SPLASH_BG);
+
+    let t_sc = sc + 1;
+    let title = "AfriSovera OS";
+    let tw = title.len() * 8 * t_sc;
+    let tx = (s.w.saturating_sub(tw)) / 2;
+    let ty = cy + 8 * sc;
+    s.text(tx, ty, title, 0xF2_EA_DC, t_sc);
+
+    let sub = "Sovereign Capability OS";
+    let sw = sub.len() * 8 * sc;
+    let sx = (s.w.saturating_sub(sw)) / 2;
+    let sy = ty + 14 * t_sc;
+    s.text(sx, sy, sub, 0xB8_A9_9A, sc);
+    draw_splash_bar(s, pct);
+}
+
+fn splash_progress(pct: usize) {
+    if !EARLY_SPLASH_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
+    if EARLY_BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: boot runs single-core while EARLY holds the GOP framebuffer handle.
+    unsafe {
+        if let Some(s) = (*core::ptr::addr_of!(EARLY)).as_ref() {
+            draw_splash_bar(s, pct);
+        }
+    }
+    mmu::wc_fence();
+    EARLY_BUSY.store(false, Ordering::Release);
+}
+
 /// Called from every print (uart.rs Tee) while the boot trail is on.
 pub fn early_write(text: &str) {
+    if EARLY_SPLASH_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
     if EARLY_BUSY.swap(true, Ordering::Acquire) {
         return; // a fault inside the trail itself: never recurse
     }
@@ -564,23 +651,13 @@ fn early_resume(s: &Screen) {
 
 /// End the boot trail (the shell takes the screen); `clear` wipes what it drew.
 fn early_off(clear: bool) {
-    early_off_mode(clear, false);
-}
-
-fn early_off_mode(clear: bool, splash: bool) {
     while EARLY_BUSY.swap(true, Ordering::Acquire) {
         core::hint::spin_loop(); // a print (another core's) is drawing: let it finish
     }
     // SAFETY: EARLY_BUSY is held, so no print is drawing through EARLY.
     let s = unsafe { (*core::ptr::addr_of_mut!(EARLY)).take() };
-    if let Some(s) = s {
-        if splash {
-            let sc = early_scale(&s);
-            s.fill(0, 0, s.w, s.h, 0x10_0C_0A);
-            s.fill(0, 0, s.w, 6, 0xF2_C1_4E);
-            s.text(32, 36, "AfriSovera OS", 0xF2_EA_DC, sc + 1);
-            s.text(32, 36 + 16 * (sc + 1), "Starting wireless hardware and Sovereign Desktop...", 0xC8_96_3A, sc);
-        } else if clear {
+    if clear {
+        if let Some(s) = s {
             s.fill(0, EARLY_TOP, s.w, s.h - EARLY_TOP.min(s.h), EARLY_BG);
         }
     }
@@ -611,8 +688,11 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
     stackinfo::note_entry();
     uart::init();
     let u = uefi::Uefi { image, st };
-    // The screen FIRST, before anything that could stop on a real machine: the title, then
-    // every boot line below it (the boot trail), so a photo of a stuck PC says where.
+    // The screen FIRST, before anything that could stop on a real machine: bare-metal PCs show the
+    // flagship centered Monument boot splash instead of raw diagnostic text lines; QEMU test rigs with
+    // COM1 keep the diagnostic text trail unless `-fw_cfg opt/afrisovera/boot-splash` is passed.
+    let flagship_boot = !qemu::is_qemu() || !uart::present() || qemu::fw_cfg_file(b"opt/afrisovera/boot-splash");
+    let headless = uefi::cloud_mode() == uefi::CloudBootMode::Headless;
     let scr = screen(&u);
     // the panel's EDID, while the firmware is still here (afriui.md section 29, slice 2)
     if scr.is_some() {
@@ -621,11 +701,17 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
         screen::set_edid(&b, src);
     }
     if let Some(s) = &scr {
-        s.fill(0, 0, s.w, s.h, 0x10_2018);
-        s.fill(0, 0, s.w, 6, 0xE0_A030);
-        s.text(24, 32, "AfriSovera OS", 0xFF_FFFF, 3);
-        s.text(24, 70, "Mansa kernel on a PC (x86-64)", 0xE0_A030, 2);
-        early_on(s);
+        if flagship_boot && !headless {
+            EARLY_SPLASH_ONLY.store(true, Ordering::Relaxed);
+            draw_boot_splash(s, 15);
+            early_on(s);
+        } else {
+            s.fill(0, 0, s.w, s.h, 0x10_2018);
+            s.fill(0, 0, s.w, 6, 0xE0_A030);
+            s.text(24, 32, "AfriSovera OS", 0xFF_FFFF, 3);
+            s.text(24, 70, "Mansa kernel on a PC (x86-64)", 0xE0_A030, 2);
+            early_on(s);
+        }
     }
     kprintln!();
     kprintln!("[pc] Mansa x86-64 (PC), started by UEFI firmware");
@@ -845,6 +931,7 @@ extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> 
         if let (Some((b, len)), Some(s)) = (early_fb, &scr) {
             if mmu::map_mmio(b, len, "screen") {
                 early_resume(s);
+                splash_progress(35);
             }
         }
     }
@@ -1087,9 +1174,14 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     asili::register("tsc-timer", asili::Class::Timer, 0, true);
     asili::register("cmos-rtc", asili::Class::Timer, board::RTC_BASE as u64, cmos::present());
     asili::register("rdrand", asili::Class::Entropy, 0, rng::has_rdrand());
-    // the shared framebuffer console (the ARM kernel's ramfb console), shown by screen.rs
+    // the shared framebuffer console (the ARM kernel's ramfb console), shown by screen.rs.
+    // On flagship graphical boots, keep the boot splash visible instead of blitting a blank CMD screen.
     framebuffer::console_reset();
-    screen::present();
+    if EARLY_SPLASH_ONLY.load(Ordering::Relaxed) {
+        framebuffer::set_console(false);
+    } else {
+        screen::present();
+    }
     // USB first: a USB Ethernet adapter can be the network (nic.rs)
     xhci::init();
     boot_step("xhci");
@@ -1203,6 +1295,7 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     }
     // a second core, when the machine has one (the ARM boot's bring_up_secondary)
     boot_step("devices-dhcp");
+    splash_progress(60);
     smp::bring_up();
     boot_step("smp");
     screen::pat_check(); // D1c: WC only when every running core's PAT has it
@@ -1226,6 +1319,7 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     dira::record(); // Dira's program (S4): its hash beside the bundled apps', and a line if it is not the built one
     nia::check_bundled(); // every bundled app is in the manifest (A7)
     boot_step("files-apps");
+    splash_progress(85);
     boot_steps_report();
     kprintln!(
         "[pc] starting the AfriSh shell on COM1 (TSC {} MHz, clock {})",
@@ -1235,13 +1329,15 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
     // The local APIC timer keeps running under the shell: it is what wakes the console's
     // idle `hlt` (cpu::wfi) to poll COM1 again.
     cpu::lapic_init(0x2_0000);
-    // the shell takes the screen: drop the boot trail. On a real display (no serial port), show a clean
-    // Sovereign transition screen and silence raw text console while `iwm::up()` initializes hardware.
+    // On bare-metal PCs or explicit boot-splash runs, keep the graphical splash visible while `iwm::up()`
+    // brings up wireless hardware, then transition smoothly straight into the Retina desktop (`desk::show()`),
+    // even if a COM1 UART header exists on the motherboard.
     let headless = uefi::cloud_mode() == uefi::CloudBootMode::Headless;
     let semi_gui = uefi::cloud_mode() == uefi::CloudBootMode::SemiGui;
-    if !headless && screen::on() && !uart::present() {
-        early_off_mode(false, true);
+    let auto_gui = !qemu::is_qemu() || !uart::present() || qemu::fw_cfg_file(b"opt/afrisovera/boot-splash");
+    if !headless && screen::on() && auto_gui {
         framebuffer::set_console(false);
+        splash_progress(95);
     } else {
         early_off(false);
         if !headless && !semi_gui {
@@ -1262,18 +1358,26 @@ extern "sysv64" fn shell_on_kernel_stack() -> ! {
             iwm::up();
         }
     }
-    if !headless && screen::on() && (!uart::present() || semi_gui) {
+    if !headless && screen::on() && (auto_gui || semi_gui) {
+        splash_progress(100);
+        early_off(false);
+        EARLY_SPLASH_ONLY.store(false, Ordering::Relaxed);
         crate::framebuffer::set_console(false);
         crate::desk::show();
         if semi_gui {
             crate::kprintln!("[gui] Tonga desktop rendered; type 'clear' to return to console");
         }
+    } else {
+        early_off(false);
+        EARLY_SPLASH_ONLY.store(false, Ordering::Relaxed);
     }
     shell::run();
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    EARLY_SPLASH_ONLY.store(false, Ordering::Relaxed);
+    framebuffer::set_console(true);
     kprintln!("[pc] PANIC: {} (panic_fn={:#x})", info, panic as *const () as usize); // c2: kernel fn pointer anchor during fatal panic
     let mut rbp: u64;
     // SAFETY: read frame pointer only during fatal panic diagnostics.
